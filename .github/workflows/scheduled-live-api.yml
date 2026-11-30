@@ -14,9 +14,17 @@ concurrency:
 
 jobs:
   dual-protocol-live-api:
-    name: DEBUG Live API HTTP And HTTPS
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: check
+            name: DEBUG Build And Check
+          - suite: live
+            name: DEBUG Live API HTTP And HTTPS
     env:
       CDSE_VERIFY_REDACT: "1"
       CDSE_VERIFY_PREFIX: /tmp/cdse-scheduled-live-api
@@ -54,18 +62,25 @@ jobs:
       - name: Configure DEBUG test build
         run: ./configure --prefix="$CDSE_VERIFY_PREFIX" --enable-DEBUG --enable-TESTDATABASE --enable-BYPASSTLSAUTHINHTTP
 
-      - name: Build and install DEBUG test profile
+      - name: Build DEBUG test profile
         run: |
           make clean
-          make V=1
-          make check
-          make install
+          make -j2 V=1
+
+      - name: Run make check
+        if: matrix.suite == 'check'
+        run: make check
+
+      - name: Install DEBUG test profile
+        if: matrix.suite == 'live'
+        run: make install
 
       - name: Run dual-protocol live API verifier
+        if: matrix.suite == 'live'
         run: TEST/run_debug_components.sh --live-only --web-protocol=both
 
       - name: Upload redacted live verifier artifacts
-        if: always()
+        if: always() && matrix.suite == 'live'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: caumedse-scheduled-live-api-logs

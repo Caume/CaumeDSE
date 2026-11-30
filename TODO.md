@@ -1,7 +1,5 @@
 # TODO
 
-**Next TODO** #153, split long CI verification jobs.
-
 ## Speed Optimizations That Preserve Security and Integrity
 
 - [x] #1 Add deterministic protected lookup columns for searchable encrypted fields.
@@ -1547,7 +1545,8 @@
   - Boundary: the broader legacy embedded-Perl component verifier still uses `detect_leaks=0`; this does not claim that every legacy helper or optional provider profile is leak-clean.
   - Compatibility: ASAN/UBSAN non-web components pass 39 checks with 14 skips; redacted live HTTP/HTTPS verifiers pass 106/107 checks respectively with 13 skips each, and release `make distcheck` passes. Optional HerraduraKEx checks are skipped in these provider-disabled builds.
 
-- [ ] #153 Split long CI verification jobs.
-  - Start with `.github/workflows/herradurakex-ci.yml`. The current-provider job on PR #191 reached its 30-minute limit after about 25 minutes of build and non-web verification and another 4½ minutes of live HTTP/HTTPS checks. The verifier reported 48 non-web and 208 live passes with zero failures before GitHub marked the job canceled. [Job log](https://github.com/Caume/CaumeDSE/actions/runs/46510310332/job/142171535596)
-  - Give current-provider build and non-web verification and live HTTP/HTTPS verification separate jobs and timeout budgets. Keep the legacy-migration profile and both live protocols covered, with redacted logs available from each job.
-  - Compare recent GitHub Actions job timings and split other jobs that routinely approach their limits. Verify on a pull request that the resulting jobs report individual results, retain the same checks, and finish with time to upload diagnostics.
+- [x] #153 Split long CI verification jobs.
+  - The current-provider job on PR #191 reached its 30-minute limit after about 25 minutes of build and non-web verification and another 4½ minutes of live HTTP/HTTPS checks. The verifier reported 48 non-web and 208 live passes with zero failures before GitHub marked the job canceled. [Job log](https://github.com/Caume/CaumeDSE/actions/runs/46510310332/job/142171535596)
+  - HerraduraKEx now runs legacy migration, current-provider non-web verification and current-provider HTTP/HTTPS verification as independent jobs. The non-web jobs have 30-minute limits and the live job has 15 minutes. Each uploads redacted logs.
+  - Two recent scheduled live runs finished within 90 seconds of their 15-minute limit. The scheduled workflow now runs `make check` and the installed HTTP/HTTPS verifier on separate runners. Recent PR CI timings showed that its explicitly timed steps finished comfortably within their limits.
+  - Local validation exercised both live job commands from fresh DEBUG builds. The pinned current-provider build passed 208 checks with 10 skips. The default build passed 202 checks with 14 skips. Workflow and version validators passed.
