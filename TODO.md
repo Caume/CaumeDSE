@@ -1,5 +1,7 @@
 # TODO
 
+**Next TODO** #153, split long CI verification jobs.
+
 ## Speed Optimizations That Preserve Security and Integrity
 
 - [x] #1 Add deterministic protected lookup columns for searchable encrypted fields.
@@ -1544,3 +1546,8 @@
   - Validation: `make check` passes all 3 suites (14 command/ownership, 7 whole-export migration and 20 manager checks) in default and Clang ASAN/UBSAN builds; sanitizer checks use `ASAN_OPTIONS=detect_leaks=1`. Two independent four-client HTTP/mTLS HTTPS manager runs pass with leak-enabled startup and shutdown, without engine leak suppressions. Sanitizer CI now enforces these scoped checks.
   - Boundary: the broader legacy embedded-Perl component verifier still uses `detect_leaks=0`; this does not claim that every legacy helper or optional provider profile is leak-clean.
   - Compatibility: ASAN/UBSAN non-web components pass 39 checks with 14 skips; redacted live HTTP/HTTPS verifiers pass 106/107 checks respectively with 13 skips each, and release `make distcheck` passes. Optional HerraduraKEx checks are skipped in these provider-disabled builds.
+
+- [ ] #153 Split long CI verification jobs.
+  - Start with `.github/workflows/herradurakex-ci.yml`. The current-provider job on PR #191 reached its 30-minute limit after about 25 minutes of build and non-web verification and another 4½ minutes of live HTTP/HTTPS checks. The verifier reported 48 non-web and 208 live passes with zero failures before GitHub marked the job canceled. [Job log](https://github.com/Caume/CaumeDSE/actions/runs/46510310332/job/142171535596)
+  - Give current-provider build and non-web verification and live HTTP/HTTPS verification separate jobs and timeout budgets. Keep the legacy-migration profile and both live protocols covered, with redacted logs available from each job.
+  - Compare recent GitHub Actions job timings and split other jobs that routinely approach their limits. Verify on a pull request that the resulting jobs report individual results, retain the same checks, and finish with time to upload diagnostics.
