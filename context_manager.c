@@ -2108,6 +2108,28 @@ int cmeContextManagerCopyV2ImageReceipt(cmeContextManager *manager, const cmeCon
     return(0);
 }
 
+int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cmeContextBinding *target,
+    const unsigned char requestDigest[32], unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes], size_t *length)
+{
+    static const unsigned char domain[]="CDSE-HKX-FLOOR2-PROMOTION-v1";
+    unsigned char bytes[sizeof(domain)+64];
+    unsigned int written=0;
+    int result;
+
+    _Static_assert(sizeof(bytes)<=cmeContextCopyV2PromotionIntentMaxBytes,"floor-2 promotion intent bound");
+    if (length) *length=0;
+    if (intent) memset(intent,0,cmeContextCopyV2PromotionIntentMaxBytes);
+    if (!intent || !length || !requestDigest) return(1);
+    result=cmeContextBindingCheckCopyTargetV2(manager,target);
+    if (result) return(result);
+    memcpy(bytes,domain,sizeof(domain));
+    memcpy(bytes+sizeof(domain),requestDigest,32);
+    if (!HMAC(EVP_sha256(),manager->key,32,bytes,sizeof(domain)+32,bytes+sizeof(domain)+32,&written) ||
+        written!=32) return(1);
+    memcpy(intent,bytes,sizeof(bytes)); *length=sizeof(bytes);
+    return(0);
+}
+
 int cmeContextManagerCopyPlanBind(cmeContextManager *manager,
     const unsigned char *plan, size_t length, const unsigned char digest[32],
     const cmeContextAnchor *original, const cmeContextMapAnchor *catalog,

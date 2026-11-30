@@ -280,6 +280,9 @@ int cmeContextManagerCopyV2Source(cmeContextManager *manager, const cmeContextBi
 #define cmeContextCopyV2ImageReceiptMaxBytes 384U
 int cmeContextManagerCopyV2ImageReceipt(cmeContextManager *manager, const cmeContextBinding *target,
     const unsigned char imageDigest[32], unsigned char receipt[cmeContextCopyV2ImageReceiptMaxBytes], size_t *length);
+#define cmeContextCopyV2PromotionIntentMaxBytes 128U
+int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cmeContextBinding *target,
+    const unsigned char requestDigest[32], unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes], size_t *length);
 int cmeContextManagerCopyPlanStatus(cmeContextManager *manager, const unsigned char *plan,
     size_t length, const unsigned char digest[32], const cmeContextAnchor *expected,
     const cmeContextMapAnchor *catalog, int *state, cmeContextMap **copy, cmeContextAnchor *next);
