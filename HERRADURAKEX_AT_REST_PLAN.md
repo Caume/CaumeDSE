@@ -4790,5 +4790,50 @@ covers the full body. `receipt-digest` is SHA-256 of the body and HMAC.
 
 Verification requires the original approved receipt digest and reauthenticates
 both images and current authority before reporting `state=verified-v2-image`.
-The receipt authenticates image contents and the current allocation. Durable
-publication will need its own path, custody, and activation checks.
+The receipt authenticates image contents and the current allocation.
+
+## Guarded floor-2 V2 image promotion (#147 phase 56)
+
+Keep the engine, authority and file readers and writers stopped throughout
+promotion. Supply the original schema-7 approval, preview digest and retained
+witness token, the current witness token, and the independently retained image
+and receipt digests. The receipt supplies the phase-55 cell comparison evidence.
+Both promotion actions verify its manager HMAC and check the exact source and
+copy image bytes against the current acknowledged allocation.
+
+Choose canonical absolute staged and destination paths on the same Linux
+filesystem with owner-only `0700` parents. Keep the images, intent and receipt
+outside the registry, witness and export trees. The destination and its SQLite
+sidecar names must be absent before preparation and before the move.
+
+```bash
+promotion_args=(--plan-digest "$preview_digest" --current-witness-token "$current_token"
+    --staged-image "$staged_image" --image-digest "$image_digest"
+    --image-receipt "$receipt" --receipt-digest "$receipt_digest"
+    --destination-image "$destination_image" --promotion-intent "$promotion_intent")
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" --prepare-promotion-v2
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" --promote-v2 \
+    --intent-digest "$intent_digest"
+```
+
+Preparation creates a private signed intent and prints
+`state=promotion-prepared-v2` and `intent-digest`. Review the exact destination
+and retain that digest separately before promoting. If preparation output was
+lost, repeat it with the same inputs while the image is still staged to recover
+the digest. The intent starts with `CDSE-HKX-FLOOR2-PROMOTION-v1` and a NUL byte,
+followed by the 32-byte request digest and the manager's 32-byte HMAC of that
+body. The request digest covers `CDSE-HKX-FLOOR2-PROMOTION-REQUEST-v1` and a NUL
+byte, the receipt and image digests, the two NUL-terminated image paths, and
+both parents' device and inode. The remaining fields cover the image's device,
+inode, owner, group, mode, link count, size, and modification time split into
+seconds and nanoseconds. Numeric fields are eight-byte big-endian integers.
+
+Promotion atomically moves the original inode with Linux no-replace rename,
+syncs both directories and verifies the result before printing
+`state=promoted-v2` and the intent digest. Retry the same promotion with the
+retained digest after an interrupted run. Recovery accepts either the original
+staged image with the destination absent or the original inode and bytes at the
+approved destination with the staging name absent. Keep both private parents,
+the image receipt and the intent for recovery. If custody checks fail, retain
+the artifacts for inspection. Catalog registration and live activation require
+a later phase.

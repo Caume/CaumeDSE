@@ -30,7 +30,8 @@ class CommandTests(unittest.TestCase):
         args = [ADMIN, 'context-copy-plan']
         usage = subprocess.run([*args, '--help'], capture_output=True, timeout=30, check=True)
         for action in ('--preview-v2', '--status-v2', '--commit-v2', '--advance-v2-witness', '--bind-v2',
-                       '--stage-v2', '--approve-staged-v2', '--verify-staged-v2'):
+                       '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
+                       '--promote-v2'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -157,7 +158,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         def preview(witness_token, *, changes=None, password=self.password_file, action='--preview-v2',
                     digest=None, approved_registry=None, current_token=None, target_password=None,
                     output_image=None, staged_image=None, image_digest=None, image_receipt=None,
-                    receipt_digest=None, output=None):
+                    receipt_digest=None, destination_image=None, promotion_intent=None, intent_digest=None,
+                    output=None):
             manifest.write_text(json.dumps(dict(approval, **(changes or {}))))
             args = [ADMIN, 'context-copy-plan', '--approval', manifest, '--confirmed-offline', manifest,
                     '--registry-key-file', self.registry_key, '--witness-directory', self.witness,
@@ -168,7 +170,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                   ('plan-digest', digest), ('approved-registry', approved_registry),
                                   ('current-witness-token', current_token), ('staged-image', staged_image),
                                   ('image-digest', image_digest), ('image-receipt', image_receipt),
-                                  ('receipt-digest', receipt_digest)):
+                                  ('receipt-digest', receipt_digest), ('destination-image', destination_image),
+                                  ('promotion-intent', promotion_intent), ('intent-digest', intent_digest)):
                 if value is not None:
                     args.extend([f'--{option}', value])
             result = self.invoke(args) if output is None else subprocess.run(args, stdout=output,
@@ -493,10 +496,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(list(output.parent.glob('.cdse-image-*')), [])
         self.assertEqual((self.authority_files(), (self.authority / 'registry.sqlite').read_bytes()), authority)
         self.assertEqual(Path(approval['plan']).read_bytes(), preview_bytes)
-        self.check_floor_two_image_receipt(approval, current_token, key, target_password, output, digest,
+        self.check_floor_two_image_receipt(approval, current_token, original_token, key, target_password, output, digest,
                                           run_plan, target_args)
 
-    def check_floor_two_image_receipt(self, approval, current_token, key, target_password, image, image_digest,
+    def check_floor_two_image_receipt(self, approval, current_token, original_token, key, target_password, image, image_digest,
                                      run_plan, target_args):
         receipt = image.with_name('copy.receipt')
         authority = self.authority_files(), (self.authority / 'registry.sqlite').read_bytes()
@@ -559,6 +562,112 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((receipt.read_bytes(), receipt.stat().st_ino), (encoded, receipt_inode))
         self.assertEqual(image.read_bytes(), image_bytes)
         self.assertEqual((self.authority_files(), (self.authority / 'registry.sqlite').read_bytes()), authority)
+        self.check_floor_two_image_promotion(approval, current_token, original_token, image, image_digest,
+                                            receipt, receipt_digest, run_plan)
+
+    def check_floor_two_image_promotion(self, approval, current_token, original_token, image, image_digest,
+                                       receipt, receipt_digest, run_plan):
+        custody = self.root / 'promotion-custody'
+        custody.mkdir(mode=0o700)
+        destination = custody / 'copy.sqlite'
+        intent = image.with_name('promotion.intent')
+        source = Path(approval['source'])
+        preserved = (source, Path(approval['plan']), receipt, self.authority / 'registry.sqlite')
+        before = self.authority_files(), tuple(path.read_bytes() for path in preserved)
+        data, staged_stat = image.read_bytes(), image.stat()
+
+        def command(action='--prepare-promotion-v2', **overrides):
+            options = dict(current_token=current_token, staged_image=image, image_digest=image_digest,
+                           image_receipt=receipt, receipt_digest=receipt_digest, destination_image=destination,
+                           promotion_intent=intent)
+            return run_plan(action, **(options | overrides))
+
+        def denied(action='--prepare-promotion-v2', code=1, **overrides):
+            result = command(action, **overrides)
+            self.assertEqual((result.returncode, result.stdout), (code, b''), result.stderr)
+
+        denied('--promote-v2', intent_digest='00' * 32)
+        denied(code=2, current_token=original_token)
+        denied(receipt_digest='00' * 32)
+        denied(destination_image=source.parent / 'forbidden.sqlite')
+        denied(destination_image=image)
+        denied(promotion_intent=destination.with_name('copy.sqlite-wal'))
+        occupied = self.private('promotion-custody/copy.sqlite', data)
+        denied()
+        self.assertEqual(occupied.read_bytes(), data)
+        occupied.unlink()
+        sidecar = self.private('promotion-custody/copy.sqlite-wal', b'occupied')
+        denied()
+        self.assertEqual(sidecar.read_bytes(), b'occupied')
+        sidecar.unlink()
+        self.assertFalse(intent.exists())
+        self.assertFalse(destination.exists())
+
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = command(output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        else:
+            self.assertEqual(command().returncode, 0)
+        intent_bytes, intent_inode = intent.read_bytes(), intent.stat().st_ino
+        staged_parent, destination_parent = image.parent.stat(), custody.stat()
+        seconds, nanoseconds = divmod(staged_stat.st_mtime_ns, 10**9)
+        identity = (staged_parent.st_dev, staged_parent.st_ino, destination_parent.st_dev, destination_parent.st_ino,
+                    staged_stat.st_dev, staged_stat.st_ino, staged_stat.st_uid, staged_stat.st_gid,
+                    staged_stat.st_mode, staged_stat.st_nlink, staged_stat.st_size, seconds, nanoseconds)
+        request = (b'CDSE-HKX-FLOOR2-PROMOTION-REQUEST-v1\0' + bytes.fromhex(receipt_digest + image_digest) +
+                   os.fsencode(image) + b'\0' + os.fsencode(destination) + b'\0' +
+                   b''.join(value.to_bytes(8, 'big') for value in identity))
+        body = b'CDSE-HKX-FLOOR2-PROMOTION-v1\0' + hashlib.sha256(request).digest()
+        self.assertEqual(intent_bytes, body + hmac.digest(b'k' * 32, body, 'sha256'))
+        self.assertEqual(intent.stat().st_mode & 0o777, 0o600)
+        intent_digest = hashlib.sha256(intent_bytes).hexdigest()
+        prepared = command()
+        self.assertEqual((prepared.returncode, prepared.stdout, prepared.stderr),
+                         (0, f'state=promotion-prepared-v2\nintent-digest={intent_digest}\n'.encode(), b''))
+        self.assertFalse(destination.exists())
+
+        forged = self.private('preview-control/forged.intent', intent_bytes[:-1] + bytes([intent_bytes[-1] ^ 1]))
+        denied('--promote-v2', promotion_intent=forged, intent_digest=hashlib.sha256(forged.read_bytes()).hexdigest())
+        denied('--promote-v2', intent_digest='00' * 32)
+        denied('--promote-v2', intent_digest=intent_digest, destination_image=custody / 'other.sqlite')
+        denied('--promote-v2', intent_digest=intent_digest, current_token=original_token, code=2)
+        backup = custody.with_name('custody-backup')
+        custody.rename(backup)
+        custody.mkdir(mode=0o700)
+        denied('--promote-v2', intent_digest=intent_digest)
+        custody.rmdir()
+        backup.rename(custody)
+        occupied = self.private('promotion-custody/copy.sqlite', data)
+        denied('--promote-v2', intent_digest=intent_digest)
+        self.assertEqual(occupied.read_bytes(), data)
+        held = image.with_name('held.sqlite')
+        image.rename(held)
+        denied('--promote-v2', intent_digest=intent_digest)
+        held.rename(image)
+        occupied.unlink()
+        self.assertEqual(image.stat().st_ino, staged_stat.st_ino)
+
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = command('--promote-v2', intent_digest=intent_digest, output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+            self.assertFalse(image.exists())
+            self.assertEqual(destination.stat().st_ino, staged_stat.st_ino)
+        promoted = command('--promote-v2', intent_digest=intent_digest)
+        self.assertEqual((promoted.returncode, promoted.stdout, promoted.stderr),
+                         (0, f'state=promoted-v2\nintent-digest={intent_digest}\n'.encode(), b''))
+        self.assertFalse(image.exists())
+        self.assertEqual((destination.read_bytes(), destination.stat().st_ino), (data, staged_stat.st_ino))
+        denied()
+        replacement = self.private('promotion-custody/replacement.sqlite', data)
+        os.utime(replacement, ns=(staged_stat.st_atime_ns, staged_stat.st_mtime_ns))
+        os.replace(replacement, destination)
+        denied('--promote-v2', intent_digest=intent_digest)
+        self.assertFalse(image.exists())
+        self.assertEqual(destination.read_bytes(), data)
+        self.assertEqual((intent.read_bytes(), intent.stat().st_ino), (intent_bytes, intent_inode))
+        self.assertEqual((self.authority_files(), tuple(path.read_bytes() for path in preserved)), before)
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

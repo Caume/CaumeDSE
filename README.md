@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.56.0
+# Caume Data Security Engine (CaumeDSE) version 2.57.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -2479,6 +2479,8 @@ configuration rejects the HTTP TLS-auth bypass. It also runs `make distcheck`
 against the generated source archive to verify a clean release build, check,
 install, and uninstall. Verifier, sanitizer, and release-build diagnostics are
 uploaded as short-lived PR artifacts.
+The scheduled live API workflow runs the default DEBUG build and `make check`
+in one job and the installed HTTP and HTTPS verifier in a separate job.
 Workflow actions are pinned to immutable commit SHAs; `.github/dependabot.yml`
 opens weekly update pull requests for those action dependencies. The lightweight
 `TEST/validate_workflow_actions.sh` gate rejects mutable external `uses:`
@@ -2832,9 +2834,10 @@ The current review covers upstream v9.5.23, commit
 The HSKE-NL-A1 security claim remains conditional on upstream's NL-FSCX v1 PRF
 conjecture. `.github/workflows/herradurakex-ci.yml` tests SHA-256-verified headers
 from both this revision and the historical `13e5fb0` revision on each PR.
-The current-header CI job also verifies HTTP and HTTPS storage flows. The large
-Herradura CSV upload has a bounded 120-second request timeout; ordinary live
-requests retain the 20-second timeout.
+The current header runs in separate jobs for non-web compatibility checks
+and live HTTP and HTTPS storage flows. The large Herradura CSV upload has a
+bounded 120-second request timeout. Ordinary live requests retain the
+20-second timeout.
 The at-rest validator inspects engine SQLite databases and the live storage
 directory, excludes installed binaries and input fixtures, and recognizes
 line-wrapped Base64 with an optional 64-character MAC prefix. Its regression
@@ -2945,6 +2948,8 @@ to save a checked V2 copy under the allocated destination contexts.
 Use [floor-2 image approval](HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-v2-image-receipts-147-phase-55)
 to compare the staged copy with the approved source and retain a signed
 receipt for later verification.
+Use [floor-2 image promotion](HERRADURAKEX_AT_REST_PLAN.md#guarded-floor-2-v2-image-promotion-147-phase-56)
+to retain a signed intent and move the approved image into private custody.
 Its optional [schema-2 candidate check](HERRADURAKEX_AT_REST_PLAN.md#legacy-copy-candidate-preflight-147-phase-19)
 verifies complete selected ColumnFile cell coverage and a distinct byte-exact
 legacy candidate under current plan/witness approval. It publishes nothing and

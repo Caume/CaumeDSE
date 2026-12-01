@@ -1346,15 +1346,28 @@ typedef struct
     const unsigned char *imageDigest,*receiptDigest;
 } cmeCopyOwnerV2ReceiptRequest;
 
-static int cmeCopyOwnerCheckV2ImagePath(const char *path, const cmeOfflineArtifact *image)
+static int cmeCopyOwnerCheckV2Parent(const char *path, const cmeOfflineArtifact *artifact)
 {
-    char parent[PATH_MAX];
+    char parent[PATH_MAX],canonical[PATH_MAX];
     struct stat directory;
     size_t length=(size_t)(strrchr(path,'/')-path); /* Validated by cmeOfflineOpen. */
     memcpy(parent,path,length); parent[length]=0;
-    return(cmeOfflineVerify(image) || lstat(parent,&directory) || !S_ISDIR(directory.st_mode) ||
-        directory.st_dev!=image->parent.st_dev || directory.st_ino!=image->parent.st_ino ||
+    return(!realpath(parent,canonical) || strcmp(parent,canonical) ||
+        lstat(parent,&directory) || !S_ISDIR(directory.st_mode) ||
+        directory.st_dev!=artifact->parent.st_dev || directory.st_ino!=artifact->parent.st_ino ||
         directory.st_uid!=geteuid() || (directory.st_mode&07777)!=0700);
+}
+
+static int cmeCopyOwnerCheckV2ImagePath(const char *path, const cmeOfflineArtifact *image)
+{
+    return(cmeCopyOwnerCheckV2Parent(path,image) || cmeOfflineVerify(image));
+}
+
+static int cmeCopyOwnerOpenV2Evidence(const char *path, size_t length, const unsigned char digest[32],
+    cmeOfflineArtifact *artifact)
+{
+    return(cmeOfflineOpenPayload(path,artifact) || artifact->status.st_size!=(off_t)length ||
+        CRYPTO_memcmp(artifact->digest,digest,32));
 }
 
 static int cmeCopyOwnerReceiptV2(cmeContextManager *manager, cmeContextWitness *witness,
@@ -1385,8 +1398,7 @@ static int cmeCopyOwnerReceiptV2(cmeContextManager *manager, cmeContextWitness *
     result=1;
     if (!EVP_Digest(encoded,length,digest,&written,EVP_sha256(),NULL) || written!=32 ||
         (request->receiptDigest && CRYPTO_memcmp(request->receiptDigest,digest,32)) ||
-        (exists && (cmeOfflineOpenPayload(request->receipt,&retainedReceipt) ||
-            retainedReceipt.status.st_size!=(off_t)length || CRYPTO_memcmp(retainedReceipt.digest,digest,32)))) goto done;
+        (exists && cmeCopyOwnerOpenV2Evidence(request->receipt,length,digest,&retainedReceipt))) goto done;
     if (cmeCopyOwnerOpenV2Source(approval,&source) || cmeOfflineOpen(request->image,1,&candidate) ||
         candidate.status.st_size>cmeContextColumnMaxImageBytes || CRYPTO_memcmp(candidate.digest,request->imageDigest,32) ||
         cmeOfflineReadPrivate(approval->values[13],cmeContextColumnMaxImageBytes,&sourceBytes,&sourceLength,cmeOfflineBinaryFile) ||
@@ -1417,6 +1429,153 @@ done:
     free(password); free(targetPassword); free(sourceBytes); free(imageBytes);
     cmeContextBindingFree(&target);
     cmeOfflineClose(&source); cmeOfflineClose(&candidate); cmeOfflineClose(&receipt); cmeOfflineClose(&retainedReceipt);
+    return(result);
+}
+
+typedef struct
+{
+    const char *staged,*destination,*receipt,*intent;
+    const unsigned char *imageDigest,*receiptDigest,*intentDigest;
+} cmeCopyOwnerV2PromotionRequest;
+
+static int cmeCopyOwnerV2PromotionPaths(const cmeOwnerApproval *approval, const cmeCopyOwnerV2PromotionRequest *request)
+{
+    const char *paths[]={request->staged,request->destination,request->receipt,request->intent};
+    size_t i,j,length;
+    for (i=0;i<sizeof(paths)/sizeof(paths[0]);i++)
+    {
+        if (!cmeCopyOwnerOutsideV2(approval,paths[i])) return(1);
+        length=strlen(paths[i]);
+        for (j=0;j<sizeof(paths)/sizeof(paths[0]);j++)
+        {
+            if (i==j || strncmp(paths[i],paths[j],length)) continue;
+            if (!paths[j][length] || !strcmp(paths[j]+length,"-journal") ||
+                !strcmp(paths[j]+length,"-wal") || !strcmp(paths[j]+length,"-shm")) return(1);
+        }
+    }
+    return(0);
+}
+
+static int cmeCopyOwnerV2PromotionDigest(const cmeCopyOwnerV2PromotionRequest *request,
+    const cmeOfflineArtifact *staged, const cmeOfflineArtifact *destination,
+    const cmeOfflineArtifact *image, unsigned char digest[32])
+{
+    static const unsigned char domain[]="CDSE-HKX-FLOOR2-PROMOTION-REQUEST-v1";
+    const struct stat *file=&image->status;
+    /* Rename changes ctime. Each open verifies ctime while the name is held. */
+    const uint64_t identity[]={
+        staged->parent.st_dev,staged->parent.st_ino,destination->parent.st_dev,destination->parent.st_ino,
+        file->st_dev,file->st_ino,file->st_uid,file->st_gid,file->st_mode,file->st_nlink,file->st_size,
+        file->st_mtim.tv_sec,file->st_mtim.tv_nsec
+    };
+    unsigned char encoded[sizeof(identity)];
+    EVP_MD_CTX *hash=NULL;
+    unsigned int written=0;
+    size_t i,j;
+    int result=1;
+
+    if (file->st_dev!=staged->parent.st_dev || file->st_dev!=destination->parent.st_dev ||
+        file->st_size>cmeContextColumnMaxImageBytes || CRYPTO_memcmp(image->digest,request->imageDigest,32)) return(1);
+    for (i=0;i<sizeof(identity)/sizeof(identity[0]);i++)
+        for (j=0;j<8;j++) encoded[i*8+j]=(unsigned char)(identity[i]>>(56-8*j));
+    hash=EVP_MD_CTX_new();
+    if (hash && EVP_DigestInit_ex(hash,EVP_sha256(),NULL) &&
+        EVP_DigestUpdate(hash,domain,sizeof(domain)) &&
+        EVP_DigestUpdate(hash,request->receiptDigest,32) && EVP_DigestUpdate(hash,image->digest,32) &&
+        EVP_DigestUpdate(hash,request->staged,strlen(request->staged)+1) &&
+        EVP_DigestUpdate(hash,request->destination,strlen(request->destination)+1) &&
+        EVP_DigestUpdate(hash,encoded,sizeof(encoded)) &&
+        EVP_DigestFinal_ex(hash,digest,&written) && written==32) result=0;
+    EVP_MD_CTX_free(hash);
+    return(result);
+}
+
+static int cmeCopyOwnerPromoteV2(cmeContextManager *manager, cmeContextWitness *witness,
+    const cmeContextWitnessAnchor *retained, const cmeContextWitnessAnchor *current, const cmeOwnerApproval *approval,
+    const char *const *lookups, const unsigned char planDigest[32], const cmeCopyOwnerV2PromotionRequest *request)
+{
+    cmeOfflineArtifact staged={.file=-1,.directory=-1},destination={.file=-1,.directory=-1};
+    cmeOfflineArtifact source={.file=-1,.directory=-1},image={.file=-1,.directory=-1};
+    cmeOfflineArtifact receipt={.file=-1,.directory=-1},intentParent={.file=-1,.directory=-1};
+    cmeOfflineArtifact intent={.file=-1,.directory=-1};
+    cmeContextBinding *target=NULL;
+    cmeContextAnchor committed={0};
+    unsigned char receiptBytes[cmeContextCopyV2ImageReceiptMaxBytes],receiptDigest[32];
+    unsigned char intentBytes[cmeContextCopyV2PromotionIntentMaxBytes],intentDigest[32],binding[32],readback[32];
+    unsigned int written=0;
+    size_t receiptLength=0,intentLength=0;
+    const char *imagePath;
+    const cmeOfflineArtifact *absent;
+    int result=1,moved,hasIntent;
+
+    if (signal(SIGPIPE,SIG_IGN)==SIG_ERR || cmeCopyOwnerV2PromotionPaths(approval,request) ||
+        cmeOfflineOpen(request->staged,0,&staged) || cmeOfflineOpen(request->destination,0,&destination) ||
+        cmeOfflineOpen(request->intent,0,&intentParent)) goto done;
+    hasIntent=cmeOfflineAbsent(&intentParent);
+    if (request->intentDigest && !hasIntent) goto done;
+    moved=!cmeOfflineAbsent(&staged);
+    if (moved && !request->intentDigest) goto done;
+    imagePath=moved ? request->destination : request->staged;
+    absent=moved ? &staged : &destination;
+    if (cmeOfflineAbsent(absent)) goto done;
+
+    result=cmeCopyOwnerBindV2(manager,witness,retained,current,approval,lookups,planDigest,&target,&committed);
+    if (result) goto done;
+    result=cmeContextManagerCopyV2ImageReceipt(manager,target,request->imageDigest,receiptBytes,&receiptLength);
+    if (result) goto done;
+    result=1;
+    if (!EVP_Digest(receiptBytes,receiptLength,receiptDigest,&written,EVP_sha256(),NULL) || written!=32 ||
+        CRYPTO_memcmp(receiptDigest,request->receiptDigest,32) ||
+        cmeCopyOwnerOpenV2Evidence(request->receipt,receiptLength,receiptDigest,&receipt) ||
+        cmeCopyOwnerOpenV2Source(approval,&source) || cmeOfflineOpen(imagePath,1,&image) ||
+        cmeCopyOwnerV2PromotionDigest(request,&staged,&destination,&image,binding)) goto done;
+    result=cmeContextManagerCopyV2PromotionIntent(manager,target,binding,intentBytes,&intentLength);
+    if (result) goto done;
+    result=1;
+    if (!EVP_Digest(intentBytes,intentLength,intentDigest,&written,EVP_sha256(),NULL) || written!=32 ||
+        (request->intentDigest && CRYPTO_memcmp(request->intentDigest,intentDigest,32)) ||
+        (hasIntent && (cmeCopyOwnerOpenV2Evidence(request->intent,intentLength,intentDigest,&intent) ||
+            fsync(intent.directory) || cmeCopyOwnerCheckV2ImagePath(request->intent,&intent))) ||
+        fsync(receipt.directory) ||
+        cmeCopyOwnerCheckV2Source(approval,&source) || cmeCopyOwnerCheckV2ImagePath(request->receipt,&receipt) ||
+        cmeCopyOwnerCheckV2Parent(request->staged,&staged) || cmeCopyOwnerCheckV2Parent(request->destination,&destination) ||
+        cmeCopyOwnerCheckV2ImagePath(imagePath,&image) || cmeOfflineAbsent(absent)) goto done;
+    result=cmeContextBindingCheckCopyTargetV2(manager,target);
+    if (result) goto done;
+    result=1;
+    if (!request->intentDigest)
+    {
+        if (cmeOfflineSync(&destination,&staged) ||
+            (!hasIntent && (cmeOwnerSave(&intentParent,request->intent,intentBytes,intentLength) ||
+                cmeCopyOwnerOpenV2Evidence(request->intent,intentLength,intentDigest,&intent)))) goto done;
+    }
+    else
+    {
+        if (!moved)
+        {
+            if (cmeOfflineCreate(&destination,&image)) goto done;
+            cmeOfflineClose(&image);
+            if (cmeOfflineOpen(request->destination,1,&image) ||
+                cmeCopyOwnerV2PromotionDigest(request,&staged,&destination,&image,readback) ||
+                CRYPTO_memcmp(binding,readback,32)) goto done;
+        }
+        else if (cmeOfflineSync(&destination,&staged)) goto done;
+        imagePath=request->destination;
+        absent=&staged;
+    }
+    if (cmeCopyOwnerCheckV2Source(approval,&source) || cmeCopyOwnerCheckV2ImagePath(request->receipt,&receipt) ||
+        cmeCopyOwnerCheckV2ImagePath(request->intent,&intent) || cmeCopyOwnerCheckV2ImagePath(imagePath,&image) ||
+        cmeCopyOwnerCheckV2Parent(request->staged,&staged) || cmeCopyOwnerCheckV2Parent(request->destination,&destination) ||
+        cmeOfflineAbsent(absent)) goto done;
+    result=cmeContextBindingCheckCopyTargetV2(manager,target);
+    if (result) goto done;
+    printf("state=%s\nintent-digest=",request->intentDigest ? "promoted-v2" : "promotion-prepared-v2");
+    cmeOwnerPrint(intentDigest,32); putchar('\n');
+    if (fflush(stdout) || ferror(stdout)) result=1;
+done:
+    cmeContextBindingFree(&target);
+    cmeOfflineClose(&staged); cmeOfflineClose(&destination); cmeOfflineClose(&source); cmeOfflineClose(&image);
+    cmeOfflineClose(&receipt); cmeOfflineClose(&intentParent); cmeOfflineClose(&intent);
     return(result);
 }
 
@@ -1508,16 +1667,17 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     const char *orgFile=NULL,*publicationDigestText=NULL,*currentRegistryText=NULL,*currentCatalogText=NULL;
     const char *passwordFile=NULL,*currentWitnessText=NULL,*targetPasswordFile=NULL,*outputImage=NULL;
     const char *stagedImage=NULL,*imageDigestText=NULL,*imageReceipt=NULL,*receiptDigestText=NULL;
+    const char *destinationImage=NULL,*promotionIntent=NULL,*intentDigestText=NULL;
     const char **lookups=NULL;
     char *body=NULL,*keyText=NULL,*witnessText=NULL,*planText=NULL,*orgText=NULL,*intentText=NULL;
     FILE *output=NULL,*diagnostics=NULL;
     unsigned char key[32]={0},witnessKey[32]={0},digest[32],bytes[73],approved[73],*prepared=NULL;
     unsigned char publicationDigest[32],requestDigest[32],*intent=NULL;
-    unsigned char imageDigest[32],receiptDigest[32];
+    unsigned char imageDigest[32],receiptDigest[32],intentDigest[32];
     size_t length=0,i,intentLength=0;
     int result=1,state=0,prepare=0,advance=0,check=0,registered=0,export=0,destination=0;
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
-    int receiptAction=0,verifyReceipt=0;
+    int receiptAction=0,verifyReceipt=0,promotion=0,promote=0;
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
         puts("Usage: caumedse-admin context-copy-plan --approval FILE --confirmed-offline APPROVAL_REALPATH\n"
@@ -1544,6 +1704,9 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "  Schema 7: --approve-staged-v2 | --verify-staged-v2, with --plan-digest SHA256 --current-witness-token TOKEN\n"
              "    --password-file SOURCE_FILE --target-password-file TARGET_FILE --staged-image FILE --image-digest SHA256\n"
              "    --image-receipt FILE; verify also requires --receipt-digest SHA256\n"
+             "  Schema 7: --prepare-promotion-v2 | --promote-v2, with --plan-digest SHA256 --current-witness-token TOKEN\n"
+             "    --staged-image FILE --image-digest SHA256 --image-receipt FILE --receipt-digest SHA256\n"
+             "    --destination-image FILE --promotion-intent FILE; promote also requires --intent-digest SHA256\n"
              "Private schema-1 approval, original pins, independently retained digest/token.\n"
              "Prepare exclusively creates and syncs the plan, never overwrites or allocates IDs.\n"
              "Stop all readers/writers. Retain uncertain files; never reset/blindly regenerate.\n"
@@ -1565,6 +1728,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         if (!strcmp(argv[i],"--prepare") || !strcmp(argv[i],"--preview-v2") || !strcmp(argv[i],"--status-v2") ||
             !strcmp(argv[i],"--commit-v2") || !strcmp(argv[i],"--advance-v2-witness") || !strcmp(argv[i],"--bind-v2") ||
             !strcmp(argv[i],"--stage-v2") || !strcmp(argv[i],"--approve-staged-v2") || !strcmp(argv[i],"--verify-staged-v2") ||
+            !strcmp(argv[i],"--prepare-promotion-v2") || !strcmp(argv[i],"--promote-v2") ||
             !strcmp(argv[i],"--status") ||
             !strcmp(argv[i],"--commit") || !strcmp(argv[i],"--advance-witness") || !strcmp(argv[i],"--check-candidate") ||
             !strcmp(argv[i],"--check-registration") || !strcmp(argv[i],"--check-export") ||
@@ -1590,6 +1754,9 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         else if (!strcmp(argv[i],"--image-digest")) option=&imageDigestText;
         else if (!strcmp(argv[i],"--image-receipt")) option=&imageReceipt;
         else if (!strcmp(argv[i],"--receipt-digest")) option=&receiptDigestText;
+        else if (!strcmp(argv[i],"--destination-image")) option=&destinationImage;
+        else if (!strcmp(argv[i],"--promotion-intent")) option=&promotionIntent;
+        else if (!strcmp(argv[i],"--intent-digest")) option=&intentDigestText;
         else if (!strcmp(argv[i],"--publication-digest")) option=&publicationDigestText;
         else if (!strcmp(argv[i],"--current-registry")) option=&currentRegistryText;
         else if (!strcmp(argv[i],"--current-catalog")) option=&currentCatalogText;
@@ -1612,14 +1779,20 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     stage=!strcmp(action,"--stage-v2");
     verifyReceipt=!strcmp(action,"--verify-staged-v2");
     receiptAction=verifyReceipt || !strcmp(action,"--approve-staged-v2");
-    v2Step=bind || stage || receiptAction || !strcmp(action,"--status-v2") || !strcmp(action,"--commit-v2") ||
+    promote=!strcmp(action,"--promote-v2");
+    promotion=promote || !strcmp(action,"--prepare-promotion-v2");
+    v2Step=bind || stage || receiptAction || promotion || !strcmp(action,"--status-v2") || !strcmp(action,"--commit-v2") ||
         !strcmp(action,"--advance-v2-witness");
     if ((preview || v2Step) && (approval.schema!=7 || orgFile)) goto done;
-    if ((preview || stage || receiptAction)!=!!passwordFile || (bind || stage || receiptAction)!=!!currentWitnessText ||
-        (stage || receiptAction)!=!!targetPasswordFile || stage!=!!outputImage || receiptAction!=!!stagedImage ||
-        receiptAction!=!!imageDigestText || receiptAction!=!!imageReceipt || verifyReceipt!=!!receiptDigestText) goto done;
-    if ((receiptAction && cmeOfflineDecodeHex(imageDigestText,imageDigest,32)) ||
-        (verifyReceipt && cmeOfflineDecodeHex(receiptDigestText,receiptDigest,32))) goto done;
+    if ((preview || stage || receiptAction)!=!!passwordFile ||
+        (bind || stage || receiptAction || promotion)!=!!currentWitnessText ||
+        (stage || receiptAction)!=!!targetPasswordFile || stage!=!!outputImage ||
+        (receiptAction || promotion)!=!!stagedImage || (receiptAction || promotion)!=!!imageDigestText ||
+        (receiptAction || promotion)!=!!imageReceipt || (verifyReceipt || promotion)!=!!receiptDigestText ||
+        promotion!=!!destinationImage || promotion!=!!promotionIntent || promote!=!!intentDigestText) goto done;
+    if (((receiptAction || promotion) && cmeOfflineDecodeHex(imageDigestText,imageDigest,32)) ||
+        ((verifyReceipt || promotion) && cmeOfflineDecodeHex(receiptDigestText,receiptDigest,32)) ||
+        (promote && cmeOfflineDecodeHex(intentDigestText,intentDigest,32))) goto done;
     publicationPrepare=!strcmp(action,"--prepare-publication");
     publication=publicationPrepare || installPrepare || !strcmp(action,"--publication-status");
     destination=publication || !strcmp(action,"--check-destination"); export=destination || !strcmp(action,"--check-export");
@@ -1637,7 +1810,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         cmeOfflineDecodeHex(token,bytes,40)) goto done;
     for (i=0;i<8;i++) retained.revision=(retained.revision<<8)|bytes[i];
     memcpy(retained.digest,bytes+8,32);
-    if (bind || stage || receiptAction)
+    if (currentWitnessText)
     {
         if (cmeOfflineDecodeHex(currentWitnessText,bytes,40)) goto done;
         for (i=0;i<8;i++) bindToken.revision=(bindToken.revision<<8)|bytes[i];
@@ -1665,6 +1838,13 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         cmeCopyOwnerV2ReceiptRequest request={stagedImage,imageReceipt,passwordFile,targetPasswordFile,
             imageDigest,verifyReceipt ? receiptDigest : NULL};
         result=cmeCopyOwnerReceiptV2(manager,witness,&retained,&bindToken,&approval,lookups,digest,&request);
+        goto done;
+    }
+    if (promotion)
+    {
+        cmeCopyOwnerV2PromotionRequest request={stagedImage,destinationImage,imageReceipt,promotionIntent,
+            imageDigest,receiptDigest,promote ? intentDigest : NULL};
+        result=cmeCopyOwnerPromoteV2(manager,witness,&retained,&bindToken,&approval,lookups,digest,&request);
         goto done;
     }
     if (v2Step)

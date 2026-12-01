@@ -8,21 +8,27 @@ on:
 permissions:
   contents: read
 
+env:
+  HKX_CURRENT_REVISION: ad42138af14a40eb3b47127872f39509723c789f
+  HKX_CURRENT_SHA256: cea38121eec69329cd6eab90672e56db4d30c41a7d795428618b3f85529172e8
+
 jobs:
   provider:
     name: HerraduraKEx ${{ matrix.profile }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - profile: legacy-migration
+            timeout: 30
             revision: 13e5fb0346ca5ec81202dee8bb3302633780ec35
             sha256: 0d0b97cf10402f20c1c467086d7e0a0f167105bc426c319ab814fb9646e64b4e
           - profile: current
-            revision: ad42138af14a40eb3b47127872f39509723c789f
-            sha256: cea38121eec69329cd6eab90672e56db4d30c41a7d795428618b3f85529172e8
+            timeout: 30
+          - profile: current-live
+            timeout: 15
     env:
       CDSE_VERIFY_REDACT: "1"
       CDSE_VERIFY_PREFIX: /tmp/cdse-herradura
@@ -43,8 +49,8 @@ jobs:
 
       - name: Fetch pinned upstream header
         env:
-          HKX_REVISION: ${{ matrix.revision }}
-          HKX_SHA256: ${{ matrix.sha256 }}
+          HKX_REVISION: ${{ matrix.revision || env.HKX_CURRENT_REVISION }}
+          HKX_SHA256: ${{ matrix.sha256 || env.HKX_CURRENT_SHA256 }}
         run: |
           mkdir -p "$CDSE_VERIFY_HERRADURAKEX_DIR"
           curl --fail --location --retry 3 \
@@ -56,12 +62,21 @@ jobs:
         run: autoreconf -fi
 
       - name: Build and verify provider and migration policy
+        if: matrix.profile != 'current-live'
         run: TEST/run_debug_components.sh --skip-web
 
+      - name: Build and install current provider for live verification
+        if: matrix.profile == 'current-live'
+        run: |
+          ./configure --prefix="$CDSE_VERIFY_PREFIX" --enable-DEBUG --enable-TESTDATABASE \
+            --enable-BYPASSTLSAUTHINHTTP --enable-HERRADURAKEX \
+            --with-herradurakex="$CDSE_VERIFY_HERRADURAKEX_DIR"
+          make clean
+          make -j2
+          make install
+
       - name: Verify current provider storage over HTTP and HTTPS
-        if: matrix.profile == 'current'
-        env:
-          CDSE_VERIFY_LOG_DIR: /tmp/cdse-herradura-logs/live
+        if: matrix.profile == 'current-live'
         run: TEST/run_debug_components.sh --live-only --web-protocol=both
 
       - name: Upload redacted verifier logs
