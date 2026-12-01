@@ -154,7 +154,7 @@ Supported target names are `aes-256-gcm`, `aes-256-cbc`, and
 `herradura-hske-nla1-aead-256`; NLA1 execution requires a compatible
 Herradura-enabled binary. The example uses AES-GCM/NLA1 mixed inventory.
 Legacy duplex is a compatibility-gated migration source only, never a target;
-NLA2 is unimplemented/demo-only. Obsolete sample aliases are rejected as targets.
+NLA2 is unimplemented. Obsolete sample aliases are rejected as targets.
 
 The planner accepts scopes with MAC/sign metadata. The native command verifies
 source tags and recomputes all declared tags for the target key, salt and

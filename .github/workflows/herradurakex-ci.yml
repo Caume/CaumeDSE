@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  HKX_CURRENT_REVISION: ad42138af14a40eb3b47127872f39509723c789f
+  HKX_CURRENT_REVISION: 3767e90a61a5cb97cc36ce96f20fd5da822e24fa
   HKX_CURRENT_SHA256: cea38121eec69329cd6eab90672e56db4d30c41a7d795428618b3f85529172e8
 
 jobs:
@@ -29,6 +29,10 @@ jobs:
             timeout: 30
           - profile: current-live
             timeout: 15
+          - profile: upstream-incompatible
+            timeout: 5
+            revision: e3a704256f62c38fa0b393d8dc8ab8c23080a10f
+            sha256: 9b2b6858608932def6ec390394c932499750de95c55d17c9c3605cf08f719d50
     env:
       CDSE_VERIFY_REDACT: "1"
       CDSE_VERIFY_PREFIX: /tmp/cdse-herradura
@@ -62,8 +66,30 @@ jobs:
         run: autoreconf -fi
 
       - name: Build and verify provider and migration policy
-        if: matrix.profile != 'current-live'
+        if: matrix.profile == 'legacy-migration' || matrix.profile == 'current'
         run: TEST/run_debug_components.sh --skip-web
+
+      - name: Reject the incompatible upstream storage encoding
+        if: matrix.profile == 'upstream-incompatible'
+        run: |
+          mkdir -p "$CDSE_VERIFY_LOG_DIR"
+          log="$CDSE_VERIFY_LOG_DIR/configure-incompatible.log"
+          if ./configure --enable-HERRADURAKEX \
+            --with-herradurakex="$CDSE_VERIFY_HERRADURAKEX_DIR" >"$log" 2>&1; then
+            echo "Expected the upstream header to fail the CDSE storage probe" >&2
+            exit 1
+          fi
+          grep -F 'HerraduraKEx HSKE-NL-A1 known-answer compatibility probe failed for CDSE storage profile 1' "$log"
+
+      - name: Compare modern NLA1 and NLA3-AEAD against Python vectors
+        if: matrix.profile == 'upstream-incompatible'
+        run: |
+          probe="$RUNNER_TEMP/herradura-modern-aead"
+          log="$CDSE_VERIFY_LOG_DIR/modern-aead.log"
+          cc -std=gnu11 -O2 -I"$CDSE_VERIFY_HERRADURAKEX_DIR" \
+            TEST/herradura_modern_aead_probe.c -o "$probe" -lcrypto
+          "$probe" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
+          cat "$log"
 
       - name: Build and install current provider for live verification
         if: matrix.profile == 'current-live'

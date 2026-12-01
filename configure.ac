@@ -2,7 +2,7 @@
 # Process this file with autoconf to produce a configure script.
 
 AC_PREREQ([2.68])
-AC_INIT([CaumeDSE], [2.58.0], [0h3rr3r4@gmail.com])
+AC_INIT([CaumeDSE], [2.58.1], [0h3rr3r4@gmail.com])
 AM_INIT_AUTOMAKE([dist-bzip2 color-tests readme-alpha])
 AC_CONFIG_SRCDIR([function_tests.c])
 AC_CONFIG_HEADERS([config.h])
@@ -294,18 +294,22 @@ AS_IF([test "x$ENABLE_HERRADURAKEX" = "xyes"], [
 #if KEYBYTES != 32
 # error "CaumeDSE expects HerraduraKEx KEYBYTES to be 32"
 #endif
-void *aead_encrypt_ptr = (void *)hske_nl_aead_encrypt;
-void *aead_decrypt_ptr = (void *)hske_nl_aead_decrypt;
-void *duplex_encrypt_ptr = (void *)hske_nl_v2_duplex_encrypt;
-void *duplex_decrypt_ptr = (void *)hske_nl_v2_duplex_decrypt;
-return (aead_encrypt_ptr == aead_decrypt_ptr || duplex_encrypt_ptr == duplex_decrypt_ptr);
+typedef void (*cdse_hkx_seal)(const BitArray *, const BitArray *, const uint8_t *, size_t,
+                            const uint8_t *, size_t, uint8_t *, uint8_t *);
+typedef int (*cdse_hkx_open)(const BitArray *, const BitArray *, const uint8_t *, size_t,
+                           const uint8_t *, size_t, const uint8_t *, uint8_t *);
+_Static_assert(_Generic(&hske_nl_aead_encrypt, cdse_hkx_seal: 1, default: 0), "HSKE-NL-A1 seal signature");
+_Static_assert(_Generic(&hske_nl_aead_decrypt, cdse_hkx_open: 1, default: 0), "HSKE-NL-A1 open signature");
+_Static_assert(_Generic(&hske_nl_v2_duplex_encrypt, cdse_hkx_seal: 1, default: 0), "legacy duplex seal signature");
+_Static_assert(_Generic(&hske_nl_v2_duplex_decrypt, cdse_hkx_open: 1, default: 0), "legacy duplex open signature");
+return 0;
 		]])],
 		[CDSE_ENABLE_HERRADURAKEX=1],
 		[AC_MSG_ERROR([herradura.h does not expose the expected 256-bit HSKE-NL AEAD API])])
 	AC_MSG_CHECKING([HerraduraKEx HSKE-NL-A1 storage compatibility])
 	AC_RUN_IFELSE([AC_LANG_SOURCE([[#include "TEST/herradura_compat_probe.c"]])],
 		[AC_MSG_RESULT([yes])],
-		[AC_MSG_ERROR([HerraduraKEx HSKE-NL-A1 known-answer compatibility probe failed])],
+		[AC_MSG_ERROR([HerraduraKEx HSKE-NL-A1 known-answer compatibility probe failed for CDSE storage profile 1. Use a header that reproduces the stored format, such as the reviewed pre-v10 CI pin. Upstream v10 and later changed this format.])],
 		[AC_MSG_ERROR([HerraduraKEx storage compatibility must be verified by a native build])])
 	AC_MSG_CHECKING([HerraduraKEx legacy duplex read compatibility])
 	AC_RUN_IFELSE([AC_LANG_SOURCE([[

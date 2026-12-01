@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.58.0
+# Caume Data Security Engine (CaumeDSE) version 2.58.1
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -2812,32 +2812,35 @@ Builds that need HerraduraKEx must opt in explicitly:
 ```
 
 The path may point to a HerraduraKEx repository root or include directory
-containing `herradura.h`. Configure checks for 256-bit key constants and the
-HSKE-NL AEAD entry points, runs a known-answer HSKE-NL-A1 compatibility probe,
-and independently checks legacy duplex read compatibility. These probes require
-a native build; cross-compilation with this provider is rejected. Default builds do not enable Herradura algorithm names
-and reject them instead of falling back to OpenSSL.
+containing `herradura.h`. Configure checks the 256-bit C API signatures and
+matches stored ciphertext and authentication-tag vectors for HSKE-NL-A1.
+It independently checks legacy duplex read compatibility. These probes require
+a native build. Provider-disabled builds use OpenSSL profiles and reject
+Herradura profile names.
 
-Recommended storage profiles:
+Prefer `aes-256-gcm` for new storage. Use the following HerraduraKEx profiles
+when working with existing CaumeDSE data.
 
-- `herradura-hske-nla1-aead-256`: initial PQC-oriented at-rest encryption
-  candidate. Use this first when the deployment has passed the Herradura-enabled
-  DEBUG and live verifier checks.
-- `herradura-hske-duplex-256`: legacy migration readback only, available only
-  when the supplied header matches the original pre-5.0.0 duplex vector. New
-  writes and default selection are rejected. Current upstream duplex is research.
-- `herradura-hske-nla2-256`: metadata only; upstream classifies it as demo-only.
+- `herradura-hske-nla1-aead-256` uses the pre-v10 storage encoding. Use a header
+  that passes the CaumeDSE compatibility verifier.
+- `herradura-hske-duplex-256` supports legacy migration readback only when the
+  header reproduces the original pre-5.0.0 duplex vectors.
+- `herradura-hske-nla2-256` is unimplemented metadata. Upstream's NLA3-AEAD
+  is a candidate for a separately versioned storage profile.
 
-The current review covers upstream v9.5.23, commit
-`ad42138af14a40eb3b47127872f39509723c789f`. `hske-duplex3` (research) and
-`hske-nla3` (demo-only) were considered and are not enabled for CaumeDSE storage.
-The HSKE-NL-A1 security claim remains conditional on upstream's NL-FSCX v1 PRF
-conjecture. `.github/workflows/herradurakex-ci.yml` tests SHA-256-verified headers
-from both this revision and the historical `13e5fb0` revision on each PR.
-The current header runs in separate jobs for non-web compatibility checks
+CI tests SHA-256-pinned headers from the compatible v9.5.69 suite revision
+`3767e90a61a5cb97cc36ce96f20fd5da822e24fa` and the historical `13e5fb0`
+revision. The compatible header runs in separate jobs for non-web checks
 and live HTTP and HTTPS storage flows. The large Herradura CSV upload has a
 bounded 120-second request timeout. Ordinary live requests retain the
 20-second timeout.
+
+The December 2026 review covers upstream suite v20.0.3. Upstream v10 changed
+the NLA1 keystream and v11 changed the hash behind its AEAD tag. CI checks that
+configure rejects the v20.0.3 header for existing storage profile 1. Modern
+Herradura storage needs an explicit profile identifier and migration path.
+[Upstream migration guide](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/MIGRATING.md)
+
 The at-rest validator inspects engine SQLite databases and the live storage
 directory, excludes installed binaries and input fixtures, and recognizes
 line-wrapped Base64 with an optional 64-character MAC prefix. Its regression
