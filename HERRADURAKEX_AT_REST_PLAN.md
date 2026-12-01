@@ -4837,3 +4837,38 @@ approved destination with the staging name absent. Keep both private parents,
 the image receipt and the intent for recovery. If custody checks fail, retain
 the artifacts for inspection. Catalog registration and live activation require
 a later phase.
+
+## Witnessed floor-2 catalog preview (#147 phase 57)
+
+After promotion, keep the engine and file and authority readers and writers
+stopped. Supply the phase-56 promotion arguments, including the independently
+retained intent digest. Choose an unused catalog map name and a new canonical
+absolute preview path in a private `0700` directory outside the export,
+registry, and witness trees.
+
+```bash
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" --preview-v2-catalog \
+    --intent-digest "$intent_digest" --destination-map "$destination_map" --catalog-preview "$catalog_preview"
+```
+
+The command checks the current witness and allocation, the original image
+receipt and promotion intent, and the exact promoted inode and bytes. It
+projects an add-only map from the signed allocation's resource and slots in a
+transaction, computes the next v5 catalog anchor, and rolls the transaction
+back. Occupied map names include tombstones. The source map and current
+catalog and witness remain in place.
+
+Review the map name and the reported `next-catalog`, and independently retain
+the `catalog-preview-digest`. Success reports `state=catalog-preview-v2`.
+The operator can repeat the command with the same inputs to recover those
+values after lost output. An exact retry preserves the existing preview file.
+Catalog commit, witness advancement and runtime registration need separate
+approval and execution.
+
+The preview starts with `CDSE-HKX-FLOOR2-CATALOG-PREVIEW-v1` and a NUL byte.
+It then contains the allocation preview and promotion intent digests of 32
+bytes each, the 73-byte committed registry anchor, the 40-byte current catalog,
+the 40-byte current witness token and the 40-byte projected catalog anchor.
+The map name follows as one length byte and the name bytes. A 32-byte manager
+HMAC covers the preceding bytes. The reported preview digest hashes the full
+artifact with SHA-256.

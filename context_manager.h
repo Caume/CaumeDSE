@@ -283,6 +283,14 @@ int cmeContextManagerCopyV2ImageReceipt(cmeContextManager *manager, const cmeCon
 #define cmeContextCopyV2PromotionIntentMaxBytes 128U
 int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cmeContextBinding *target,
     const unsigned char requestDigest[32], unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes], size_t *length);
+/* Trusted owner preview after physical promotion verification. Project one new
+   map from the exact bound allocation under current witnessed pins and roll
+   back the transaction. The signed preview binds the approved promotion digest
+   and exact successor. Stable nonoverlapping inputs and outputs, 0/1/2. */
+#define cmeContextCopyV2CatalogMaxBytes 512U
+int cmeContextManagerCopyV2CatalogPreview(cmeContextManager *manager, const cmeContextBinding *target,
+    const char *name, const unsigned char intentDigest[32], unsigned char preview[cmeContextCopyV2CatalogMaxBytes],
+    size_t *length, cmeContextMapAnchor *next);
 int cmeContextManagerCopyPlanStatus(cmeContextManager *manager, const unsigned char *plan,
     size_t length, const unsigned char digest[32], const cmeContextAnchor *expected,
     const cmeContextMapAnchor *catalog, int *state, cmeContextMap **copy, cmeContextAnchor *next);

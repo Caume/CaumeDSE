@@ -1436,17 +1436,19 @@ typedef struct
 {
     const char *staged,*destination,*receipt,*intent;
     const unsigned char *imageDigest,*receiptDigest,*intentDigest;
+    const char *destinationMap,*catalogPreview;
 } cmeCopyOwnerV2PromotionRequest;
 
 static int cmeCopyOwnerV2PromotionPaths(const cmeOwnerApproval *approval, const cmeCopyOwnerV2PromotionRequest *request)
 {
-    const char *paths[]={request->staged,request->destination,request->receipt,request->intent};
-    size_t i,j,length;
-    for (i=0;i<sizeof(paths)/sizeof(paths[0]);i++)
+    const char *paths[]={request->staged,request->destination,request->receipt,request->intent,request->catalogPreview};
+    size_t i,j,length,count=sizeof(paths)/sizeof(paths[0]);
+    if (!request->catalogPreview) count--;
+    for (i=0;i<count;i++)
     {
         if (!cmeCopyOwnerOutsideV2(approval,paths[i])) return(1);
         length=strlen(paths[i]);
-        for (j=0;j<sizeof(paths)/sizeof(paths[0]);j++)
+        for (j=0;j<count;j++)
         {
             if (i==j || strncmp(paths[i],paths[j],length)) continue;
             if (!paths[j][length] || !strcmp(paths[j]+length,"-journal") ||
@@ -1490,7 +1492,24 @@ static int cmeCopyOwnerV2PromotionDigest(const cmeCopyOwnerV2PromotionRequest *r
     return(result);
 }
 
-static int cmeCopyOwnerPromoteV2(cmeContextManager *manager, cmeContextWitness *witness,
+static int cmeCopyOwnerSaveV2CatalogPreview(const char *path, const unsigned char *bytes, size_t length,
+    unsigned char digest[32])
+{
+    cmeOfflineArtifact parent={.file=-1,.directory=-1},saved={.file=-1,.directory=-1};
+    unsigned int written=0;
+    int result=1;
+    if (!EVP_Digest(bytes,length,digest,&written,EVP_sha256(),NULL) || written!=32 ||
+        cmeOfflineOpen(path,0,&parent)) goto done;
+    if (!cmeOfflineAbsent(&parent) && cmeOwnerSave(&parent,path,bytes,length)) goto done;
+    if (cmeCopyOwnerOpenV2Evidence(path,length,digest,&saved) || fsync(saved.directory) ||
+        cmeCopyOwnerCheckV2ImagePath(path,&saved)) goto done;
+    result=0;
+done:
+    cmeOfflineClose(&parent); cmeOfflineClose(&saved);
+    return(result);
+}
+
+static int cmeCopyOwnerPromotionV2(cmeContextManager *manager, cmeContextWitness *witness,
     const cmeContextWitnessAnchor *retained, const cmeContextWitnessAnchor *current, const cmeOwnerApproval *approval,
     const char *const *lookups, const unsigned char planDigest[32], const cmeCopyOwnerV2PromotionRequest *request)
 {
@@ -1500,10 +1519,12 @@ static int cmeCopyOwnerPromoteV2(cmeContextManager *manager, cmeContextWitness *
     cmeOfflineArtifact intent={.file=-1,.directory=-1};
     cmeContextBinding *target=NULL;
     cmeContextAnchor committed={0};
+    cmeContextMapAnchor nextCatalog={0};
     unsigned char receiptBytes[cmeContextCopyV2ImageReceiptMaxBytes],receiptDigest[32];
     unsigned char intentBytes[cmeContextCopyV2PromotionIntentMaxBytes],intentDigest[32],binding[32],readback[32];
+    unsigned char catalogBytes[cmeContextCopyV2CatalogMaxBytes],catalogDigest[32];
     unsigned int written=0;
-    size_t receiptLength=0,intentLength=0;
+    size_t receiptLength=0,intentLength=0,catalogLength=0;
     const char *imagePath;
     const cmeOfflineArtifact *absent;
     int result=1,moved,hasIntent;
@@ -1514,7 +1535,7 @@ static int cmeCopyOwnerPromoteV2(cmeContextManager *manager, cmeContextWitness *
     hasIntent=cmeOfflineAbsent(&intentParent);
     if (request->intentDigest && !hasIntent) goto done;
     moved=!cmeOfflineAbsent(&staged);
-    if (moved && !request->intentDigest) goto done;
+    if ((moved && !request->intentDigest) || (!moved && request->catalogPreview)) goto done;
     imagePath=moved ? request->destination : request->staged;
     absent=moved ? &staged : &destination;
     if (cmeOfflineAbsent(absent)) goto done;
@@ -1563,14 +1584,31 @@ static int cmeCopyOwnerPromoteV2(cmeContextManager *manager, cmeContextWitness *
         imagePath=request->destination;
         absent=&staged;
     }
+    if (request->catalogPreview)
+    {
+        result=cmeContextManagerCopyV2CatalogPreview(manager,target,request->destinationMap,intentDigest,
+            catalogBytes,&catalogLength,&nextCatalog);
+        if (result) goto done;
+        result=1;
+        if (cmeCopyOwnerSaveV2CatalogPreview(request->catalogPreview,catalogBytes,catalogLength,catalogDigest)) goto done;
+    }
     if (cmeCopyOwnerCheckV2Source(approval,&source) || cmeCopyOwnerCheckV2ImagePath(request->receipt,&receipt) ||
         cmeCopyOwnerCheckV2ImagePath(request->intent,&intent) || cmeCopyOwnerCheckV2ImagePath(imagePath,&image) ||
         cmeCopyOwnerCheckV2Parent(request->staged,&staged) || cmeCopyOwnerCheckV2Parent(request->destination,&destination) ||
         cmeOfflineAbsent(absent)) goto done;
     result=cmeContextBindingCheckCopyTargetV2(manager,target);
     if (result) goto done;
-    printf("state=%s\nintent-digest=",request->intentDigest ? "promoted-v2" : "promotion-prepared-v2");
-    cmeOwnerPrint(intentDigest,32); putchar('\n');
+    if (request->catalogPreview)
+    {
+        printf("state=catalog-preview-v2\ncatalog-preview-digest=");
+        cmeOwnerPrint(catalogDigest,32); putchar('\n');
+        cmeColumnOwnerAnchor("next-catalog=",nextCatalog.revision,nextCatalog.digest);
+    }
+    else
+    {
+        printf("state=%s\nintent-digest=",request->intentDigest ? "promoted-v2" : "promotion-prepared-v2");
+        cmeOwnerPrint(intentDigest,32); putchar('\n');
+    }
     if (fflush(stdout) || ferror(stdout)) result=1;
 done:
     cmeContextBindingFree(&target);
@@ -1668,6 +1706,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     const char *passwordFile=NULL,*currentWitnessText=NULL,*targetPasswordFile=NULL,*outputImage=NULL;
     const char *stagedImage=NULL,*imageDigestText=NULL,*imageReceipt=NULL,*receiptDigestText=NULL;
     const char *destinationImage=NULL,*promotionIntent=NULL,*intentDigestText=NULL;
+    const char *destinationMap=NULL,*catalogPreviewFile=NULL;
     const char **lookups=NULL;
     char *body=NULL,*keyText=NULL,*witnessText=NULL,*planText=NULL,*orgText=NULL,*intentText=NULL;
     FILE *output=NULL,*diagnostics=NULL;
@@ -1677,7 +1716,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     size_t length=0,i,intentLength=0;
     int result=1,state=0,prepare=0,advance=0,check=0,registered=0,export=0,destination=0;
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
-    int receiptAction=0,verifyReceipt=0,promotion=0,promote=0;
+    int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogPreview=0;
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
         puts("Usage: caumedse-admin context-copy-plan --approval FILE --confirmed-offline APPROVAL_REALPATH\n"
@@ -1707,6 +1746,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "  Schema 7: --prepare-promotion-v2 | --promote-v2, with --plan-digest SHA256 --current-witness-token TOKEN\n"
              "    --staged-image FILE --image-digest SHA256 --image-receipt FILE --receipt-digest SHA256\n"
              "    --destination-image FILE --promotion-intent FILE; promote also requires --intent-digest SHA256\n"
+             "  Schema 7: --preview-v2-catalog uses the same pins as --promote-v2 after promotion\n"
+             "    and requires --destination-map NAME --catalog-preview NEW_FILE\n"
              "Private schema-1 approval, original pins, independently retained digest/token.\n"
              "Prepare exclusively creates and syncs the plan, never overwrites or allocates IDs.\n"
              "Stop all readers/writers. Retain uncertain files; never reset/blindly regenerate.\n"
@@ -1728,7 +1769,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         if (!strcmp(argv[i],"--prepare") || !strcmp(argv[i],"--preview-v2") || !strcmp(argv[i],"--status-v2") ||
             !strcmp(argv[i],"--commit-v2") || !strcmp(argv[i],"--advance-v2-witness") || !strcmp(argv[i],"--bind-v2") ||
             !strcmp(argv[i],"--stage-v2") || !strcmp(argv[i],"--approve-staged-v2") || !strcmp(argv[i],"--verify-staged-v2") ||
-            !strcmp(argv[i],"--prepare-promotion-v2") || !strcmp(argv[i],"--promote-v2") ||
+            !strcmp(argv[i],"--prepare-promotion-v2") || !strcmp(argv[i],"--promote-v2") || !strcmp(argv[i],"--preview-v2-catalog") ||
             !strcmp(argv[i],"--status") ||
             !strcmp(argv[i],"--commit") || !strcmp(argv[i],"--advance-witness") || !strcmp(argv[i],"--check-candidate") ||
             !strcmp(argv[i],"--check-registration") || !strcmp(argv[i],"--check-export") ||
@@ -1757,6 +1798,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         else if (!strcmp(argv[i],"--destination-image")) option=&destinationImage;
         else if (!strcmp(argv[i],"--promotion-intent")) option=&promotionIntent;
         else if (!strcmp(argv[i],"--intent-digest")) option=&intentDigestText;
+        else if (!strcmp(argv[i],"--destination-map")) option=&destinationMap;
+        else if (!strcmp(argv[i],"--catalog-preview")) option=&catalogPreviewFile;
         else if (!strcmp(argv[i],"--publication-digest")) option=&publicationDigestText;
         else if (!strcmp(argv[i],"--current-registry")) option=&currentRegistryText;
         else if (!strcmp(argv[i],"--current-catalog")) option=&currentCatalogText;
@@ -1779,8 +1822,9 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     stage=!strcmp(action,"--stage-v2");
     verifyReceipt=!strcmp(action,"--verify-staged-v2");
     receiptAction=verifyReceipt || !strcmp(action,"--approve-staged-v2");
-    promote=!strcmp(action,"--promote-v2");
-    promotion=promote || !strcmp(action,"--prepare-promotion-v2");
+    catalogPreview=!strcmp(action,"--preview-v2-catalog");
+    intentRequired=catalogPreview || !strcmp(action,"--promote-v2");
+    promotion=intentRequired || !strcmp(action,"--prepare-promotion-v2");
     v2Step=bind || stage || receiptAction || promotion || !strcmp(action,"--status-v2") || !strcmp(action,"--commit-v2") ||
         !strcmp(action,"--advance-v2-witness");
     if ((preview || v2Step) && (approval.schema!=7 || orgFile)) goto done;
@@ -1789,10 +1833,11 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         (stage || receiptAction)!=!!targetPasswordFile || stage!=!!outputImage ||
         (receiptAction || promotion)!=!!stagedImage || (receiptAction || promotion)!=!!imageDigestText ||
         (receiptAction || promotion)!=!!imageReceipt || (verifyReceipt || promotion)!=!!receiptDigestText ||
-        promotion!=!!destinationImage || promotion!=!!promotionIntent || promote!=!!intentDigestText) goto done;
+        promotion!=!!destinationImage || promotion!=!!promotionIntent || intentRequired!=!!intentDigestText ||
+        catalogPreview!=!!destinationMap || catalogPreview!=!!catalogPreviewFile) goto done;
     if (((receiptAction || promotion) && cmeOfflineDecodeHex(imageDigestText,imageDigest,32)) ||
         ((verifyReceipt || promotion) && cmeOfflineDecodeHex(receiptDigestText,receiptDigest,32)) ||
-        (promote && cmeOfflineDecodeHex(intentDigestText,intentDigest,32))) goto done;
+        (intentRequired && cmeOfflineDecodeHex(intentDigestText,intentDigest,32))) goto done;
     publicationPrepare=!strcmp(action,"--prepare-publication");
     publication=publicationPrepare || installPrepare || !strcmp(action,"--publication-status");
     destination=publication || !strcmp(action,"--check-destination"); export=destination || !strcmp(action,"--check-export");
@@ -1843,8 +1888,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     if (promotion)
     {
         cmeCopyOwnerV2PromotionRequest request={stagedImage,destinationImage,imageReceipt,promotionIntent,
-            imageDigest,receiptDigest,promote ? intentDigest : NULL};
-        result=cmeCopyOwnerPromoteV2(manager,witness,&retained,&bindToken,&approval,lookups,digest,&request);
+            imageDigest,receiptDigest,intentRequired ? intentDigest : NULL,destinationMap,catalogPreviewFile};
+        result=cmeCopyOwnerPromotionV2(manager,witness,&retained,&bindToken,&approval,lookups,digest,&request);
         goto done;
     }
     if (v2Step)
