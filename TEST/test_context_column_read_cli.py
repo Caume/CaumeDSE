@@ -31,7 +31,7 @@ class CommandTests(unittest.TestCase):
         usage = subprocess.run([*args, '--help'], capture_output=True, timeout=30, check=True)
         for action in ('--preview-v2', '--status-v2', '--commit-v2', '--advance-v2-witness', '--bind-v2',
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
-                       '--promote-v2'):
+                       '--promote-v2', '--preview-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -159,7 +159,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                     digest=None, approved_registry=None, current_token=None, target_password=None,
                     output_image=None, staged_image=None, image_digest=None, image_receipt=None,
                     receipt_digest=None, destination_image=None, promotion_intent=None, intent_digest=None,
-                    output=None):
+                    destination_map=None, catalog_preview=None, output=None):
             manifest.write_text(json.dumps(dict(approval, **(changes or {}))))
             args = [ADMIN, 'context-copy-plan', '--approval', manifest, '--confirmed-offline', manifest,
                     '--registry-key-file', self.registry_key, '--witness-directory', self.witness,
@@ -171,7 +171,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                   ('current-witness-token', current_token), ('staged-image', staged_image),
                                   ('image-digest', image_digest), ('image-receipt', image_receipt),
                                   ('receipt-digest', receipt_digest), ('destination-image', destination_image),
-                                  ('promotion-intent', promotion_intent), ('intent-digest', intent_digest)):
+                                  ('promotion-intent', promotion_intent), ('intent-digest', intent_digest),
+                                  ('destination-map', destination_map), ('catalog-preview', catalog_preview)):
                 if value is not None:
                     args.extend([f'--{option}', value])
             result = self.invoke(args) if output is None else subprocess.run(args, stdout=output,
@@ -622,6 +623,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(intent_bytes, body + hmac.digest(b'k' * 32, body, 'sha256'))
         self.assertEqual(intent.stat().st_mode & 0o777, 0o600)
         intent_digest = hashlib.sha256(intent_bytes).hexdigest()
+        catalog_preview = image.with_name('catalog.preview')
+        catalog_options = dict(intent_digest=intent_digest, destination_map='new-copy', catalog_preview=catalog_preview)
+        denied('--preview-v2-catalog', **catalog_options)
+        self.assertFalse(catalog_preview.exists())
         prepared = command()
         self.assertEqual((prepared.returncode, prepared.stdout, prepared.stderr),
                          (0, f'state=promotion-prepared-v2\nintent-digest={intent_digest}\n'.encode(), b''))
@@ -659,15 +664,85 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                          (0, f'state=promoted-v2\nintent-digest={intent_digest}\n'.encode(), b''))
         self.assertFalse(image.exists())
         self.assertEqual((destination.read_bytes(), destination.stat().st_ino), (data, staged_stat.st_ino))
+        self.check_floor_two_catalog_preview(approval, current_token, original_token, catalog_options, command)
         denied()
         replacement = self.private('promotion-custody/replacement.sqlite', data)
         os.utime(replacement, ns=(staged_stat.st_atime_ns, staged_stat.st_mtime_ns))
         os.replace(replacement, destination)
         denied('--promote-v2', intent_digest=intent_digest)
+        denied('--preview-v2-catalog', **catalog_options)
         self.assertFalse(image.exists())
         self.assertEqual(destination.read_bytes(), data)
         self.assertEqual((intent.read_bytes(), intent.stat().st_ino), (intent_bytes, intent_inode))
         self.assertEqual((self.authority_files(), tuple(path.read_bytes() for path in preserved)), before)
+
+    def check_floor_two_catalog_preview(self, approval, current_token, original_token, options, run_promotion):
+        path, name = options['catalog_preview'], options['destination_map']
+        registry = self.current()
+        original = approval['catalog']
+        registry_file = self.authority / 'registry.sqlite'
+        before = registry_file.read_bytes()
+
+        def preview(**overrides):
+            return run_promotion('--preview-v2-catalog', **(options | overrides))
+
+        for overrides, code in (
+            ({'destination_map': approval['map']}, 1),
+            ({'destination_map': 'bad name'}, 1),
+            ({'intent_digest': '00' * 32}, 1),
+            ({'intent_digest': None}, 1),
+            ({'current_token': original_token}, 2),
+            ({'catalog_preview': Path(approval['source']).parent / 'forbidden.preview'}, 1),
+        ):
+            rejected = preview(**overrides)
+            self.assertEqual((rejected.returncode, rejected.stdout), (code, b''), rejected.stderr)
+            self.assertFalse(path.exists())
+
+        occupied = self.private('preview-control/catalog.preview', b'occupied')
+        rejected = preview()
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        self.assertEqual(occupied.read_bytes(), b'occupied')
+        occupied.unlink()
+        sidecar = self.private('preview-control/catalog.preview-wal', b'occupied sidecar')
+        rejected = preview()
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        self.assertFalse(path.exists())
+        sidecar.unlink()
+
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = preview(output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        else:
+            self.assertEqual(preview().returncode, 0)
+        encoded, inode = path.read_bytes(), path.stat().st_ino
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        digest = hashlib.sha256(encoded).hexdigest()
+
+        clone = self.root / 'catalog-preview-replay'
+        clone.mkdir(mode=0o700)
+        self.private('catalog-preview-replay/registry.sqlite', before)
+        lookups = approval['lookups']
+        slots = [(lookup, *original_slot[1:]) for lookup, original_slot in zip(lookups, self.ordered)]
+        args = self.map_store_args(slots, name=name, resource=lookups[0], registry=registry, catalog=original)
+        applied = self.command('map-store', *args, directory=clone)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        next_catalog = applied.stdout.decode().strip()
+        self.assertEqual(int(next_catalog[:16], 16), int(original[:16], 16) + 1)
+        plan_digest = hashlib.sha256(Path(approval['plan']).read_bytes()).hexdigest()
+        body = b'CDSE-HKX-FLOOR2-CATALOG-PREVIEW-v1\0' + bytes.fromhex(
+            plan_digest + options['intent_digest'] + registry + original + current_token + next_catalog)
+        body += bytes([len(name)]) + name.encode()
+        self.assertEqual(encoded, body + hmac.digest(b'k' * 32, body, 'sha256'))
+        retry = preview()
+        self.assertEqual((retry.returncode, retry.stdout, retry.stderr), (
+            0, f'state=catalog-preview-v2\ncatalog-preview-digest={digest}\nnext-catalog={next_catalog}\n'.encode(), b''))
+        different = preview(destination_map='another-copy')
+        self.assertEqual((different.returncode, different.stdout), (1, b''), different.stderr)
+        self.assertEqual((path.read_bytes(), path.stat().st_ino), (encoded, inode))
+        self.assertEqual(registry_file.read_bytes(), before)
+        self.assertEqual(self.map_current(), original)
+        self.assertEqual(self.map_read(name=name).returncode, 1)
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

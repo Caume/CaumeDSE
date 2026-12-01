@@ -637,6 +637,7 @@ struct cmeContextBinding
     cmeContextWitness *witness; /* Borrowed by witnessed map and floor-2 target. */
     cmeContextWitnessAnchor acknowledged;
     char *copySource;
+    cmeContextMap *copyTarget;
     unsigned char copySourceDigest[32],copyPlanDigest[32];
     size_t count;
     cmeBoundSlot *slots;
@@ -661,6 +662,7 @@ static int cmeBindingRecordCompare(const void *left, const void *right)
 void cmeContextBindingFree(cmeContextBinding **binding)
 {
     if (!binding || !*binding) return;
+    cmeContextMapFree(&(*binding)->copyTarget);
     free((*binding)->copySource); free((*binding)->slots); free(*binding); *binding=NULL;
 }
 
@@ -1321,10 +1323,12 @@ done:
     cmeManagerStateFree(&state); pthread_mutex_unlock(&manager->mutex); return(result);
 }
 
+typedef enum { cmeMapStore, cmeMapRemove, cmeMapInsert } cmeManagerMapAction;
+
 static int cmeManagerMapWrite(cmeContextManager *manager, const char *name, const char *resource,
                               unsigned int role, const cmeContextSlot *slots, size_t count,
                               const cmeContextAnchor *expected, const cmeContextMapAnchor *mapExpected,
-                              cmeContextMapAnchor *published, int remove,
+                              cmeContextMapAnchor *published, cmeManagerMapAction action,
                               const cmeContextMapAnchor *approved, int commit)
 {
     cmeManagerState state={0};
@@ -1334,7 +1338,7 @@ static int cmeManagerMapWrite(cmeContextManager *manager, const char *name, cons
     unsigned char tag[32];
     size_t i;
     sqlite3_int64 changes;
-    int result=1,step,pending;
+    int result=1,step,pending,remove=action==cmeMapRemove;
     if (mapExpected) { copy=*mapExpected; mapExpected=&copy; }
     if (published) memset(published,0,sizeof(*published));
     if (!manager || !published || !expected || !mapExpected || cmeManagerName(name,1)) return(1);
@@ -1356,7 +1360,8 @@ static int cmeManagerMapWrite(cmeContextManager *manager, const char *name, cons
     step=sqlite3_step(stmt);
     if (step==SQLITE_ROW)
     {
-        if (!sqlite3_column_int(stmt,2) || (!remove && (strcmp(resource,(const char *)sqlite3_column_text(stmt,0)) ||
+        if (action==cmeMapInsert || !sqlite3_column_int(stmt,2) ||
+            (!remove && (strcmp(resource,(const char *)sqlite3_column_text(stmt,0)) ||
             role!=(unsigned int)sqlite3_column_int(stmt,1)))) goto done;
     }
     else if (step!=SQLITE_DONE || remove) goto done;
@@ -1412,20 +1417,20 @@ int cmeContextManagerMapStore(cmeContextManager *manager, const char *name, cons
                               const cmeContextAnchor *expected, const cmeContextMapAnchor *mapExpected,
                               cmeContextMapAnchor *published)
 {
-    return(cmeManagerMapWrite(manager,name,resource,role,slots,count,expected,mapExpected,published,0,NULL,1));
+    return(cmeManagerMapWrite(manager,name,resource,role,slots,count,expected,mapExpected,published,cmeMapStore,NULL,1));
 }
 
 int cmeContextManagerMapRemove(cmeContextManager *manager, const char *name,
                                const cmeContextAnchor *expected, const cmeContextMapAnchor *mapExpected,
                                cmeContextMapAnchor *published)
 {
-    return(cmeManagerMapWrite(manager,name,NULL,0,NULL,0,expected,mapExpected,published,1,NULL,1));
+    return(cmeManagerMapWrite(manager,name,NULL,0,NULL,0,expected,mapExpected,published,cmeMapRemove,NULL,1));
 }
 
 int cmeContextManagerMapRemovePlan(cmeContextManager *manager, const char *name,
     const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog, cmeContextMapAnchor *next)
 {
-    return(cmeManagerMapWrite(manager,name,NULL,0,NULL,0,registry,catalog,next,1,NULL,0));
+    return(cmeManagerMapWrite(manager,name,NULL,0,NULL,0,registry,catalog,next,cmeMapRemove,NULL,0));
 }
 
 int cmeContextManagerMapRemoveApproved(cmeContextManager *manager, const char *name,
@@ -1433,7 +1438,7 @@ int cmeContextManagerMapRemoveApproved(cmeContextManager *manager, const char *n
 {
     cmeContextMapAnchor published={0};
     if (!next) return(1);
-    return(cmeManagerMapWrite(manager,name,NULL,0,NULL,0,registry,catalog,&published,1,next,1));
+    return(cmeManagerMapWrite(manager,name,NULL,0,NULL,0,registry,catalog,&published,cmeMapRemove,next,1));
 }
 
 void cmeContextMapFree(cmeContextMap **map)
@@ -2050,6 +2055,7 @@ int cmeContextManagerCopyPreviewV2Bind(cmeContextManager *manager, cmeContextWit
     candidate->mapped=cmeBindingCopyTargetV2; candidate->mapAnchor=*catalog;
     candidate->witness=witness; candidate->acknowledged=*acknowledged;
     candidate->copySource=source; source=NULL;
+    candidate->copyTarget=copy; copy=NULL;
     memcpy(candidate->copySourceDigest,pins->imageDigest,32);
     memcpy(candidate->copyPlanDigest,digest,32);
     result=cmeContextBindingCheckCopyTargetV2(manager,candidate);
@@ -2127,6 +2133,45 @@ int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cme
     if (!HMAC(EVP_sha256(),manager->key,32,bytes,sizeof(domain)+32,bytes+sizeof(domain)+32,&written) ||
         written!=32) return(1);
     memcpy(intent,bytes,sizeof(bytes)); *length=sizeof(bytes);
+    return(0);
+}
+
+int cmeContextManagerCopyV2CatalogPreview(cmeContextManager *manager, const cmeContextBinding *target,
+    const char *name, const unsigned char intentDigest[32], unsigned char preview[cmeContextCopyV2CatalogMaxBytes],
+    size_t *length, cmeContextMapAnchor *next)
+{
+    static const unsigned char domain[]="CDSE-HKX-FLOOR2-CATALOG-PREVIEW-v1";
+    unsigned char bytes[cmeContextCopyV2CatalogMaxBytes],registry[CME_ANCHOR_BYTES],tag[32];
+    cmeMapEncoding encoded={bytes,0};
+    cmeContextMapAnchor planned={0};
+    const cmeContextMap *allocation;
+    unsigned int written=0;
+    int result;
+
+    _Static_assert(sizeof(domain)+64+CME_ANCHOR_BYTES+120+129+32<=sizeof(bytes),"floor-2 catalog preview bound");
+    if (length) *length=0;
+    if (next) memset(next,0,sizeof(*next));
+    if (preview) memset(preview,0,cmeContextCopyV2CatalogMaxBytes);
+    if (!preview || !length || !next || !intentDigest || cmeManagerName(name,1)) return(1);
+    result=cmeContextBindingCheckCopyTargetV2(manager,target);
+    if (result) return(result);
+    allocation=target->copyTarget;
+    if (!allocation || allocation->role!=4 || target->anchor.minimumFormat!=2) return(1);
+    result=cmeManagerMapWrite(manager,name,allocation->resource,allocation->role,allocation->slots,allocation->count,
+        &target->anchor,&target->mapAnchor,&planned,cmeMapInsert,NULL,0);
+    if (result) return(result);
+    if (cmeManagerAnchorPack(&target->anchor,registry) || cmeMapAppend(&encoded,domain,sizeof(domain)) ||
+        cmeMapAppend(&encoded,target->copyPlanDigest,32) || cmeMapAppend(&encoded,intentDigest,32) ||
+        cmeMapAppend(&encoded,registry,sizeof(registry)) ||
+        cmeMapNumber(&encoded,target->mapAnchor.revision,8) || cmeMapAppend(&encoded,target->mapAnchor.digest,32) ||
+        cmeMapNumber(&encoded,target->acknowledged.revision,8) || cmeMapAppend(&encoded,target->acknowledged.digest,32) ||
+        cmeMapNumber(&encoded,planned.revision,8) || cmeMapAppend(&encoded,planned.digest,32) ||
+        cmeCopyText(&encoded,name) ||
+        !HMAC(EVP_sha256(),manager->key,32,bytes,encoded.length,tag,&written) || written!=32 ||
+        cmeMapAppend(&encoded,tag,32)) return(1);
+    result=cmeContextBindingCheckCopyTargetV2(manager,target);
+    if (result) return(result);
+    memcpy(preview,bytes,encoded.length); *length=encoded.length; *next=planned;
     return(0);
 }
 
