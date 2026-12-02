@@ -52,82 +52,90 @@ The first HerraduraKEx implementation must not change these areas:
 
 ## Upstream HerraduraKEx Findings
 
-Primary upstream sources reviewed:
+The December 1, 2026 review for TODO #154 covers suite v20.0.3 at
+`e3a704256f62c38fa0b393d8dc8ab8c23080a10f`. The latest published GitHub
+release tag is v2.0.0. The suite version identifies the C code reviewed here.
+[Suite README](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/README.md)
+· [Published release](https://github.com/Caume/HerraduraKEx/releases/tag/v2.0.0)
 
-- `https://github.com/Caume/HerraduraKEx`
-- `https://github.com/Caume/HerraduraKEx/blob/master/README.md`
-- `https://github.com/Caume/HerraduraKEx/blob/master/llms.txt`
-- `https://github.com/Caume/HerraduraKEx/blob/master/spec/herradura-protocol-spec.json`
-- `https://github.com/Caume/HerraduraKEx/blob/master/docs/INTRODUCTION.md`
-- `https://github.com/Caume/HerraduraKEx/blob/master/docs/TUTORIAL.md`
-- `https://github.com/Caume/HerraduraKEx/blob/master/herradura.h`
+CaumeDSE calls the external 256-bit, header-only C API, supplied under MIT or
+GPLv3 terms. The signatures of
+`hske_nl_aead_encrypt`, `hske_nl_aead_decrypt`, and the two
+`hske_nl_v2_duplex_*` functions still match CaumeDSE's calls. Upstream v10
+increased the NLA1 keystream and MAC-key derivation from 64 to 192 rounds at
+256 bits. Upstream v11 changed HFSCX-256 compression and the resulting AEAD
+tags. The v20.0.3 header consequently fails CaumeDSE's existing profile-1
+storage vectors for both `CDSEHKX1` and `CDSEHKX2`, which use the same provider
+construction. [C header](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/herradura.h)
+· [Migration guide](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/MIGRATING.md#24-nl-fscx-v1s-modes-run-3n4-rounds-v1000)
 
-Reviewed upstream reference:
-
-- `Caume/HerraduraKEx` `master` commit
-  `ad42138af14a40eb3b47127872f39509723c789f` (v9.5.23).
-- Historical storage/vector reference:
-  `13e5fb0346ca5ec81202dee8bb3302633780ec35` (pre-5.0.0).
-
-Relevant implementation facts:
-
-- The repository provides a header-only C API in `herradura.h`.
-- CaumeDSE uses the direct header-only C API, not the FFI shim.
-- `herradura.h` uses 256-bit key material for the reviewed symmetric paths.
-- Upstream classifies `hske-nla1`, `hfscx-256`, and `hfscx-256-ds` as production
-  under explicit conjectured assumptions. `hske-duplex` and `hske-duplex3` are
-  research; `hske-nla2` and `hske-nla3` are demo-only. Newer v3 variants are
-  considered but deliberately not enabled for at-rest writes.
-- Upstream marks classical `hske` as not quantum-resistant.
-- Upstream marks Stern-based HPKE/HPKS flows as demo-only or dependent on
-  production decoder/round requirements. They are not appropriate for the
-  first CDSE storage implementation.
-- Current upstream declares dual GPLv3/MIT licensing. The header is supplied
-  externally; this integration does not vendor upstream code.
+The compatible CI reference is v9.5.69 at
+`3767e90a61a5cb97cc36ce96f20fd5da822e24fa`, immediately before the v10
+transition. Its header bytes match the previous v9.5.23 CI pin. The
+pre-5.0.0 reference `13e5fb0346ca5ec81202dee8bb3302633780ec35` also reproduces
+the historical duplex vectors. CI verifies the header SHA-256 for each pin
+and includes a v20.0.3 rejection job.
+[Compatible revision](https://github.com/Caume/HerraduraKEx/tree/3767e90a61a5cb97cc36ce96f20fd5da822e24fa)
 
 ## Algorithm Recommendations
 
-### Primary Candidate: `herradura-hske-nla1-aead-256`
+### Existing profile 1
 
-Use this as the first PQC-oriented storage encryption candidate if CDSE tests
-confirm the upstream C function handles arbitrary-length protected values:
-
-- Upstream API of interest: `hske_nl_aead_encrypt()` and
-  `hske_nl_aead_decrypt()`.
-- Fit for CDSE: randomized AEAD maps closely to the existing AES-GCM storage
-  model where encrypted bytes are stored with an authentication tag.
-- Required CDSE checks: round-trip variable-size fields, empty fields,
-  multi-kilobyte raw file parts, modified nonce, modified tag, modified
-  ciphertext, wrong key, wrong salt, and malformed frame.
+Use AES-GCM for new deployments. Existing
+`herradura-hske-nla1-aead-256` stores use the compatible pre-v10 encoding.
+Upstream limits the older NLA1 security claim to a bounded amount of data per
+key and gives its historical keyed-HFSCX tag no production rating. Its newer
+NLA1 construction rests on an explicit PRF conjecture and needs separate
+storage identifiers and migration review. [Upstream security classifications](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/SECURITY.md)
 
 ### Legacy Migration Only: `herradura-hske-duplex-256`
 
 Upstream v5.0.0 changed the v2 permutation and broke old duplex ciphertexts.
 The existing `CDSEHKX1` profile id 2 is reserved for the original construction.
 New writes and default selection are rejected. Readback is enabled only when
-configure reproduces the historical known-answer tag. Current headers fail
+configure reproduces the historical known-answer ciphertext and tags. Current headers fail
 that probe and reject legacy frames before invoking the changed algorithm.
 Re-protect all legacy duplex values to AES-GCM or HSKE-NL-A1 with a compatible
 pre-5.0.0 header and verify complete readback before upgrading. Back up data first.
 The current duplex and duplex3 constructions are research, so neither gets a
 new writable storage profile in this change.
 
-### Experimental Candidate: `herradura-hske-nla2-256`
+### Candidate for a new profile: NLA3-AEAD
 
-Keep this as an unimplemented, demo-only metadata profile:
+Review `hske_nla3_aead_encrypt` and `hske_nla3_aead_decrypt` for a future opt-in
+profile. Upstream prefers the conjecture-based NLA3 block construction over
+NLA2. Its separate AEAD API supplies the nonce and tag needed for stored
+values. NLA2 remains unimplemented metadata in CaumeDSE. Both duplex variants
+remain classified as research. Compare modern NLA1 and NLA3-AEAD against
+independent vectors, tamper tests, representative storage sizes and an
+offline migration with verified readback before choosing a new profile.
+[Upstream API reference](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/llms.txt)
+· [Upstream protocol spec](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/spec/herradura-protocol-spec.json)
 
-- Fit for CDSE: may be useful where a reversible permutation-style construction
-  is intentionally desired.
-- Limit: do not make it the default storage profile unless a concrete storage
-  use case and integrity construction are documented.
+`TEST/herradura_modern_aead_probe.c` compares both modern C APIs with
+SHA-256 digests of the ciphertext and tag produced by the upstream Python
+port at the reviewed revision. Its source SHA-256 is
+`a5abffbf65fad012b93d1875047c19639a667d1e942ff8225fec6b706ba40a77`.
+The inputs in the C probe reproduce those passed to Python's
+`hske_nl_aead_encrypt` and `hske_nla3_aead_encrypt`. The cases cover binary
+associated data and lengths of 0, 1, 31, 32, 33, 97, and 4,097 bytes.
+[Upstream Python implementation](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/Herradura%20cryptographic%20suite.py)
+
+Both C APIs reproduced the reference ciphertext and tag and refused
+altered key, nonce, associated data, ciphertext, tag, truncation, and
+cross-algorithm opens without writing to the output buffer. CI runs this
+standalone comparison in the v20.0.3 rejection job. The comparison establishes
+implementation parity for the tested inputs. Selection of a storage format
+and migration from `CDSEHKX1` and `CDSEHKX2` are still open under #154.
 
 ### Hash/MAC Candidates: `hfscx-256` and `hfscx-256-ds`
 
 Treat these as candidates for Herradura-native MAC or domain-separated integrity
 work after the AEAD storage frame is stable:
 
-- Existing compatibility path: keep `cmeHMACByteString()` and
-  `cmeDefaultMACAlg` behavior unchanged in the first implementation.
+- Use existing HMAC behavior for current database formats. Review a separately
+  identified integrity format under #150 because the upstream hash changed
+  in v10 and v11.
 - Future option: evaluate domain-separated `hfscx-256-ds` for new
   Herradura-only metadata once mixed AES/Herradura databases are supported.
 
@@ -135,7 +143,8 @@ work after the AEAD storage frame is stable:
 
 Do not use HKEX-RNL for direct SQLite field encryption:
 
-- Fit for CDSE: future key-wrapping, offline key-establishment, or
+- Fit for CDSE: evaluate the upstream n=1024 profile under #151 for
+  key wrapping, offline key establishment, or
   organization-key rotation workflows.
 - Initial storage plan: not needed because CDSE already receives an
   organization key for at-rest encryption and does not need a transport
@@ -271,10 +280,10 @@ When enabled, configure verifies:
 - `herradura.h` is available.
 - `KEYBITS` is 256.
 - `KEYBYTES` is 32.
-- `hske_nl_aead_encrypt()` and `hske_nl_aead_decrypt()` are exposed by the
-  header.
-- The HSKE-NL-A1 known-answer tag and decrypt match the original storage vector.
-- The legacy duplex known-answer tag determines whether profile id 2 can be read.
+- The HSKE-NL-A1 and duplex encrypt and decrypt functions have the exact
+  signatures used by the adapter.
+- HSKE-NL-A1 matches the fixed stored ciphertext, tag and empty-input vectors.
+- The legacy duplex vectors determine whether profile id 2 can be read.
 - Width-aware headers are initialized with `BA_INIT`; historical headers use
   the byte-array initializer. Provider cross-builds are rejected because these
   compatibility probes must execute.
@@ -282,9 +291,8 @@ When enabled, configure verifies:
 This integration uses an externally supplied header. HSKE-NL-A1 encryption is
 available for direct wrapper calls and as an opt-in default storage profile in
 Herradura-enabled builds. Default builds reject Herradura profile names.
-The pinned-header CI matrix tests both reviewed revisions and verifies their
-SHA-256 digests before building. New dependency revisions require compatibility
-review rather than silently changing the cryptographic construction.
+The CI matrix checks the two compatible revisions and the v20.0.3 rejection.
+Each job verifies the header's SHA-256 digest before configure.
 
 ## Wrapper Status
 

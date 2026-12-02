@@ -80,14 +80,15 @@ argument on ordinary upload or read requests.
 
 Use these rules in generated plans:
 
-- Prefer `herradura-hske-nla1-aead-256` as the initial PQC-oriented SQLite
-  at-rest candidate after verifier coverage passes.
+- Prefer AES-GCM for new storage. Use `herradura-hske-nla1-aead-256` with a
+  header that passes the pre-v10 CaumeDSE storage compatibility verifier.
 - Treat `herradura-hske-duplex-256` as legacy migration readback only when the
   header passes the historical pre-5.0.0 compatibility probe. Never select it
   as a default or new-write/re-protection destination. Require backup and
   complete migration to NLA1 or AES-GCM before upgrading the header.
-- Treat `herradura-hske-nla2-256` as unimplemented, demo-only metadata.
-  Duplex3 (research) and NLA3 (demo-only) are not enabled for storage.
+- Treat `herradura-hske-nla2-256` as unimplemented metadata. The
+  [upstream review](HERRADURAKEX_AT_REST_PLAN.md#upstream-herradurakex-findings)
+  covers newer candidates and their migration requirements.
 - Treat `hfscx-256` and `hfscx-256-ds` as future Herradura-native hash/MAC
   candidates, not replacements for existing compatibility HMAC behavior.
 - Do not use `hkex-rnl` for direct SQLite field encryption; reserve it for

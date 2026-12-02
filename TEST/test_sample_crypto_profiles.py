@@ -121,7 +121,7 @@ class SampleCryptoProfilesTest(unittest.TestCase):
             with self.subTest(filename=filename):
                 text = " ".join((ROOT / filename).read_text(encoding="utf-8").split()).lower()
                 for marker in (DUPLEX, "legacy migration readback only", NLA2,
-                               "unimplemented, demo-only metadata"):
+                               "unimplemented metadata"):
                     self.assertTrue(marker in text, f"{filename}: missing policy statement {marker!r}")
                 for obsolete in ("duplex-256` as an evaluation", "duplex-256` is available for evaluation",
                                  "duplex-256` for variable-size fields", "nla2-256` remains experimental",
