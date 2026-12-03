@@ -146,7 +146,7 @@ void cmeContextWitnessClose(cmeContextWitness **witness)
     free(*witness); *witness=NULL;
 }
 
-int cmeContextWitnessOpen(const char *directory, int create, const unsigned char key[32],
+static int cmeWitnessOpen(const char *directory, int create, int readOnly, const unsigned char key[32],
                           const unsigned char deployment[16], const unsigned char organization[16],
                           const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog,
                           cmeContextWitness **witness)
@@ -188,8 +188,9 @@ int cmeContextWitnessOpen(const char *directory, int create, const unsigned char
     candidate->device=file.st_dev; candidate->inode=file.st_ino;
     /* Do not open/close an extra existing-DB fd: it can drop SQLite POSIX locks. */
     if (cmeWitnessPrivate(candidate) || sqlite3_open_v2(path,&candidate->db,
-        SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK || cmeWitnessPrivate(candidate) ||
-        sqlite3_busy_timeout(candidate->db,5000)!=SQLITE_OK || sqlite3_exec(candidate->db,
+        (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE)|SQLITE_OPEN_FULLMUTEX|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK ||
+        cmeWitnessPrivate(candidate) || sqlite3_busy_timeout(candidate->db,5000)!=SQLITE_OK || sqlite3_exec(candidate->db,
+        readOnly ? "PRAGMA query_only=ON; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;" :
         "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;",
         NULL,NULL,NULL)!=SQLITE_OK) goto done;
     if (sqlite3_prepare_v2(candidate->db,
@@ -220,6 +221,19 @@ done:
     if (fd>=0) close(fd);
     if (candidate && candidate->db && !sqlite3_get_autocommit(candidate->db)) sqlite3_exec(candidate->db,"ROLLBACK",NULL,NULL,NULL);
     cmeContextWitnessClose(&candidate); return(result);
+}
+
+int cmeContextWitnessOpen(const char *directory, int create, const unsigned char key[32],
+    const unsigned char deployment[16], const unsigned char organization[16],
+    const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog, cmeContextWitness **witness)
+{
+    return(cmeWitnessOpen(directory,create,0,key,deployment,organization,registry,catalog,witness));
+}
+
+int cmeContextWitnessOpenReadOnly(const char *directory, const unsigned char key[32],
+    const unsigned char deployment[16], const unsigned char organization[16], cmeContextWitness **witness)
+{
+    return(cmeWitnessOpen(directory,0,1,key,deployment,organization,NULL,NULL,witness));
 }
 
 int cmeContextWitnessFetch(cmeContextWitness *witness, cmeContextWitnessState *state)

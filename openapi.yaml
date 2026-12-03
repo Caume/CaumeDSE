@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.63.0
+  version: 2.64.0
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -985,10 +985,11 @@ paths:
         contentRows GET permission, and an explicit operator binding for this
         organization and storage. Operators can pin the document identifier
         directly or require an active catalog registration that matches the
-        original release. Returns the bytes of the logical data/value cell
-        as lowercase hexadecimal. Every read verifies the original release,
-        current witness, and published image. The default configuration
-        disables this route.
+        original release. Registered floor-2 copies require an explicit
+        document binding and the independently retained live-read digest.
+        Returns the bytes of the logical data/value cell as lowercase
+        hexadecimal. Every read verifies the release proof, current witness,
+        and published image. The default configuration disables this route.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"

@@ -33,7 +33,8 @@ void cmeOfflineClose(cmeOfflineArtifact *artifact)
     artifact->file=-1; artifact->directory=-1;
 }
 
-static int cmeOfflineRead(const char *path, int content, int sqlite, cmeOfflineArtifact *artifact)
+static int cmeOfflineRead(const char *path, int content, int sqlite, int readOnly,
+    size_t maximum, cmeOfflineArtifact *artifact)
 {
     char parent[PATH_MAX],canonical[PATH_MAX],*slash;
     unsigned char buffer[16384];
@@ -55,11 +56,11 @@ static int cmeOfflineRead(const char *path, int content, int sqlite, cmeOfflineA
         !artifact->parent.st_nlink) goto done;
     if (!content) { result=0; goto done; }
     if (!realpath(path,canonical) || strcmp(path,canonical) || cmeOfflineSidecars(artifact)) goto done;
-    artifact->file=openat(artifact->directory,artifact->name,O_RDWR|O_NOFOLLOW|O_NONBLOCK);
+    artifact->file=openat(artifact->directory,artifact->name,(readOnly ? O_RDONLY : O_RDWR)|O_NOFOLLOW|O_NONBLOCK);
     if (artifact->file<0 || fstat(artifact->file,&artifact->status) || !S_ISREG(artifact->status.st_mode) ||
         artifact->status.st_uid!=geteuid() || (artifact->status.st_mode&07777)!=0600 ||
         artifact->status.st_nlink!=1 || artifact->status.st_size<(sqlite ? 100 : 1) ||
-        artifact->status.st_size>cmeOfflineMaxBytes || fsync(artifact->file)) goto done;
+        (uint64_t)artifact->status.st_size>maximum || (!readOnly && fsync(artifact->file))) goto done;
     hash=EVP_MD_CTX_new();
     if (!hash || !EVP_DigestInit_ex(hash,EVP_sha256(),NULL)) goto done;
     while (offset<artifact->status.st_size)
@@ -87,12 +88,17 @@ done:
 
 int cmeOfflineOpen(const char *path, int content, cmeOfflineArtifact *artifact)
 {
-    return(cmeOfflineRead(path,content,1,artifact));
+    return(cmeOfflineRead(path,content,1,0,cmeOfflineMaxBytes,artifact));
+}
+
+int cmeOfflineOpenReadOnly(const char *path, size_t maximum, cmeOfflineArtifact *artifact)
+{
+    return(cmeOfflineRead(path,1,1,1,maximum,artifact));
 }
 
 int cmeOfflineOpenPayload(const char *path, cmeOfflineArtifact *artifact)
 {
-    return(cmeOfflineRead(path,1,0,artifact));
+    return(cmeOfflineRead(path,1,0,0,cmeOfflineMaxBytes,artifact));
 }
 
 int cmeOfflineSync(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)
@@ -110,6 +116,20 @@ int cmeOfflineVerifyFile(const cmeOfflineArtifact *artifact)
 int cmeOfflineVerify(const cmeOfflineArtifact *artifact)
 {
     return(cmeOfflineVerifyFile(artifact) || cmeOfflineSidecars(artifact));
+}
+
+int cmeOfflineVerifyParent(const char *path, const cmeOfflineArtifact *artifact)
+{
+    char parent[PATH_MAX],canonical[PATH_MAX];
+    const char *slash=strrchr(path,'/');
+    struct stat directory;
+    size_t length;
+    if (!slash || slash==path || (length=(size_t)(slash-path))>=sizeof(parent)) return(1);
+    memcpy(parent,path,length); parent[length]=0;
+    return(!realpath(parent,canonical) || strcmp(parent,canonical) ||
+        lstat(parent,&directory) || !S_ISDIR(directory.st_mode) ||
+        directory.st_dev!=artifact->parent.st_dev || directory.st_ino!=artifact->parent.st_ino ||
+        directory.st_uid!=geteuid() || (directory.st_mode&07777)!=0700);
 }
 
 int cmeOfflineInstall(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)

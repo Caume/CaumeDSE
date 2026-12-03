@@ -56,6 +56,8 @@ typedef enum
 } cmeColumnCatalogAction;
 
 int cmeColumnCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query);
+int cmeColumnCatalogMatchScoped(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *active);
 /* Inspect two immutable ResourcesDB snapshots and the independently verified copy bytes. */
 int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present);
@@ -76,6 +78,13 @@ int cmeColumnStageDeserializeAdmission(cmeContextManager *manager, const cmeCont
 int cmeColumnStageDeserializeMapped(cmeContextManager *manager, const cmeContextBinding *binding,
     const cmeContextMap *map, const unsigned char *image, size_t length, const unsigned char digest[32],
     const unsigned char *password, size_t passwordLength, cmeContextColumnStage **stage);
+int cmeColumnReadMappedCell(cmeContextManager *manager, const cmeContextBinding *binding, const cmeContextMap *map,
+    const cmeContextColumnV2ImageInput *image, const unsigned char digest[32], const char *table,
+    int64_t row, const char *field, cmeContextV2Buffer *value);
+/* Owner-approved floor-2 live proof. The supplied witness anchors the map. */
+int cmeContextLiveFloorTwoDigest(const cmeColumnCatalogQuery *query, const char *map,
+    const char *imagePath, const cmeOfflineArtifact *image, const char *snapshotPath,
+    const unsigned char snapshotDigest[32], const cmeContextWitnessAnchor *witness, unsigned char digest[32]);
 int cmeCustodyRead(const cmeCustodyDirectory *root, cmeCustodyFile *entry, unsigned char **output, int initial);
 int cmeCustodyRootOpen(const cmeContextColumnCustodyRoot *input, cmeCustodyDirectory *root);
 int cmeCustodyPhysicalCheck(cmeContextColumnCustody *custody);

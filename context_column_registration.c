@@ -539,12 +539,14 @@ done:
 }
 #endif
 
-int cmeColumnCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query)
+static int cmeRegCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *guard)
 {
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
     sqlite3 *active=NULL;
     sqlite3_stmt *currentRow=NULL;
+    sqlite3_int64 matchingId=0;
     unsigned int activeBudget=20000;
     int result,flags=SQLITE_OPEN_READONLY|SQLITE_OPEN_FULLMUTEX;
 #ifdef SQLITE_OPEN_NOFOLLOW
@@ -553,11 +555,20 @@ int cmeColumnCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cmeCol
     result=cmeRegApprovedOpen(snapshot,query,&approved);
     if (result) goto done;
     result=1;
-    if (sqlite3_open_v2(query->path,&active,flags,NULL)!=SQLITE_OK ||
+    if ((guard && cmeRegActiveIdentity(query->path,guard)) || sqlite3_open_v2(query->path,&active,flags,NULL)!=SQLITE_OK ||
         sqlite3_db_config(active,SQLITE_DBCONFIG_DEFENSIVE,1,NULL)!=SQLITE_OK ||
         sqlite3_exec(active,"PRAGMA trusted_schema=OFF",NULL,NULL,NULL)!=SQLITE_OK) goto done;
     sqlite3_limit(active,SQLITE_LIMIT_LENGTH,cmeContextColumnMaxCellBytes);
     sqlite3_progress_handler(active,1000,cmeRegBudget,&activeBudget);
+    if (guard)
+    {
+        if (sqlite3_exec(active,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK || cmeRegWritableDocuments(active) ||
+            cmeRegActiveScope(active,query) || cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId) ||
+            sqlite3_step(approved.row)!=SQLITE_DONE || cmeRegActiveIdentity(query->path,guard) ||
+            cmeOfflineVerifyParent(query->path,guard)) goto done;
+        result=matchingId ? 0 : cmeColumnCatalogMissing;
+        goto done;
+    }
     result=cmeRegFindLiveRow(active,approved.lookups,&currentRow);
     if (result) goto done;
     result=(cmeRegMatchesApproved(approved.row,currentRow) || sqlite3_step(approved.row)!=SQLITE_DONE ||
@@ -570,8 +581,20 @@ done:
 #else
     (void)snapshot;
     (void)query;
+    (void)guard;
     return(3);
 #endif
+}
+
+int cmeColumnCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query)
+{
+    return(cmeRegCatalogMatch(snapshot,query,NULL));
+}
+
+int cmeColumnCatalogMatchScoped(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *active)
+{
+    return(cmeRegCatalogMatch(snapshot,query,active));
 }
 
 int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,

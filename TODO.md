@@ -1533,6 +1533,9 @@
   - Phase 62 adds `--apply-v2-registration`. Require the reviewed preview digest, recheck the exact active catalog and expected effect under a write lock, and verify custody and the witness before committing the approved row. Recover an uncertain result with a fresh preview. Advance to 2.63.0. #147 remains open for guarded live reads, broader migration acceptance and production custody.
   - Phase 62 validation passed 13 current-provider DEBUG cases, four ASAN/UBSAN cases with leak detection, and 34 default DEBUG cases. The floor-2 test covers stale approval refusal, lock contention and rollback, exact insertion, lost output and confirmation of the existing row. Version, OpenAPI and workflow validators pass.
 
+  - Phase 63 adds `--prepare-v2-live-read` and opt-in HTTPS content-row reads for one floor-2 registration. Retain the digest for the exact witnessed map, promoted image and registration. The engine checks the live catalog before and after authenticating the mapped image. Advance to 2.64.0. #147 remains open for broader migration acceptance and production custody.
+  - Phase 63 validation passed eight current-provider DEBUG cases, 25 default DEBUG cases, and the floor-2 HTTP and HTTPS workflow under ASAN/UBSAN with leak detection. Coverage includes both legacy reader modes, WAL catalog updates, stale witness and wrong password refusal, and same-byte image replacement. Version, OpenAPI and workflow validators pass.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.

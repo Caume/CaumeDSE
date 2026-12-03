@@ -5024,3 +5024,54 @@ the preview again with the original proofs. A `present` result confirms the
 exact approved row. For an `insert` result, review the current catalog and
 retain the new digest before retrying. A conflicting row or stale witness
 must be resolved before apply can proceed.
+
+## Guarded floor-2 HTTPS reads (#147 phase 63)
+
+With the engine and custody writers stopped, run
+`--preview-v2-registration` after apply. Review the `present` result and
+retain its digest. Run the same invocation with `--prepare-v2-live-read`
+in place of `--preview-v2-registration` and add
+`--registration-preview-digest "$registration_preview_digest"`. The command
+rechecks the exact registration and copy proofs and reports
+`state=live-read-prepared-v2` and `live-read-digest`. Retain this digest
+independently of the storage and authority files.
+
+Use the enablement, route IDs, authority settings and private password file
+from the [HTTPS reader configuration](#live-witnessed-v2-read-147-phase-45).
+Set the following values for the floor-2 copy.
+
+| Setting | Value |
+| --- | --- |
+| `CDSE_V2_READ_CATALOG` | `floor2` |
+| `CDSE_V2_READ_DOCUMENT` | Exact reviewed document ID, together with the reviewed organization and storage IDs |
+| `CDSE_V2_READ_RELEASE_DIGEST` | Independently retained `live-read-digest` |
+| `CDSE_V2_READ_WITNESS_TOKEN` | Independently retained catalog witness token from phase 59 |
+| `CDSE_V2_READ_FLOOR2_MAP` | Reviewed destination map name |
+| `CDSE_V2_READ_FLOOR2_IMAGE` | Absolute canonical promoted image path |
+| `CDSE_V2_READ_FLOOR2_REGISTRATION` | Absolute canonical phase-61 ResourcesDB snapshot path |
+| `CDSE_DEFAULT_ENC_ALG` | The metadata profile used for registration |
+
+The engine uses its configured ResourcesDB path as the active catalog.
+The legacy export paths and envelope are only used by modes 0 and 1.
+The existing HTTPS route still requires a client certificate and the
+normal content-row GET permission. A read verifies the digest, current
+witness, active organization and local storage, and the exact catalog row.
+It authenticates the complete mapped image before returning the requested
+`data/value` cell as hex. The engine rechecks the registration, file
+custody, and witness before releasing bytes. A missing registration reports
+404. A conflict, stale witness, or copy verification failure reports 503.
+Unrelated committed catalog updates can proceed while the approved row and
+scope remain valid. Keep the promoted copy and authority files in fixed
+private directories. Coordinate authority changes with the operator.
+
+The digest covers the NUL-terminated ASCII domain
+`CDSE-HKX-FLOOR2-LIVE-READ-v1`, followed by unsigned 64-bit big-endian values
+for the witness revision, promoted parent device and inode, and promoted
+file device, inode, uid, gid, mode, link count, size, mtime seconds and
+nanoseconds, and ctime seconds and nanoseconds. It then covers the 32-byte
+witness, image, and registration snapshot digests and the NUL-terminated map
+name, image path, snapshot path, active catalog path, organization ID,
+storage ID, document ID, and metadata profile, in that order. A changed
+image identity or authority checkpoint invalidates the live-read digest.
+Use the witnessed copy and registration workflow for the current authority
+before enabling service with a new digest.

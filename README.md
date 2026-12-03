@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.63.0
+# Caume Data Security Engine (CaumeDSE) version 2.64.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -2965,6 +2965,8 @@ Use the [floor-2 runtime registration preview](HERRADURAKEX_AT_REST_PLAN.md#floo
 to review the proposed document row against an existing engine catalog.
 Use the [floor-2 registration apply command](HERRADURAKEX_AT_REST_PLAN.md#apply-the-floor-2-registration-147-phase-62)
 to add the approved row to the stopped engine's ResourcesDB.
+Use the [floor-2 HTTPS reader](HERRADURAKEX_AT_REST_PLAN.md#guarded-floor-2-https-reads-147-phase-63)
+to serve a registered copy through the content-row endpoint.
 Its optional [schema-2 candidate check](HERRADURAKEX_AT_REST_PLAN.md#legacy-copy-candidate-preflight-147-phase-19)
 verifies complete selected ColumnFile cell coverage and a distinct byte-exact
 legacy candidate under current plan/witness approval. It publishes nothing and
