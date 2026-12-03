@@ -141,7 +141,7 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         super().test_floor_two_copy_preview_and_witnessed_allocation()
 
     def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
-        active, snapshot, digest = super().check_floor_two_registration_preview(
+        active, snapshot, digest, retire_current = super().check_floor_two_registration_preview(
             destination, previous_token, token, catalog_options, step, target_password_file)
         for name in ('ca.pem', 'server.pem', 'server.key'):
             shutil.copyfile(self.data / name, active.parent / name)
@@ -201,6 +201,11 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
             self.assert_refused(self.request(port, route=route), (503,))
             snapshot.write_bytes(original)
             accepted('1', PLAINTEXT)
+        with closing(sqlite3.connect(active)) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode=DELETE').fetchone()[0], 'delete')
+        retire_current()
+        with self.server(**settings) as port:
+            self.assert_refused(self.request(port, route=route), (404,))
             held = destination.with_name('held.sqlite')
             destination.rename(held)
             try:

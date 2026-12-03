@@ -5075,3 +5075,29 @@ storage ID, document ID, and metadata profile, in that order. A changed
 image identity or authority checkpoint invalidates the live-read digest.
 Use the witnessed copy and registration workflow for the current authority
 before enabling service with a new digest.
+
+## Retire the floor-2 registration (#147 phase 64)
+
+Stop the engine and the catalog, storage and authority writers. Run
+`--preview-v2-registration` against the active ResourcesDB, review the
+`present` result and retain its digest. Use the same schema-7 copy,
+promotion and registration inputs with `--retire-v2-registration` in place
+of the preview action and add `--registration-preview-digest "$registration_preview_digest"`.
+
+Retirement requires the reviewed `present` digest and the current catalog
+witness. It verifies the exact approved row under a SQLite write lock,
+removes that row and checks the copy, proofs and witness again before
+commit. A busy commit or a delete that would also change related rows rolls
+back. The result reports `state=registration-retired-v2`,
+`registration-effect=absent` and the reviewed preview digest.
+
+After restart, the floor-2 HTTPS reader returns 404 for the retired document.
+The witnessed image, proofs and authority remain available to the offline
+copy reader. Complete this catalog step while the original witnessed
+checkpoint is current. Retirement addresses catalog-backed serving.
+Permanent revocation of the mapped copy requires an authority change.
+
+The retirement changes the active catalog bytes. If the response is lost,
+rerun the preview with the original inputs. An `insert` result confirms the
+approved row is absent. If it still reports `present`, review the current
+state and retain its digest before retrying retirement.

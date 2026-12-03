@@ -1611,11 +1611,19 @@ typedef struct
     int64_t row;
 } cmeCopyOwnerV2ReadRequest;
 
+typedef enum
+{
+    cmeCopyOwnerV2RegistrationPreview,
+    cmeCopyOwnerV2RegistrationApply,
+    cmeCopyOwnerV2RegistrationPrepareLive,
+    cmeCopyOwnerV2RegistrationRetire
+} cmeCopyOwnerV2RegistrationAction;
+
 typedef struct
 {
     const char *snapshot,*snapshotDigest,*keyFile;
     const unsigned char *approvedDigest;
-    int prepareLive;
+    cmeCopyOwnerV2RegistrationAction action;
     cmeColumnCatalogQuery query;
 } cmeCopyOwnerV2Registration;
 
@@ -1687,6 +1695,7 @@ static int cmeCopyOwnerRegisterV2(cmeCopyOwnerV2CatalogGuard *guard, const unsig
 {
     const cmeCopyOwnerV2Registration *registration=guard->registration;
     const cmeCopyOwnerV2PromotionRequest *image=guard->request;
+    const char *state="registration-preview-v2",*effect;
     cmeColumnCatalogQuery query=registration->query;
     const char *paths[]={registration->snapshot,query.path};
     cmeOfflineArtifact evidence[2]={{.file=-1,.directory=-1},{.file=-1,.directory=-1}};
@@ -1695,7 +1704,7 @@ static int cmeCopyOwnerRegisterV2(cmeCopyOwnerV2CatalogGuard *guard, const unsig
     unsigned char expected[32],actual[32],digest[32];
     unsigned int written=0;
     size_t length=0,keyLength=0,i;
-    int result=1,present=0;
+    int result=1,present=0,retire=registration->action==cmeCopyOwnerV2RegistrationRetire;
 
     if (!strcmp(paths[0],paths[1]) || !strcmp(query.path,image->destination) ||
         !cmeCopyOwnerOutsideV2(guard->approval,registration->keyFile) ||
@@ -1717,31 +1726,34 @@ static int cmeCopyOwnerRegisterV2(cmeCopyOwnerV2CatalogGuard *guard, const unsig
     result=cmeColumnCatalogPreview(&snapshots[0],&snapshots[1],&query,(const unsigned char *)bytes,length,&present);
     if (result) goto done;
     result=1;
-    if (cmeCopyOwnerV2RegistrationDigest(registration,evidence,previewDigest,witness,present,digest) ||
+    if ((!present && (retire || registration->action==cmeCopyOwnerV2RegistrationPrepareLive)) ||
+        cmeCopyOwnerV2RegistrationDigest(registration,evidence,previewDigest,witness,present,digest) ||
         cmeOfflineVerify(&evidence[1]) ||
         (registration->approvedDigest && CRYPTO_memcmp(registration->approvedDigest,digest,32))) goto done;
     guard->resources=evidence;
     result=cmeCopyOwnerCheckV2Catalog(guard);
     if (result) goto done;
-    if (registration->prepareLive)
+    if (registration->action==cmeCopyOwnerV2RegistrationPrepareLive)
     {
         result=1;
-        if (!present || cmeContextLiveFloorTwoDigest(&query,image->destinationMap,image->destination,guard->image,
+        if (cmeContextLiveFloorTwoDigest(&query,image->destinationMap,image->destination,guard->image,
                 registration->snapshot,evidence[0].digest,witness,digest) || cmeOfflineVerify(&evidence[1])) goto done;
         fputs("state=live-read-prepared-v2\nlive-read-digest=",output);
         cmeOwnerWriteHex(output,digest,32); fputc('\n',output);
         result=(fflush(output) || ferror(output)) ? 1 : 0;
         goto done;
     }
-    if (registration->approvedDigest)
+    effect=present ? "present" : "insert";
+    if (registration->action!=cmeCopyOwnerV2RegistrationPreview)
     {
-        result=cmeColumnCatalogUpdate(&snapshots[0],&query,&evidence[1],cmeColumnCatalogRegister,&present,
+        result=cmeColumnCatalogUpdate(&snapshots[0],&query,&evidence[1],
+            retire ? cmeColumnCatalogUnregister : cmeColumnCatalogRegister,&present,
             cmeCopyOwnerCheckV2Catalog,guard);
         if (result) goto done;
+        state=retire ? "registration-retired-v2" : "registration-applied-v2";
+        if (retire) effect="absent";
     }
-    fprintf(output,"state=%s\nregistration-effect=%s\nregistration-preview-digest=",
-        registration->approvedDigest ? "registration-applied-v2" : "registration-preview-v2",
-        present ? "present" : "insert");
+    fprintf(output,"state=%s\nregistration-effect=%s\nregistration-preview-digest=",state,effect);
     cmeOwnerWriteHex(output,digest,32); fputc('\n',output);
     result=(fflush(output) || ferror(output)) ? 1 : 0;
 done:
@@ -1976,7 +1988,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     int result=1,state=0,prepare=0,advance=0,check=0,registered=0,export=0,destination=0;
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
     int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogAction=0,catalogStep=0,reading=0;
-    int registrationStep=0,registrationApply=0;
+    int registrationStep=0;
     cmeContextCopyV2CatalogAction catalogOperation=cmeCatalogV2Status;
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
@@ -2024,6 +2036,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "    and --registration-preview-digest SHA256 from the reviewed preview.\n"
              "  Schema 7: --prepare-v2-live-read takes the apply arguments with a reviewed present digest\n"
              "    and reports the digest for the HTTPS floor-2 reader.\n"
+             "  Schema 7: --retire-v2-registration takes the apply arguments with a reviewed present digest\n"
+             "    and removes the exact approved document row from the stopped engine's ResourcesDB.\n"
              "Private schema-1 approval, original pins, independently retained digest/token.\n"
              "Prepare exclusively creates and syncs the plan, never overwrites or allocates IDs.\n"
              "Stop all readers/writers. Retain uncertain files; never reset/blindly regenerate.\n"
@@ -2049,7 +2063,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
             !strcmp(argv[i],"--status-v2-catalog") || !strcmp(argv[i],"--commit-v2-catalog") ||
             !strcmp(argv[i],"--advance-v2-catalog-witness") || !strcmp(argv[i],"--read-v2-copy") ||
             !strcmp(argv[i],"--preview-v2-registration") || !strcmp(argv[i],"--apply-v2-registration") ||
-            !strcmp(argv[i],"--prepare-v2-live-read") ||
+            !strcmp(argv[i],"--prepare-v2-live-read") || !strcmp(argv[i],"--retire-v2-registration") ||
             !strcmp(argv[i],"--status") ||
             !strcmp(argv[i],"--commit") || !strcmp(argv[i],"--advance-witness") || !strcmp(argv[i],"--check-candidate") ||
             !strcmp(argv[i],"--check-registration") || !strcmp(argv[i],"--check-export") ||
@@ -2118,9 +2132,10 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     verifyReceipt=!strcmp(action,"--verify-staged-v2");
     receiptAction=verifyReceipt || !strcmp(action,"--approve-staged-v2");
     reading=!strcmp(action,"--read-v2-copy");
-    registrationApply=!strcmp(action,"--apply-v2-registration");
-    registration.prepareLive=!strcmp(action,"--prepare-v2-live-read");
-    registrationStep=registrationApply || registration.prepareLive || !strcmp(action,"--preview-v2-registration");
+    if (!strcmp(action,"--apply-v2-registration")) registration.action=cmeCopyOwnerV2RegistrationApply;
+    else if (!strcmp(action,"--prepare-v2-live-read")) registration.action=cmeCopyOwnerV2RegistrationPrepareLive;
+    else if (!strcmp(action,"--retire-v2-registration")) registration.action=cmeCopyOwnerV2RegistrationRetire;
+    registrationStep=registration.action!=cmeCopyOwnerV2RegistrationPreview || !strcmp(action,"--preview-v2-registration");
     if (!strcmp(action,"--commit-v2-catalog")) catalogOperation=cmeCatalogV2Commit;
     if (!strcmp(action,"--advance-v2-catalog-witness")) catalogOperation=cmeCatalogV2Advance;
     catalogStep=reading || registrationStep || catalogOperation!=cmeCatalogV2Status || !strcmp(action,"--status-v2-catalog");
@@ -2143,7 +2158,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         registrationStep!=!!registration.keyFile || registrationStep!=!!registration.query.path ||
         registrationStep!=!!registration.query.profile || registrationStep!=!!registration.query.organization ||
         registrationStep!=!!registration.query.storage || registrationStep!=!!registration.query.document ||
-        (registrationApply || registration.prepareLive)!=!!registrationDigestText) goto done;
+        (registration.action!=cmeCopyOwnerV2RegistrationPreview)!=!!registrationDigestText) goto done;
     if (registrationDigestText)
     {
         if (cmeOfflineDecodeHex(registrationDigestText,registrationDigest,32)) goto done;

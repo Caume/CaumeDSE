@@ -34,7 +34,7 @@ class CommandTests(unittest.TestCase):
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
-                       '--apply-v2-registration', '--prepare-v2-live-read'):
+                       '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -918,6 +918,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         os.replace(saved, destination)
         accepted(read(new_token), b'fixture-alpha')
         self.check_floor_two_registration_preview(destination, current_token, new_token, options, step, target_password_file)
+        accepted(read(new_token), b'fixture-alpha')
         self.assertEqual(witness_file.read_bytes(), witness_bytes)
         self.assertEqual(registry_file.read_bytes(), durable)
 
@@ -961,6 +962,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         def prepare(digest):
             return run_registration('--prepare-v2-live-read', **{'registration-preview-digest': digest})
 
+        def retire(digest, witness=token, output=None):
+            return run_registration('--retire-v2-registration', witness, output,
+                                    **{'registration-preview-digest': digest})
+
         def applied(effect, digest):
             return (f'state=registration-applied-v2\nregistration-effect={effect}\n'
                     f'registration-preview-digest={digest}\n').encode()
@@ -976,6 +981,13 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                              (0, f'state=registration-preview-v2\nregistration-effect={effect}\n'
                                  f'registration-preview-digest={digest}\n'.encode(), b''))
             return digest
+
+        def retire_current():
+            reviewed = expect('present')
+            result = retire(reviewed)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, f'state=registration-retired-v2\nregistration-effect=absent\n'
+                                 f'registration-preview-digest={reviewed}\n'.encode(), b''))
 
         approved = expect('insert')
         self.assertEqual(expect('insert'), approved)
@@ -1070,9 +1082,48 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         rejected = apply(present)
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        rejected = retire(present)
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         self.assertEqual((active.read_bytes(), snapshot.read_bytes()), (conflicting, snapshot_bytes))
         active.write_bytes(exact)
-        return active, snapshot, live_digest
+
+        # Add an unrelated protected document and verify that retirement preserves it.
+        other = (current_rows[-1][0] + 1, *old_row[1:])
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in other) + ')', other)
+        with_sibling = active.read_bytes()
+        approved_retirement = expect('present')
+        for digest, witness, status in ((None, token, 1), (present, token, 1),
+                                        (approved_retirement, previous_token, 2)):
+            denied = retire(digest, witness)
+            self.assertEqual((denied.returncode, denied.stdout), (status, b''), denied.stderr)
+            self.assertEqual(active.read_bytes(), with_sibling)
+        with closing(sqlite3.connect(active)) as db:
+            db.execute('BEGIN')
+            self.assertEqual(db.execute('SELECT count(*) FROM documents').fetchone(), (len(current_rows) + 1,))
+            denied = retire(approved_retirement)
+            self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
+            self.assertEqual(active.read_bytes(), with_sibling)
+            self.assertFalse(active.with_name('ResourcesDB-journal').exists())
+
+        retire_current()
+        if Path('/dev/full').exists():
+            active.write_bytes(with_sibling)
+            with open('/dev/full', 'wb') as sink:
+                lost = retire(approved_retirement, output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        with closing(sqlite3.connect(active)) as db:
+            self.assertEqual(db.execute('SELECT * FROM documents ORDER BY id').fetchall(), [*original_rows, other])
+            self.assertEqual([line for line in db.iterdump() if not line.startswith('INSERT INTO "documents"')],
+                             original_other)
+        absent = active.read_bytes()
+        for digest in (approved_retirement, expect('insert')):
+            denied = retire(digest)
+            self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
+            self.assertEqual(active.read_bytes(), absent)
+        self.assertEqual(snapshot.read_bytes(), snapshot_bytes)
+        active.write_bytes(exact)
+        return active, snapshot, live_digest, retire_current
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (
