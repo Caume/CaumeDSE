@@ -186,13 +186,25 @@ static int cmeRegDocumentColumns(sqlite3_stmt *stmt)
     return(0);
 }
 
+static int cmeRegPayloadMAC(sqlite3_stmt *stmt, const unsigned char *bytes, size_t length,
+    const char *key, const char *expected)
+{
+    const char *saltText=cmeRegSQLText(stmt,3);
+    char *salt=NULL,*tag=NULL;
+    int written=0,result=1;
+    if (!bytes || !length || length>INT_MAX || !saltText || !(salt=strdup(saltText))) goto done;
+    result=(cmeHMACByteString(bytes,(unsigned char **)&tag,(int)length,&written,"sha256",&salt,key) ||
+        written!=64 || strlen(expected)!=64 || CRYPTO_memcmp(tag,expected,64));
+done:
+    free(salt); free(tag); return(result);
+}
+
 static int cmeRegRow(sqlite3 *db, int destination, const cmeContextColumnRegistrationApproval *a,
     const cmeContextColumnRegistrationInputs *in, char **plain)
 {
     sqlite3_stmt *stmt=NULL;
-    char *salt=NULL,*tag=NULL;
     const char *saltText;
-    int result=1,i,written=0;
+    int result=1,i;
     int64_t row=destination ? a->destinationRow : a->sourceRow;
     if (sqlite3_prepare_v2(db,"SELECT * FROM documents WHERE id=?1",-1,&stmt,NULL)!=SQLITE_OK ||
         cmeRegDocumentColumns(stmt) || sqlite3_bind_int64(stmt,1,row)!=SQLITE_OK) goto done;
@@ -204,13 +216,13 @@ static int cmeRegRow(sqlite3 *db, int destination, const cmeContextColumnRegistr
         strcmp(plain[8],a->storageId) || strcmp(plain[9],a->organizationResource) || strcmp(plain[14],a->columnId) ||
         strcmp(plain[11],"1") || strcmp(plain[12],"1") || cmeRegLookup(stmt,in->registrationKey,plain)) goto done;
     saltText=cmeRegSQLText(stmt,3);
-    if (!saltText || !(plain[3]=strdup(saltText)) || !(salt=strdup(plain[3])) ||
-        cmeHMACByteString(destination ? in->candidate : in->source,(unsigned char **)&tag,
-        destination ? in->candidateLength : in->sourceLength,&written,"sha256",&salt,in->registrationKey) ||
-        written!=64 || strlen(plain[10])!=64 || CRYPTO_memcmp(tag,plain[10],64) || sqlite3_step(stmt)!=SQLITE_DONE) goto done;
+    if (!saltText || !(plain[3]=strdup(saltText)) ||
+        cmeRegPayloadMAC(stmt,destination ? in->candidate : in->source,
+            destination ? in->candidateLength : in->sourceLength,in->registrationKey,plain[10]) ||
+        sqlite3_step(stmt)!=SQLITE_DONE) goto done;
     result=0;
 done:
-    free(salt); free(tag); sqlite3_finalize(stmt); return(result);
+    sqlite3_finalize(stmt); return(result);
 }
 
 static int cmeRegCell(sqlite3_stmt *a, sqlite3_stmt *b, int column)
@@ -558,6 +570,44 @@ done:
 #else
     (void)snapshot;
     (void)query;
+    return(3);
+#endif
+}
+
+int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present)
+{
+    if (present) *present=0;
+    if (!snapshot || !active || !query || !query->profile || !present ||
+        cmeRegText(snapshot->payload,NAME_MAX,1) || imageLength>cmeContextColumnMaxImageBytes) return(1);
+#if defined(HAVE_SQLITE3_DESERIALIZE)
+    cmeRegApproved approved={0};
+    sqlite3 *db=NULL;
+    unsigned char *copy=NULL;
+    char *plain[18]={0};
+    unsigned int budget=20000;
+    sqlite3_int64 matchingId=0;
+    int i,result=1;
+
+    if (cmeRegApprovedOpen(snapshot,query,&approved)) goto done;
+    for (i=1;i<15;i++)
+        if (i!=3 && cmeRegDecode(approved.row,i,query->key,query->profile,&plain[i])) goto done;
+    if (cmeRegLookup(approved.row,query->key,plain) ||
+        cmeRegPayloadMAC(approved.row,image,imageLength,query->key,plain[10]) ||
+        cmeRegOpen(active->resources,active->length,active->digest,&db,&copy,&budget) ||
+        cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
+        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId) || sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
+    *present=(matchingId!=0);
+    result=0;
+done:
+    cmeRegPlainFree(plain);
+    sqlite3_close(db);
+    if (copy) OPENSSL_cleanse(copy,active->length);
+    sqlite3_free(copy);
+    cmeRegApprovedClose(&approved,snapshot->length);
+    return(result);
+#else
+    (void)image;
     return(3);
 #endif
 }
