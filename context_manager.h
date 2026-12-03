@@ -58,6 +58,8 @@ typedef enum
 int cmeContextManagerOpen(const char *directory, int create, const unsigned char key[32],
                           const unsigned char deployment[16], const unsigned char organization[16],
                           cmeContextManager **manager);
+int cmeContextManagerOpenReadOnly(const char *directory, const unsigned char key[32],
+    const unsigned char deployment[16], const unsigned char organization[16], cmeContextManager **manager);
 /* Owner must finish all concurrent operations before close. */
 void cmeContextManagerClose(cmeContextManager **manager);
 

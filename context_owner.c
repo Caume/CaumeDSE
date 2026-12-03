@@ -1346,21 +1346,9 @@ typedef struct
     const unsigned char *imageDigest,*receiptDigest;
 } cmeCopyOwnerV2ReceiptRequest;
 
-static int cmeCopyOwnerCheckV2Parent(const char *path, const cmeOfflineArtifact *artifact)
-{
-    char parent[PATH_MAX],canonical[PATH_MAX];
-    struct stat directory;
-    size_t length=(size_t)(strrchr(path,'/')-path); /* Validated by cmeOfflineOpen. */
-    memcpy(parent,path,length); parent[length]=0;
-    return(!realpath(parent,canonical) || strcmp(parent,canonical) ||
-        lstat(parent,&directory) || !S_ISDIR(directory.st_mode) ||
-        directory.st_dev!=artifact->parent.st_dev || directory.st_ino!=artifact->parent.st_ino ||
-        directory.st_uid!=geteuid() || (directory.st_mode&07777)!=0700);
-}
-
 static int cmeCopyOwnerCheckV2ImagePath(const char *path, const cmeOfflineArtifact *image)
 {
-    return(cmeCopyOwnerCheckV2Parent(path,image) || cmeOfflineVerify(image));
+    return(cmeOfflineVerifyParent(path,image) || cmeOfflineVerify(image));
 }
 
 static int cmeCopyOwnerOpenV2Evidence(const char *path, size_t length, const unsigned char digest[32],
@@ -1559,7 +1547,7 @@ static int cmeCopyOwnerPromotionV2(cmeContextManager *manager, cmeContextWitness
             fsync(intent.directory) || cmeCopyOwnerCheckV2ImagePath(request->intent,&intent))) ||
         fsync(receipt.directory) ||
         cmeCopyOwnerCheckV2Source(approval,&source) || cmeCopyOwnerCheckV2ImagePath(request->receipt,&receipt) ||
-        cmeCopyOwnerCheckV2Parent(request->staged,&staged) || cmeCopyOwnerCheckV2Parent(request->destination,&destination) ||
+        cmeOfflineVerifyParent(request->staged,&staged) || cmeOfflineVerifyParent(request->destination,&destination) ||
         cmeCopyOwnerCheckV2ImagePath(imagePath,&image) || cmeOfflineAbsent(absent)) goto done;
     result=cmeContextBindingCheckCopyTargetV2(manager,target);
     if (result) goto done;
@@ -1594,7 +1582,7 @@ static int cmeCopyOwnerPromotionV2(cmeContextManager *manager, cmeContextWitness
     }
     if (cmeCopyOwnerCheckV2Source(approval,&source) || cmeCopyOwnerCheckV2ImagePath(request->receipt,&receipt) ||
         cmeCopyOwnerCheckV2ImagePath(request->intent,&intent) || cmeCopyOwnerCheckV2ImagePath(imagePath,&image) ||
-        cmeCopyOwnerCheckV2Parent(request->staged,&staged) || cmeCopyOwnerCheckV2Parent(request->destination,&destination) ||
+        cmeOfflineVerifyParent(request->staged,&staged) || cmeOfflineVerifyParent(request->destination,&destination) ||
         cmeOfflineAbsent(absent)) goto done;
     result=cmeContextBindingCheckCopyTargetV2(manager,target);
     if (result) goto done;
@@ -1627,6 +1615,7 @@ typedef struct
 {
     const char *snapshot,*snapshotDigest,*keyFile;
     const unsigned char *approvedDigest;
+    int prepareLive;
     cmeColumnCatalogQuery query;
 } cmeCopyOwnerV2Registration;
 
@@ -1656,14 +1645,14 @@ static int cmeCopyOwnerCheckV2Catalog(void *context)
     const cmeCopyOwnerV2CatalogGuard *guard=context;
     size_t i;
 
-    if (cmeOfflineAbsent(guard->staged) || cmeCopyOwnerCheckV2Parent(guard->request->staged,guard->staged) ||
+    if (cmeOfflineAbsent(guard->staged) || cmeOfflineVerifyParent(guard->request->staged,guard->staged) ||
         cmeCopyOwnerCheckV2ImagePath(guard->request->destination,guard->image) ||
         cmeCopyOwnerCheckV2Source(guard->approval,guard->source)) return(1);
     for (i=0;i<guard->proofCount;i++)
         if (cmeCopyOwnerCheckV2ImagePath(guard->proof[i].path,&guard->proof[i].file)) return(1);
     if (guard->registration &&
         (cmeCopyOwnerCheckV2ImagePath(guard->registration->snapshot,&guard->resources[0]) ||
-         cmeCopyOwnerCheckV2Parent(guard->registration->query.path,&guard->resources[1]))) return(1);
+         cmeOfflineVerifyParent(guard->registration->query.path,&guard->resources[1]))) return(1);
     return(guard->binding ? cmeContextBindingCheckMapped(guard->manager,guard->binding) : 0);
 }
 
@@ -1734,6 +1723,16 @@ static int cmeCopyOwnerRegisterV2(cmeCopyOwnerV2CatalogGuard *guard, const unsig
     guard->resources=evidence;
     result=cmeCopyOwnerCheckV2Catalog(guard);
     if (result) goto done;
+    if (registration->prepareLive)
+    {
+        result=1;
+        if (!present || cmeContextLiveFloorTwoDigest(&query,image->destinationMap,image->destination,guard->image,
+                registration->snapshot,evidence[0].digest,witness,digest) || cmeOfflineVerify(&evidence[1])) goto done;
+        fputs("state=live-read-prepared-v2\nlive-read-digest=",output);
+        cmeOwnerWriteHex(output,digest,32); fputc('\n',output);
+        result=(fflush(output) || ferror(output)) ? 1 : 0;
+        goto done;
+    }
     if (registration->approvedDigest)
     {
         result=cmeColumnCatalogUpdate(&snapshots[0],&query,&evidence[1],cmeColumnCatalogRegister,&present,
@@ -1757,31 +1756,18 @@ static int cmeCopyOwnerReadV2Cell(cmeContextManager *manager, const cmeContextBi
     const cmeContextMap *map, const cmeCopyOwnerV2PromotionRequest *image, const cmeCopyOwnerV2ReadRequest *read,
     cmeContextV2Buffer *value)
 {
-    cmeContextColumnStage *stage=NULL;
+    cmeContextColumnV2ImageInput input;
     char *bytes=NULL,*password=NULL;
-    size_t length=0,passwordLength=0,i;
+    size_t length=0,passwordLength=0;
     int result=1;
 
     if (cmeOfflineReadPrivate(image->destination,cmeContextColumnMaxImageBytes,&bytes,&length,cmeOfflineBinaryFile) ||
         cmeOfflineReadPrivate(read->passwordFile,256,&password,&passwordLength,cmeOfflineBinaryFile)) goto done;
-    result=cmeColumnStageDeserializeMapped(manager,binding,map,(const unsigned char *)bytes,length,image->imageDigest,
-        (const unsigned char *)password,passwordLength,&stage);
-    if (result) goto done;
-    result=1;
-    for (i=0;i<cmeContextColumnStageCount(stage);i++)
-    {
-        const cmeContextColumnCell *cell=cmeContextColumnStageCell(stage,i);
-        if (cell->row==read->row && !strcmp(cell->table,read->table) && !strcmp(cell->field,read->field))
-        {
-            result=cmeContextV2Open(manager,binding,read->table,read->row,read->field,
-                (const unsigned char *)password,passwordLength,cell->salt,cell->frame.bytes,cell->frame.length,value);
-            break;
-        }
-    }
+    input=(cmeContextColumnV2ImageInput){(const unsigned char *)bytes,(const unsigned char *)password,length,passwordLength};
+    result=cmeColumnReadMappedCell(manager,binding,map,&input,image->imageDigest,read->table,read->row,read->field,value);
 done:
     if (password) OPENSSL_cleanse(password,passwordLength);
     free(bytes); free(password);
-    cmeContextColumnStageFree(&stage);
     return(result);
 }
 
@@ -2036,6 +2022,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "    Review and retain the preview digest. Both ResourcesDB files stay read-only.\n"
              "  Schema 7: --apply-v2-registration takes the same registration pins\n"
              "    and --registration-preview-digest SHA256 from the reviewed preview.\n"
+             "  Schema 7: --prepare-v2-live-read takes the apply arguments with a reviewed present digest\n"
+             "    and reports the digest for the HTTPS floor-2 reader.\n"
              "Private schema-1 approval, original pins, independently retained digest/token.\n"
              "Prepare exclusively creates and syncs the plan, never overwrites or allocates IDs.\n"
              "Stop all readers/writers. Retain uncertain files; never reset/blindly regenerate.\n"
@@ -2061,6 +2049,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
             !strcmp(argv[i],"--status-v2-catalog") || !strcmp(argv[i],"--commit-v2-catalog") ||
             !strcmp(argv[i],"--advance-v2-catalog-witness") || !strcmp(argv[i],"--read-v2-copy") ||
             !strcmp(argv[i],"--preview-v2-registration") || !strcmp(argv[i],"--apply-v2-registration") ||
+            !strcmp(argv[i],"--prepare-v2-live-read") ||
             !strcmp(argv[i],"--status") ||
             !strcmp(argv[i],"--commit") || !strcmp(argv[i],"--advance-witness") || !strcmp(argv[i],"--check-candidate") ||
             !strcmp(argv[i],"--check-registration") || !strcmp(argv[i],"--check-export") ||
@@ -2130,7 +2119,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     receiptAction=verifyReceipt || !strcmp(action,"--approve-staged-v2");
     reading=!strcmp(action,"--read-v2-copy");
     registrationApply=!strcmp(action,"--apply-v2-registration");
-    registrationStep=registrationApply || !strcmp(action,"--preview-v2-registration");
+    registration.prepareLive=!strcmp(action,"--prepare-v2-live-read");
+    registrationStep=registrationApply || registration.prepareLive || !strcmp(action,"--preview-v2-registration");
     if (!strcmp(action,"--commit-v2-catalog")) catalogOperation=cmeCatalogV2Commit;
     if (!strcmp(action,"--advance-v2-catalog-witness")) catalogOperation=cmeCatalogV2Advance;
     catalogStep=reading || registrationStep || catalogOperation!=cmeCatalogV2Status || !strcmp(action,"--status-v2-catalog");
@@ -2153,8 +2143,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         registrationStep!=!!registration.keyFile || registrationStep!=!!registration.query.path ||
         registrationStep!=!!registration.query.profile || registrationStep!=!!registration.query.organization ||
         registrationStep!=!!registration.query.storage || registrationStep!=!!registration.query.document ||
-        registrationApply!=!!registrationDigestText) goto done;
-    if (registrationApply)
+        (registrationApply || registration.prepareLive)!=!!registrationDigestText) goto done;
+    if (registrationDigestText)
     {
         if (cmeOfflineDecodeHex(registrationDigestText,registrationDigest,32)) goto done;
         registration.approvedDigest=registrationDigest;

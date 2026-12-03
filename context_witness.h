@@ -27,6 +27,8 @@ int cmeContextWitnessOpen(const char *directory, int create, const unsigned char
                           const unsigned char deployment[16], const unsigned char organization[16],
                           const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog,
                           cmeContextWitness **witness);
+int cmeContextWitnessOpenReadOnly(const char *directory, const unsigned char key[32],
+    const unsigned char deployment[16], const unsigned char organization[16], cmeContextWitness **witness);
 /* Protect directory from rename; finish concurrent operations before close. */
 void cmeContextWitnessClose(cmeContextWitness **witness);
 int cmeContextWitnessFetch(cmeContextWitness *witness, cmeContextWitnessState *state);

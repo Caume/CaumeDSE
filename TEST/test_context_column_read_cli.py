@@ -34,7 +34,7 @@ class CommandTests(unittest.TestCase):
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
-                       '--apply-v2-registration'):
+                       '--apply-v2-registration', '--prepare-v2-live-read'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -917,11 +917,11 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         os.replace(saved, destination)
         accepted(read(new_token), b'fixture-alpha')
-        self.check_floor_two_registration_preview(destination, current_token, new_token, options, step)
+        self.check_floor_two_registration_preview(destination, current_token, new_token, options, step, target_password_file)
         self.assertEqual(witness_file.read_bytes(), witness_bytes)
         self.assertEqual(registry_file.read_bytes(), durable)
 
-    def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step):
+    def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
         control = self.root / 'registration-control'
         control.mkdir(mode=0o700)
         engine = control / 'engine'
@@ -958,6 +958,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             return run_registration('--apply-v2-registration', witness, output,
                                     **{'registration-preview-digest': digest})
 
+        def prepare(digest):
+            return run_registration('--prepare-v2-live-read', **{'registration-preview-digest': digest})
+
         def applied(effect, digest):
             return (f'state=registration-applied-v2\nregistration-effect={effect}\n'
                     f'registration-preview-digest={digest}\n').encode()
@@ -976,6 +979,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
 
         approved = expect('insert')
         self.assertEqual(expect('insert'), approved)
+        rejected = prepare(approved)
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         stale = preview(previous_token)
         self.assertEqual((stale.returncode, stale.stdout), (2, b''), stale.stderr)
         wrong_key = self.private('registration-control/wrong.key', b'invalid-key')
@@ -1044,6 +1049,20 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         confirmed = apply(present)
         self.assertEqual((confirmed.returncode, confirmed.stdout, confirmed.stderr), (0, applied('present', present), b''))
         self.assertEqual(active.read_bytes(), exact)
+        held, parent = destination.stat(), destination.parent.stat()
+        identity = (int(token[:16], 16), parent.st_dev, parent.st_ino, held.st_dev, held.st_ino,
+                    held.st_uid, held.st_gid, held.st_mode, held.st_nlink, held.st_size,
+                    *divmod(held.st_mtime_ns, 10**9), *divmod(held.st_ctime_ns, 10**9))
+        fields = (catalog_options['destination_map'], destination, snapshot, active, self.registration_org,
+                  self.registration_storage, args['document-id'], self.metadata_profile)
+        body = (b'CDSE-HKX-FLOOR2-LIVE-READ-v1\0' + b''.join(n.to_bytes(8, 'big') for n in identity) +
+                bytes.fromhex(token[16:]) + hashlib.sha256(destination.read_bytes()).digest() +
+                hashlib.sha256(snapshot_bytes).digest() + b''.join(os.fsencode(f) + b'\0' for f in fields))
+        live_digest = hashlib.sha256(body).hexdigest()
+        ready = prepare(present)
+        self.assertEqual((ready.returncode, ready.stdout, ready.stderr),
+                         (0, f'state=live-read-prepared-v2\nlive-read-digest={live_digest}\n'.encode(), b''))
+        self.assertEqual(active.read_bytes(), exact)
         with closing(sqlite3.connect(active)) as db, db:
             db.execute('UPDATE documents SET resourceInfo=? WHERE id=?', (old_row[4], current_rows[-1][0]))
         conflicting = active.read_bytes()
@@ -1052,6 +1071,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         rejected = apply(present)
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         self.assertEqual((active.read_bytes(), snapshot.read_bytes()), (conflicting, snapshot_bytes))
+        active.write_bytes(exact)
+        return active, snapshot, live_digest
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

@@ -138,7 +138,7 @@ void cmeContextManagerClose(cmeContextManager **manager)
     free(*manager); *manager=NULL;
 }
 
-int cmeContextManagerOpen(const char *directory, int create, const unsigned char key[32],
+static int cmeManagerOpen(const char *directory, int create, int readOnly, const unsigned char key[32],
                           const unsigned char deployment[16], const unsigned char organization[16],
                           cmeContextManager **manager)
 {
@@ -178,12 +178,14 @@ int cmeContextManagerOpen(const char *directory, int create, const unsigned char
     memcpy(candidate->key,key,32); memcpy(candidate->deployment,deployment,16);
     memcpy(candidate->organization,organization,16);
 #ifdef SQLITE_OPEN_NOFOLLOW
-    if (sqlite3_open_v2(path,&candidate->db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK) goto done;
+    if (sqlite3_open_v2(path,&candidate->db,(readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE)|
+            SQLITE_OPEN_FULLMUTEX|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK) goto done;
 #else
     goto done;
 #endif
     if (cmeManagerPrivate(candidate) || sqlite3_busy_timeout(candidate->db,5000)!=SQLITE_OK ||
-        sqlite3_exec(candidate->db,"PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;",NULL,NULL,NULL)!=SQLITE_OK ||
+        sqlite3_exec(candidate->db,readOnly ? "PRAGMA query_only=ON; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;" :
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;",NULL,NULL,NULL)!=SQLITE_OK ||
         sqlite3_prepare_v2(candidate->db,"PRAGMA synchronous",-1,&stmt,NULL)!=SQLITE_OK ||
         sqlite3_step(stmt)!=SQLITE_ROW || sqlite3_column_int(stmt,0)!=3) goto done;
     sqlite3_finalize(stmt); stmt=NULL;
@@ -213,6 +215,18 @@ done:
     if (candidate && candidate->db && !sqlite3_get_autocommit(candidate->db)) sqlite3_exec(candidate->db,"ROLLBACK",NULL,NULL,NULL);
     cmeContextManagerClose(&candidate);
     return(result);
+}
+
+int cmeContextManagerOpen(const char *directory, int create, const unsigned char key[32],
+    const unsigned char deployment[16], const unsigned char organization[16], cmeContextManager **manager)
+{
+    return(cmeManagerOpen(directory,create,0,key,deployment,organization,manager));
+}
+
+int cmeContextManagerOpenReadOnly(const char *directory, const unsigned char key[32],
+    const unsigned char deployment[16], const unsigned char organization[16], cmeContextManager **manager)
+{
+    return(cmeManagerOpen(directory,0,1,key,deployment,organization,manager));
 }
 
 int cmeContextManagerSnapshot(cmeContextManager *manager, unsigned char **body, size_t *length,

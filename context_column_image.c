@@ -468,3 +468,30 @@ int cmeContextColumnCheckV2Copy(cmeContextManager *manager, const cmeContextBind
     return(source && candidate && candidateDigest ? 3 : 1);
 }
 #endif
+
+int cmeColumnReadMappedCell(cmeContextManager *manager, const cmeContextBinding *binding, const cmeContextMap *map,
+    const cmeContextColumnV2ImageInput *image, const unsigned char digest[32], const char *table,
+    int64_t row, const char *field, cmeContextV2Buffer *value)
+{
+    cmeContextColumnStage *stage=NULL;
+    size_t i;
+    int result;
+
+    memset(value,0,sizeof(*value));
+    result=cmeColumnStageDeserializeMapped(manager,binding,map,image->bytes,image->length,digest,
+        image->password,image->passwordLength,&stage);
+    if (result) return(result);
+    result=1;
+    for (i=0;i<stage->count;i++)
+    {
+        const cmeContextColumnCell *cell=&stage->cells[i];
+        if (cell->row==row && !strcmp(cell->table,table) && !strcmp(cell->field,field))
+        {
+            result=cmeContextV2Open(manager,binding,table,row,field,image->password,image->passwordLength,
+                cell->salt,cell->frame.bytes,cell->frame.length,value);
+            break;
+        }
+    }
+    cmeContextColumnStageFree(&stage);
+    return(result);
+}

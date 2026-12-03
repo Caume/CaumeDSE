@@ -137,6 +137,78 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         self.assertNotIn(b'valueHex', body)
         self.assertNotIn(PLAINTEXT.hex().encode(), body)
 
+    def test_floor_two_copy_preview_and_witnessed_allocation(self):
+        super().test_floor_two_copy_preview_and_witnessed_allocation()
+
+    def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
+        active, snapshot, digest = super().check_floor_two_registration_preview(
+            destination, previous_token, token, catalog_options, step, target_password_file)
+        for name in ('ca.pem', 'server.pem', 'server.key'):
+            shutil.copyfile(self.data / name, active.parent / name)
+        self.data = active.parent
+        self.key = 'fixture-source-key'
+        route = ROUTE.replace('/released/', '/fixture-copy/')
+        settings = {
+            'CDSE_DEFAULT_ENC_ALG': self.metadata_profile,
+            'CDSE_V2_READ_CATALOG': 'floor2',
+            'CDSE_V2_READ_DOCUMENT': 'fixture-copy',
+            'CDSE_V2_READ_FLOOR2_IMAGE': str(destination),
+            'CDSE_V2_READ_FLOOR2_REGISTRATION': str(snapshot),
+            'CDSE_V2_READ_FLOOR2_MAP': catalog_options['destination_map'],
+            'CDSE_V2_READ_RELEASE_DIGEST': digest,
+            'CDSE_V2_READ_WITNESS_TOKEN': token,
+            'CDSE_V2_READ_PASSWORD_FILE': str(target_password_file),
+            'CDSE_V2_READ_SOURCE_EXPORT': '',
+            'CDSE_V2_READ_PUBLISHED_EXPORT': '',
+            'CDSE_V2_READ_RELEASE_ENVELOPE': '',
+        }
+        for override in ({'CDSE_V2_READ_WITNESS_TOKEN': previous_token},
+                         {'CDSE_V2_READ_RELEASE_DIGEST': '00' * 32},
+                         {'CDSE_V2_READ_PASSWORD_FILE': str(self.password_file)}):
+            with self.server(**(settings | override)) as port:
+                self.assert_refused(self.request(port, route=route), (503,))
+        with self.server(protocol='http', **settings) as port:
+            self.assert_refused(self.request(port, route=route, tls=False), (401, 403))
+        with self.server(**settings) as port:
+            def accepted(row, expected):
+                status, headers, body = self.request(port, row, route=route)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(headers.get('Cache-Control'), 'no-store')
+                self.assertEqual(json.loads(body), {'valueHex': expected.hex()})
+
+            accepted('1', PLAINTEXT)
+            accepted('2', b'fixture-beta')
+            self.assert_refused(self.request(port, route=route, cert=False), (401, 403))
+            self.assert_refused(self.request(port), (404,))
+            self.assert_refused(self.request(port, '999', route=route), (503,))
+            with closing(sqlite3.connect(active)) as db:
+                self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+                row = db.execute('SELECT * FROM documents').fetchone()
+                insert = 'INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')'
+                with db:
+                    db.execute('PRAGMA user_version=42')
+                accepted('1', PLAINTEXT)
+                with db:
+                    db.execute(insert, (row[0] + 1, *row[1:]))
+                self.assert_refused(self.request(port, route=route), (503,))
+                with db:
+                    db.execute('DELETE FROM documents')
+                self.assert_refused(self.request(port, route=route), (404,))
+                with db:
+                    db.execute(insert, row)
+            original = snapshot.read_bytes()
+            snapshot.write_bytes(original + b'\0')
+            self.assert_refused(self.request(port, route=route), (503,))
+            snapshot.write_bytes(original)
+            accepted('1', PLAINTEXT)
+            held = destination.with_name('held.sqlite')
+            destination.rename(held)
+            try:
+                self.private(str(destination.relative_to(self.root)), held.read_bytes())
+                self.assert_refused(self.request(port, route=route), (503,))
+            finally:
+                os.replace(held, destination)
+
     def test_live_release_checks_scope_authorization_and_physical_identity(self):
         before = self.authority_files()
         with self.server() as port:

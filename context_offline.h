@@ -17,6 +17,7 @@ typedef struct
 } cmeOfflineArtifact;
 
 int cmeOfflineOpen(const char *path, int content, cmeOfflineArtifact *artifact);
+int cmeOfflineOpenReadOnly(const char *path, size_t maximum, cmeOfflineArtifact *artifact);
 /* Opaque registered payload, with the same private-file and identity checks. */
 int cmeOfflineOpenPayload(const char *path, cmeOfflineArtifact *artifact);
 void cmeOfflineClose(cmeOfflineArtifact *artifact);
@@ -26,6 +27,7 @@ int cmeOfflineInstall(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
 int cmeOfflineCreate(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
 int cmeOfflineAbsent(const cmeOfflineArtifact *artifact);
 int cmeOfflineVerify(const cmeOfflineArtifact *artifact);
+int cmeOfflineVerifyParent(const char *path, const cmeOfflineArtifact *artifact);
 /* Check the main file while SQLite may hold its own rollback journal. */
 int cmeOfflineVerifyFile(const cmeOfflineArtifact *artifact);
 
