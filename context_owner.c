@@ -1620,7 +1620,7 @@ done:
 static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *witness,
     const cmeContextWitnessAnchor *retained, const cmeOwnerApproval *approval, const char *const *lookups,
     const unsigned char planDigest[32], const cmeCopyOwnerV2PromotionRequest *request,
-    const cmeContextCopyV2CatalogPins *pins, int commit)
+    const cmeContextCopyV2CatalogPins *pins, cmeContextCopyV2CatalogAction action)
 {
     const struct { const char *path; const unsigned char *digest; size_t maximum; } proof[]={
         {request->receipt,request->receiptDigest,cmeContextCopyV2ImageReceiptMaxBytes},
@@ -1631,10 +1631,13 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
     cmeOfflineArtifact evidence[sizeof(proof)/sizeof(proof[0])];
     cmeOfflineArtifact staged={.file=-1,.directory=-1},image={.file=-1,.directory=-1},source={.file=-1,.directory=-1};
     cmeContextCopyPreviewPins allocationPins={approval->values[4],lookups,approval->count,approval->source,retained};
+    cmeContextCopyV2CatalogState outcome=cmeCatalogV2Unknown;
+    cmeContextWitnessAnchor witnessToken={0};
     unsigned char custody[32];
     size_t i,length=0,count=sizeof(proof)/sizeof(proof[0]);
     char *plan=NULL;
-    int result=1,state=0;
+    const char *state="catalog-ready-v2",*witnessState="current";
+    int result=1;
 
     for (i=0;i<count;i++) evidence[i].file=evidence[i].directory=-1;
     if (signal(SIGPIPE,SIG_IGN)==SIG_ERR || cmeCopyOwnerV2PromotionPaths(approval,request) ||
@@ -1653,16 +1656,24 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
     for (i=0;i<count;i++)
         if (cmeCopyOwnerCheckV2ImagePath(proof[i].path,&evidence[i])) goto done;
     result=cmeContextManagerCopyV2CatalogStep(manager,witness,(const unsigned char *)plan,length,planDigest,
-        &approval->registry,&approval->catalog,&allocationPins,pins,commit,&state);
+        &approval->registry,&approval->catalog,&allocationPins,pins,action,&outcome,&witnessToken);
     if (result) goto done;
     result=1;
     if (cmeOfflineAbsent(&staged) || cmeCopyOwnerCheckV2Parent(request->staged,&staged) ||
         cmeCopyOwnerCheckV2ImagePath(request->destination,&image) || cmeCopyOwnerCheckV2Source(approval,&source)) goto done;
     for (i=0;i<count;i++)
         if (cmeCopyOwnerCheckV2ImagePath(proof[i].path,&evidence[i])) goto done;
-    printf("state=%s\n",state==2 ? "catalog-committed-v2" : "catalog-ready-v2");
+    if (outcome!=cmeCatalogV2Ready)
+    {
+        state=action==cmeCatalogV2Advance ? "catalog-witness-advanced-v2" : "catalog-committed-v2";
+        if (action!=cmeCatalogV2Advance)
+            witnessState=outcome==cmeCatalogV2Witnessed ? "already-advanced" : "advance-required";
+    }
+    printf("state=%s\n",state);
     cmeColumnOwnerAnchor("next-catalog=",pins->approved->revision,pins->approved->digest);
-    printf("witness-state=%s\n",state==2 ? "advance-required" : "current");
+    printf("witness-state=%s\n",witnessState);
+    if (outcome==cmeCatalogV2Witnessed)
+        cmeColumnOwnerAnchor("witness-token=",witnessToken.revision,witnessToken.digest);
     result=(fflush(stdout) || ferror(stdout)) ? 1 : 0;
 done:
     free(plan);
@@ -1772,7 +1783,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     size_t length=0,i,intentLength=0;
     int result=1,state=0,prepare=0,advance=0,check=0,registered=0,export=0,destination=0;
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
-    int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogAction=0,catalogStep=0,catalogCommit=0;
+    int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogAction=0,catalogStep=0;
+    cmeContextCopyV2CatalogAction catalogOperation=cmeCatalogV2Status;
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
         puts("Usage: caumedse-admin context-copy-plan --approval FILE --confirmed-offline APPROVAL_REALPATH\n"
@@ -1804,7 +1816,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "    --destination-image FILE --promotion-intent FILE; promote also requires --intent-digest SHA256\n"
              "  Schema 7: --preview-v2-catalog uses the same pins as --promote-v2 after promotion\n"
              "    and requires --destination-map NAME --catalog-preview NEW_FILE\n"
-             "  Schema 7: --status-v2-catalog | --commit-v2-catalog use the catalog preview arguments\n"
+             "  Schema 7: --status-v2-catalog | --commit-v2-catalog | --advance-v2-catalog-witness\n"
+             "    use the catalog preview arguments with the original allocation acknowledgement\n"
              "    and require --catalog-preview-digest SHA256 --approved-catalog TOKEN\n"
              "Private schema-1 approval, original pins, independently retained digest/token.\n"
              "Prepare exclusively creates and syncs the plan, never overwrites or allocates IDs.\n"
@@ -1829,6 +1842,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
             !strcmp(argv[i],"--stage-v2") || !strcmp(argv[i],"--approve-staged-v2") || !strcmp(argv[i],"--verify-staged-v2") ||
             !strcmp(argv[i],"--prepare-promotion-v2") || !strcmp(argv[i],"--promote-v2") || !strcmp(argv[i],"--preview-v2-catalog") ||
             !strcmp(argv[i],"--status-v2-catalog") || !strcmp(argv[i],"--commit-v2-catalog") ||
+            !strcmp(argv[i],"--advance-v2-catalog-witness") ||
             !strcmp(argv[i],"--status") ||
             !strcmp(argv[i],"--commit") || !strcmp(argv[i],"--advance-witness") || !strcmp(argv[i],"--check-candidate") ||
             !strcmp(argv[i],"--check-registration") || !strcmp(argv[i],"--check-export") ||
@@ -1883,8 +1897,9 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     stage=!strcmp(action,"--stage-v2");
     verifyReceipt=!strcmp(action,"--verify-staged-v2");
     receiptAction=verifyReceipt || !strcmp(action,"--approve-staged-v2");
-    catalogCommit=!strcmp(action,"--commit-v2-catalog");
-    catalogStep=catalogCommit || !strcmp(action,"--status-v2-catalog");
+    if (!strcmp(action,"--commit-v2-catalog")) catalogOperation=cmeCatalogV2Commit;
+    if (!strcmp(action,"--advance-v2-catalog-witness")) catalogOperation=cmeCatalogV2Advance;
+    catalogStep=catalogOperation!=cmeCatalogV2Status || !strcmp(action,"--status-v2-catalog");
     catalogAction=catalogStep || !strcmp(action,"--preview-v2-catalog");
     intentRequired=catalogAction || !strcmp(action,"--promote-v2");
     promotion=intentRequired || !strcmp(action,"--prepare-promotion-v2");
@@ -1963,7 +1978,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         if (catalogStep)
         {
             cmeContextCopyV2CatalogPins pins={destinationMap,intentDigest,catalogPreviewDigest,&bindToken,&approvedCatalog};
-            result=cmeCopyOwnerCatalogV2(manager,witness,&retained,&approval,lookups,digest,&request,&pins,catalogCommit);
+            result=cmeCopyOwnerCatalogV2(manager,witness,&retained,&approval,lookups,digest,&request,&pins,catalogOperation);
         }
         else result=cmeCopyOwnerPromotionV2(manager,witness,&retained,&bindToken,&approval,lookups,digest,&request);
         goto done;

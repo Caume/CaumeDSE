@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.59.0
+# Caume Data Security Engine (CaumeDSE) version 2.60.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -2957,6 +2957,8 @@ Use the [floor-2 catalog preview](HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2
 to review the exact catalog change for the promoted image before publication.
 Use the [floor-2 catalog commit](HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-catalog-commit-147-phase-58)
 to publish the approved map and recover the result after an interrupted run.
+Use [floor-2 catalog witness advancement](HERRADURAKEX_AT_REST_PLAN.md#floor-2-catalog-witness-advancement-147-phase-59)
+to acknowledge the committed map and retain the witness token for witnessed reads.
 Its optional [schema-2 candidate check](HERRADURAKEX_AT_REST_PLAN.md#legacy-copy-candidate-preflight-147-phase-19)
 verifies complete selected ColumnFile cell coverage and a distinct byte-exact
 legacy candidate under current plan/witness approval. It publishes nothing and

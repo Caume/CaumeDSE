@@ -4904,8 +4904,32 @@ the approved catalog revision. The result reports
 `state=catalog-committed-v2`, `next-catalog` and `witness-state=advance-required`.
 
 After an interruption, repeat status or commit with the same files and
-retained tokens while the witness still records the original catalog. Both
-recognize the exact successor and avoid a second catalog write. A catalog at
-the same revision with a different digest is refused. Keep the original
-allocation, image and proof files for recovery. Witness advancement and
-runtime registration remain separate steps.
+retained tokens. Both recognize the exact successor and avoid a second
+catalog write. A catalog at the same revision with a different digest is
+refused. Keep the original allocation, image and proof files for recovery.
+
+## Floor-2 catalog witness advancement (#147 phase 59)
+
+After the approved catalog is committed, keep the engine and authority and
+file readers and writers stopped. Review the committed result and run the
+separate witness action with the same retained proof files, preview digest
+and approved catalog token. Keep using the allocation acknowledgement
+from phase 52 as `--current-witness-token` for these catalog commands.
+
+```bash
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" \
+    --advance-v2-catalog-witness
+```
+
+The command verifies the promoted image and each retained proof, then
+acknowledges exactly the committed registry and approved catalog pair in
+the witness database. Success reports `state=catalog-witness-advanced-v2`
+with `witness-state=current` and the new `witness-token`. Retain the new
+token separately for witnessed access to the new map. Runtime registration
+remains a separate step.
+
+Repeat the same invocation after interrupted output to recover the same
+token. Status and commit retries also return the token with
+`witness-state=already-advanced` while the same acknowledged catalog is
+current. A different successor or subsequent authority change invalidates
+this recovery.
