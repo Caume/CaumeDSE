@@ -4983,8 +4983,7 @@ local storage and row conflicts without opening either database for writes.
 It reports `state=registration-preview-v2`, `registration-effect=insert` or
 `registration-effect=present`, and `registration-preview-digest`. Retain the
 digest separately after reviewing the inputs and reported effect. Exact
-retries recover the same result. Runtime apply and live routing are subsequent
-steps.
+retries recover the same result while the inputs are unchanged.
 
 The preview digest covers `CDSE-HKX-FLOOR2-REGISTRATION-PREVIEW-v1` with a
 trailing NUL, the catalog preview digest, the 40-byte catalog witness token,
@@ -4993,3 +4992,35 @@ the snapshot and active ResourcesDB SHA-256 digests, and one effect byte
 active ResourcesDB path, organization ID, storage ID, document ID and metadata
 profile in that order. The complete active database digest makes changes to
 unrelated catalog records invalidate the reviewed preview too.
+
+## Apply the floor-2 registration (#147 phase 62)
+
+Keep the engine and all catalog, storage and authority writers stopped.
+Use the original copy and registration inputs from the preview and the
+independently retained preview digest.
+
+```bash
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" \
+    --apply-v2-registration --catalog-witness-token "$catalog_witness_token" \
+    --registration-resources "$registration_resources" --registration-resources-digest "$registration_resources_digest" \
+    --active-resources "$active_resources" --registration-key-file "$registration_key_file" \
+    --metadata-profile "$metadata_profile" --org-resource-id "$org_resource_id" \
+    --storage-id "$storage_id" --document-id "$document_id" \
+    --registration-preview-digest "$registration_preview_digest"
+```
+
+Apply recomputes the preview from the same inputs and verifies the approved
+digest. A rollback-journal SQLite transaction rechecks the active ResourcesDB,
+scope and conflicts under a write lock. It inserts the approved protected
+document row, verifies the stored fields and checks the copy, proofs and
+witness again before commit. A reviewed `present` result verifies the exact
+row under the same lock. Success reports `state=registration-applied-v2`,
+the reviewed effect and the preview digest. The command prepares the catalog
+for a future guarded floor-2 live reader.
+
+Changes to the active catalog invalidate the old digest, including a
+successful insert whose response was lost. If the outcome is uncertain, run
+the preview again with the original proofs. A `present` result confirms the
+exact approved row. For an `insert` result, review the current catalog and
+retain the new digest before retrying. A conflicting row or stale witness
+must be resolved before apply can proceed.

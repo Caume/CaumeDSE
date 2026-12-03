@@ -613,7 +613,8 @@ done:
 }
 
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
-    const cmeOfflineArtifact *guard, cmeContextColumnReadRelease *release, cmeColumnCatalogAction action)
+    const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
+    int (*recheck)(void *), void *context)
 {
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
@@ -625,16 +626,20 @@ int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeCo
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags|=SQLITE_OPEN_NOFOLLOW;
 #endif
-    if ((action!=cmeColumnCatalogRegister && action!=cmeColumnCatalogUnregister) ||
+    if (!recheck || (action!=cmeColumnCatalogRegister && action!=cmeColumnCatalogUnregister) ||
         cmeRegApprovedOpen(snapshot,query,&approved) || cmeOfflineVerify(guard) ||
         cmeRegActiveIdentity(query->path,guard) || sqlite3_open_v2(query->path,&active,flags,NULL)!=SQLITE_OK ||
         sqlite3_db_config(active,SQLITE_DBCONFIG_DEFENSIVE,1,NULL)!=SQLITE_OK) goto done;
     sqlite3_limit(active,SQLITE_LIMIT_LENGTH,cmeContextColumnMaxCellBytes);
     sqlite3_progress_handler(active,1000,cmeRegBudget,&budget);
+    /* Keep modified pages in memory until the final proof check. */
+    if (expectedPresent && sqlite3_exec(active,"PRAGMA cache_spill=OFF",NULL,NULL,NULL)!=SQLITE_OK) goto done;
     if (sqlite3_exec(active,"PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA; BEGIN IMMEDIATE",
             NULL,NULL,NULL)!=SQLITE_OK || cmeRegActiveIdentity(query->path,guard) ||
+        (expectedPresent && cmeOfflineVerify(guard)) ||
         cmeRegWritableDocuments(active) || cmeRegActiveScope(active,query) ||
-        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId)) goto done;
+        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId) ||
+        (expectedPresent && *expectedPresent!=(matchingId!=0))) goto done;
     if (action==cmeColumnCatalogUnregister)
     {
         if ((matchingId && cmeRegRemoveApproved(active,matchingId)) ||
@@ -645,9 +650,10 @@ int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeCo
         cmeRegMatchesApproved(approved.row,currentRow) || sqlite3_step(currentRow)!=SQLITE_DONE) goto done;
     if (sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
     sqlite3_finalize(currentRow); currentRow=NULL;
-    result=cmeContextColumnReadReleaseCheck(release);
+    result=recheck(context);
     if (result) goto done;
-    result=(cmeRegActiveIdentity(query->path,guard) || sqlite3_exec(active,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK);
+    result=(cmeRegActiveIdentity(query->path,guard) || (expectedPresent && cmeOfflineVerifyFile(guard)) ||
+        sqlite3_exec(active,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK);
 done:
     sqlite3_finalize(currentRow);
     if (active && !sqlite3_get_autocommit(active)) sqlite3_exec(active,"ROLLBACK",NULL,NULL,NULL);
@@ -658,8 +664,10 @@ done:
     (void)snapshot;
     (void)query;
     (void)guard;
-    (void)release;
     (void)action;
+    (void)expectedPresent;
+    (void)recheck;
+    (void)context;
     return(3);
 #endif
 }

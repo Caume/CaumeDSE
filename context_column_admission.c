@@ -498,6 +498,11 @@ static void cmeAdmissionRegistrationFree(cmeColumnCatalogSnapshot *registration)
     }
 }
 
+static int cmeAdmissionRegistrationCheck(void *context)
+{
+    return(cmeContextColumnReadReleaseCheck(context));
+}
+
 int cmeColumnUpdateRegistration(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,
     cmeColumnCatalogAction action)
 {
@@ -522,7 +527,7 @@ int cmeColumnUpdateRegistration(cmeContextColumnReadRelease *release, const cmeC
     if (cmeGlobalDecode(release->journal,release->length,release->digest,&plan,&previous,&catalog,request) ||
         cmeAdmissionSnapshotLoad(&release->roots[0],&release->roots[1],plan.proof,plan.proofLength,
             NULL,NULL,&registration)) goto done;
-    result=cmeColumnCatalogUpdate(&registration,query,&active,release,action);
+    result=cmeColumnCatalogUpdate(&registration,query,&active,action,NULL,cmeAdmissionRegistrationCheck,release);
 done:
     cmeAdmissionRegistrationFree(&registration);
     cmeOfflineClose(&active);

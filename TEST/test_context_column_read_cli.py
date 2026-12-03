@@ -33,7 +33,8 @@ class CommandTests(unittest.TestCase):
         for action in ('--preview-v2', '--status-v2', '--commit-v2', '--advance-v2-witness', '--bind-v2',
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
-                       '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration'):
+                       '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
+                       '--apply-v2-registration'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -942,13 +943,24 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 'active-resources': active, 'registration-key-file': key, 'org-resource-id': self.registration_org,
                 'storage-id': self.registration_storage, 'document-id': 'fixture-copy', 'metadata-profile': self.metadata_profile}
 
-        def preview(witness=token, **overrides):
+        def run_registration(action, witness=token, output=None, **overrides):
             options = args | overrides
             flags = tuple(arg for name, value in options.items() if value is not None for arg in (f'--{name}', str(value)))
-            result = step('--preview-v2-registration', catalog_witness=witness, registration=flags)
+            result = step(action, catalog_witness=witness, registration=flags, output=output)
             self.assertNotIn(b'fixture-source-key', (result.stdout or b'') + result.stderr)
             self.assertNotIn(str(self.root).encode(), result.stderr)
             return result
+
+        def preview(witness=token, **overrides):
+            return run_registration('--preview-v2-registration', witness, **overrides)
+
+        def apply(digest, witness=token, output=None):
+            return run_registration('--apply-v2-registration', witness, output,
+                                    **{'registration-preview-digest': digest})
+
+        def applied(effect, digest):
+            return (f'state=registration-applied-v2\nregistration-effect={effect}\n'
+                    f'registration-preview-digest={digest}\n').encode()
 
         def expect(effect):
             parts = (b'CDSE-HKX-FLOOR2-REGISTRATION-PREVIEW-v1\0', bytes.fromhex(catalog_options['catalog_preview_digest']),
@@ -960,9 +972,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((result.returncode, result.stdout, result.stderr),
                              (0, f'state=registration-preview-v2\nregistration-effect={effect}\n'
                                  f'registration-preview-digest={digest}\n'.encode(), b''))
+            return digest
 
-        expect('insert')
-        expect('insert')
+        approved = expect('insert')
+        self.assertEqual(expect('insert'), approved)
         stale = preview(previous_token)
         self.assertEqual((stale.returncode, stale.stdout), (2, b''), stale.stderr)
         wrong_key = self.private('registration-control/wrong.key', b'invalid-key')
@@ -972,6 +985,16 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             denied = preview(**override)
             self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
         self.assertEqual((active.read_bytes(), snapshot.read_bytes()), (active_bytes, snapshot_bytes))
+        for digest, witness, status in ((None, token, 1), ('00' * 32, token, 1), (approved, previous_token, 2)):
+            denied = apply(digest, witness)
+            self.assertEqual((denied.returncode, denied.stdout), (status, b''), denied.stderr)
+        with closing(sqlite3.connect(active)) as db:
+            db.execute('PRAGMA user_version=42')
+        drifted = active.read_bytes()
+        denied = apply(approved)
+        self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
+        self.assertEqual(active.read_bytes(), drifted)
+        active.write_bytes(active_bytes)
         with closing(sqlite3.connect(active)) as db, db:
             db.execute('DELETE FROM storage')
         missing_storage = active.read_bytes()
@@ -992,15 +1015,41 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((bad.returncode, bad.stdout), (1, b''), bad.stderr)
         snapshot.write_bytes(snapshot_bytes)
 
-        with closing(sqlite3.connect(active)) as db, db:
-            db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')', row)
+        with closing(sqlite3.connect(active)) as db:
+            db.execute('BEGIN')
+            original_rows = db.execute('SELECT * FROM documents ORDER BY id').fetchall()
+            original_other = [line for line in db.iterdump() if not line.startswith('INSERT INTO "documents"')]
+            denied = apply(approved)
+            self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
+            self.assertEqual(active.read_bytes(), active_bytes)
+            self.assertFalse(active.with_name('ResourcesDB-journal').exists())
+
+        inserted = apply(approved)
+        self.assertEqual((inserted.returncode, inserted.stdout, inserted.stderr), (0, applied('insert', approved), b''))
+        if Path('/dev/full').exists():
+            active.write_bytes(active_bytes)
+            with open('/dev/full', 'wb') as sink:
+                lost = apply(approved, output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        with closing(sqlite3.connect(active)) as db:
+            current_rows = db.execute('SELECT * FROM documents ORDER BY id').fetchall()
+            self.assertEqual(current_rows[:-1], original_rows)
+            self.assertEqual(current_rows[-1][1:], row[1:])
+            self.assertEqual([line for line in db.iterdump() if not line.startswith('INSERT INTO "documents"')],
+                             original_other)
+        denied = apply(approved)
+        self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
         exact = active.read_bytes()
-        expect('present')
+        present = expect('present')
+        confirmed = apply(present)
+        self.assertEqual((confirmed.returncode, confirmed.stdout, confirmed.stderr), (0, applied('present', present), b''))
         self.assertEqual(active.read_bytes(), exact)
         with closing(sqlite3.connect(active)) as db, db:
-            db.execute('UPDATE documents SET resourceInfo=? WHERE id=2', (old_row[4],))
+            db.execute('UPDATE documents SET resourceInfo=? WHERE id=?', (old_row[4], current_rows[-1][0]))
         conflicting = active.read_bytes()
         rejected = preview()
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        rejected = apply(present)
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         self.assertEqual((active.read_bytes(), snapshot.read_bytes()), (conflicting, snapshot_bytes))
 

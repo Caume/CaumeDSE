@@ -100,11 +100,16 @@ int cmeOfflineSync(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)
     return(fsync(active->directory) || fsync(staged->directory));
 }
 
-int cmeOfflineVerify(const cmeOfflineArtifact *artifact)
+int cmeOfflineVerifyFile(const cmeOfflineArtifact *artifact)
 {
     struct stat status;
     return(fstatat(artifact->directory,artifact->name,&status,AT_SYMLINK_NOFOLLOW) ||
-        !cmeOfflineSame(&artifact->status,&status) || cmeOfflineSidecars(artifact));
+        !cmeOfflineSame(&artifact->status,&status));
+}
+
+int cmeOfflineVerify(const cmeOfflineArtifact *artifact)
+{
+    return(cmeOfflineVerifyFile(artifact) || cmeOfflineSidecars(artifact));
 }
 
 int cmeOfflineInstall(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)

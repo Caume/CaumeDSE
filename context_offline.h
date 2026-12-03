@@ -26,6 +26,8 @@ int cmeOfflineInstall(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
 int cmeOfflineCreate(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
 int cmeOfflineAbsent(const cmeOfflineArtifact *artifact);
 int cmeOfflineVerify(const cmeOfflineArtifact *artifact);
+/* Check the main file while SQLite may hold its own rollback journal. */
+int cmeOfflineVerifyFile(const cmeOfflineArtifact *artifact);
 
 typedef enum
 {

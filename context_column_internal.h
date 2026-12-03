@@ -60,7 +60,8 @@ int cmeColumnCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cmeCol
 int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present);
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
-    const cmeOfflineArtifact *active, cmeContextColumnReadRelease *release, cmeColumnCatalogAction action);
+    const cmeOfflineArtifact *active, cmeColumnCatalogAction action, const int *expectedPresent,
+    int (*recheck)(void *), void *context);
 int cmeColumnUpdateRegistration(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,
     cmeColumnCatalogAction action);
 int cmeColumnReadRegistered(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,
