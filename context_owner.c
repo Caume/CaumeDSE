@@ -1621,8 +1621,77 @@ typedef struct
 {
     const char *passwordFile,*table,*field;
     int64_t row;
-    cmeContextWitnessAnchor token;
 } cmeCopyOwnerV2ReadRequest;
+
+typedef struct
+{
+    const char *snapshot,*snapshotDigest,*keyFile;
+    cmeColumnCatalogQuery query;
+} cmeCopyOwnerV2Registration;
+
+static int cmeCopyOwnerV2RegistrationDigest(const cmeCopyOwnerV2Registration *registration,
+    const cmeOfflineArtifact evidence[2], const unsigned char previewDigest[32],
+    const cmeContextWitnessAnchor *witness, int present, unsigned char digest[32])
+{
+    static const unsigned char domain[]="CDSE-HKX-FLOOR2-REGISTRATION-PREVIEW-v1";
+    const cmeColumnCatalogQuery *query=&registration->query;
+    const char *text[]={registration->snapshot,query->path,query->organization,query->storage,query->document,query->profile};
+    EVP_MD_CTX *hash=EVP_MD_CTX_new();
+    unsigned char revision[8],effect=(unsigned char)present;
+    unsigned int written=0;
+    size_t i;
+    int result=1;
+
+    for (i=0;i<sizeof(revision);i++) revision[i]=(unsigned char)(witness->revision>>(56-8*i));
+    if (!hash || !EVP_DigestInit_ex(hash,EVP_sha256(),NULL) || !EVP_DigestUpdate(hash,domain,sizeof(domain)) ||
+        !EVP_DigestUpdate(hash,previewDigest,32) || !EVP_DigestUpdate(hash,revision,sizeof(revision)) ||
+        !EVP_DigestUpdate(hash,witness->digest,32) || !EVP_DigestUpdate(hash,evidence[0].digest,32) ||
+        !EVP_DigestUpdate(hash,evidence[1].digest,32) || !EVP_DigestUpdate(hash,&effect,1)) goto done;
+    for (i=0;i<sizeof(text)/sizeof(*text);i++)
+        if (!EVP_DigestUpdate(hash,text[i],strlen(text[i])+1)) goto done;
+    result=(!EVP_DigestFinal_ex(hash,digest,&written) || written!=32);
+done:
+    EVP_MD_CTX_free(hash);
+    return(result);
+}
+
+static int cmeCopyOwnerPreviewV2Registration(const cmeOwnerApproval *approval,
+    const cmeCopyOwnerV2PromotionRequest *image, const char *payload, const cmeCopyOwnerV2Registration *registration,
+    const unsigned char previewDigest[32], const cmeContextWitnessAnchor *witness,
+    cmeOfflineArtifact evidence[2], int *present, unsigned char digest[32])
+{
+    cmeColumnCatalogQuery query=registration->query;
+    const char *paths[]={registration->snapshot,query.path};
+    cmeColumnCatalogSnapshot snapshots[2]={0};
+    char *resources[2]={0},*bytes=NULL,*key=NULL;
+    unsigned char expected[32],actual[32];
+    unsigned int written=0;
+    size_t length=0,keyLength=0,i;
+    int result=1;
+
+    if (!strcmp(paths[0],paths[1]) || !cmeCopyOwnerOutsideV2(approval,registration->keyFile) ||
+        cmeOfflineDecodeHex(registration->snapshotDigest,expected,32)) goto done;
+    for (i=0;i<2;i++)
+    {
+        if (!cmeCopyOwnerOutsideV2(approval,paths[i]) || cmeOfflineOpenPayload(paths[i],&evidence[i]) ||
+            (i==0 ? CRYPTO_memcmp(expected,evidence[i].digest,32) : strcmp(evidence[i].name,cmeDefaultResourcesDBName)) ||
+            cmeOfflineReadPrivate(paths[i],cmeContextColumnMaxBytes,&resources[i],&snapshots[i].length,cmeOfflineBinaryFile)) goto done;
+        snapshots[i].resources=(unsigned char *)resources[i];
+        memcpy(snapshots[i].digest,evidence[i].digest,32);
+    }
+    if (cmeOfflineReadPrivate(registration->keyFile,256,&key,&keyLength,cmeOfflineTextFile) ||
+        cmeOfflineReadPrivate(image->destination,cmeContextColumnMaxImageBytes,&bytes,&length,cmeOfflineBinaryFile) ||
+        !EVP_Digest(bytes,length,actual,&written,EVP_sha256(),NULL) || written!=32 ||
+        CRYPTO_memcmp(actual,image->imageDigest,32)) goto done;
+    strcpy(snapshots[0].payload,payload); /* The held image leaf is bounded by NAME_MAX. */
+    query.key=key;
+    result=cmeColumnCatalogPreview(&snapshots[0],&snapshots[1],&query,(const unsigned char *)bytes,length,present);
+    if (!result) result=cmeCopyOwnerV2RegistrationDigest(registration,evidence,previewDigest,witness,*present,digest);
+done:
+    if (key) OPENSSL_cleanse(key,keyLength);
+    free(key); free(bytes); free(resources[0]); free(resources[1]);
+    return(result);
+}
 
 static int cmeCopyOwnerReadV2Cell(cmeContextManager *manager, const cmeContextBinding *binding,
     const cmeContextMap *map, const cmeCopyOwnerV2PromotionRequest *image, const cmeCopyOwnerV2ReadRequest *read,
@@ -1659,7 +1728,9 @@ done:
 static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *witness,
     const cmeContextWitnessAnchor *retained, const cmeOwnerApproval *approval, const char *const *lookups,
     const unsigned char planDigest[32], const cmeCopyOwnerV2PromotionRequest *request,
-    const cmeContextCopyV2CatalogPins *pins, cmeContextCopyV2CatalogAction action, const cmeCopyOwnerV2ReadRequest *read)
+    const cmeContextCopyV2CatalogPins *pins, cmeContextCopyV2CatalogAction action,
+    const cmeContextWitnessAnchor *catalogWitness, const cmeCopyOwnerV2ReadRequest *read,
+    const cmeCopyOwnerV2Registration *registration, FILE *registrationOutput)
 {
     const struct { const char *path; const unsigned char *digest; size_t maximum; } proof[]={
         {request->receipt,request->receiptDigest,cmeContextCopyV2ImageReceiptMaxBytes},
@@ -1668,6 +1739,7 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
         {approval->values[8],planDigest,cmeContextCopyPlanMaxBytes}
     };
     cmeOfflineArtifact evidence[sizeof(proof)/sizeof(proof[0])];
+    cmeOfflineArtifact resources[2]={{.file=-1,.directory=-1},{.file=-1,.directory=-1}};
     cmeOfflineArtifact staged={.file=-1,.directory=-1},image={.file=-1,.directory=-1},source={.file=-1,.directory=-1};
     cmeContextCopyPreviewPins allocationPins={approval->values[4],lookups,approval->count,approval->source,retained};
     cmeContextCopyV2CatalogState outcome=cmeCatalogV2Unknown;
@@ -1676,11 +1748,11 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
     cmeContextBinding *binding=NULL;
     cmeContextMap *map=NULL;
     cmeContextV2Buffer cell={0};
-    unsigned char custody[32];
+    unsigned char custody[32],registrationDigest[32];
     size_t i,length=0,count=sizeof(proof)/sizeof(proof[0]);
     char *plan=NULL;
     const char *state="catalog-ready-v2",*witnessState="current";
-    int result=1;
+    int result=1,present=0;
 
     for (i=0;i<count;i++) evidence[i].file=evidence[i].directory=-1;
     if (signal(SIGPIPE,SIG_IGN)==SIG_ERR || cmeCopyOwnerV2PromotionPaths(approval,request) ||
@@ -1701,17 +1773,26 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
     result=cmeContextManagerCopyV2CatalogStep(manager,witness,(const unsigned char *)plan,length,planDigest,
         &approval->registry,&approval->catalog,&allocationPins,pins,action,&outcome,&witnessToken,&committed);
     if (result) goto done;
+    if (catalogWitness)
+    {
+        if (outcome!=cmeCatalogV2Witnessed || catalogWitness->revision!=witnessToken.revision ||
+            CRYPTO_memcmp(catalogWitness->digest,witnessToken.digest,32)) { result=2; goto done; }
+        result=cmeContextManagerMapBindWitness(manager,witness,catalogWitness,pins->name,&committed,pins->approved,&binding);
+        if (result) goto done;
+    }
     if (read)
     {
-        if (outcome!=cmeCatalogV2Witnessed || read->token.revision!=witnessToken.revision ||
-            CRYPTO_memcmp(read->token.digest,witnessToken.digest,32)) { result=2; goto done; }
         result=1;
         if (!cmeCopyOwnerOutsideV2(approval,read->passwordFile)) goto done;
-        result=cmeContextManagerMapBindWitness(manager,witness,&read->token,pins->name,&committed,pins->approved,&binding);
-        if (result) goto done;
         result=cmeContextManagerMapRead(manager,pins->name,&committed,pins->approved,&map);
         if (result) goto done;
         result=cmeCopyOwnerReadV2Cell(manager,binding,map,request,read,&cell);
+        if (result) goto done;
+    }
+    if (registration)
+    {
+        result=cmeCopyOwnerPreviewV2Registration(approval,request,image.name,registration,pins->previewDigest,catalogWitness,
+            resources,&present,registrationDigest);
         if (result) goto done;
     }
     result=1;
@@ -1719,6 +1800,18 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
         cmeCopyOwnerCheckV2ImagePath(request->destination,&image) || cmeCopyOwnerCheckV2Source(approval,&source)) goto done;
     for (i=0;i<count;i++)
         if (cmeCopyOwnerCheckV2ImagePath(proof[i].path,&evidence[i])) goto done;
+    if (registration)
+    {
+        if (cmeCopyOwnerCheckV2ImagePath(registration->snapshot,&resources[0]) ||
+            cmeCopyOwnerCheckV2ImagePath(registration->query.path,&resources[1])) goto done;
+        result=cmeContextBindingCheckMapped(manager,binding);
+        if (result) goto done;
+        fprintf(registrationOutput,"state=registration-preview-v2\nregistration-effect=%s\nregistration-preview-digest=",
+            present ? "present" : "insert");
+        cmeOwnerWriteHex(registrationOutput,registrationDigest,32); fputc('\n',registrationOutput);
+        result=(fflush(registrationOutput) || ferror(registrationOutput)) ? 1 : 0;
+        goto done;
+    }
     if (read)
     {
         result=cmeContextBindingCheckMapped(manager,binding);
@@ -1742,6 +1835,7 @@ done:
     cmeContextV2BufferFree(&cell);
     cmeContextBindingFree(&binding);
     cmeContextMapFree(&map);
+    cmeOfflineClose(&resources[0]); cmeOfflineClose(&resources[1]);
     for (i=0;i<count;i++) cmeOfflineClose(&evidence[i]);
     cmeOfflineClose(&staged); cmeOfflineClose(&image); cmeOfflineClose(&source);
     return(result);
@@ -1822,7 +1916,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     cmeOwnerApproval approval={0};
     cmeContextManager *manager=NULL;
     cmeContextWitness *witness=NULL;
-    cmeContextWitnessAnchor retained={0},current={0},bindToken={0};
+    cmeContextWitnessAnchor retained={0},current={0},bindToken={0},catalogWitness={0};
     cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
     cmeContextAnchor next={0};
     cmeContextMapAnchor approvedCatalog={0};
@@ -1841,6 +1935,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     const char *catalogPreviewDigestText=NULL,*approvedCatalogText=NULL;
     const char *catalogWitnessText=NULL,*readRow=NULL;
     cmeCopyOwnerV2ReadRequest read={0};
+    cmeCopyOwnerV2Registration registration={0};
     const char **lookups=NULL;
     char *body=NULL,*keyText=NULL,*witnessText=NULL,*planText=NULL,*orgText=NULL,*intentText=NULL;
     FILE *output=NULL,*diagnostics=NULL;
@@ -1850,7 +1945,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     size_t length=0,i,intentLength=0;
     int result=1,state=0,prepare=0,advance=0,check=0,registered=0,export=0,destination=0;
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
-    int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogAction=0,catalogStep=0,reading=0;
+    int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogAction=0,catalogStep=0,reading=0,registrationPreview=0;
     cmeContextCopyV2CatalogAction catalogOperation=cmeCatalogV2Status;
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
@@ -1889,6 +1984,11 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "  Schema 7: --read-v2-copy takes the same catalog pins and --catalog-witness-token TOKEN\n"
              "    --target-password-file FILE --table NAME --row POSITIVE_INTEGER --field NAME\n"
              "    Stdout contains the verified cell bytes.\n"
+             "  Schema 7: --preview-v2-registration takes the same catalog pins and --catalog-witness-token TOKEN\n"
+             "    --registration-resources FILE --registration-resources-digest SHA256 --active-resources FILE\n"
+             "    --registration-key-file FILE --metadata-profile AES_PROFILE\n"
+             "    --org-resource-id ORG --storage-id STORAGE --document-id DOCUMENT\n"
+             "    Review and retain the preview digest. Both ResourcesDB files stay read-only.\n"
              "Private schema-1 approval, original pins, independently retained digest/token.\n"
              "Prepare exclusively creates and syncs the plan, never overwrites or allocates IDs.\n"
              "Stop all readers/writers. Retain uncertain files; never reset/blindly regenerate.\n"
@@ -1913,6 +2013,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
             !strcmp(argv[i],"--prepare-promotion-v2") || !strcmp(argv[i],"--promote-v2") || !strcmp(argv[i],"--preview-v2-catalog") ||
             !strcmp(argv[i],"--status-v2-catalog") || !strcmp(argv[i],"--commit-v2-catalog") ||
             !strcmp(argv[i],"--advance-v2-catalog-witness") || !strcmp(argv[i],"--read-v2-copy") ||
+            !strcmp(argv[i],"--preview-v2-registration") ||
             !strcmp(argv[i],"--status") ||
             !strcmp(argv[i],"--commit") || !strcmp(argv[i],"--advance-witness") || !strcmp(argv[i],"--check-candidate") ||
             !strcmp(argv[i],"--check-registration") || !strcmp(argv[i],"--check-export") ||
@@ -1949,6 +2050,14 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         else if (!strcmp(argv[i],"--table")) option=&read.table;
         else if (!strcmp(argv[i],"--row")) option=&readRow;
         else if (!strcmp(argv[i],"--field")) option=&read.field;
+        else if (!strcmp(argv[i],"--registration-resources")) option=&registration.snapshot;
+        else if (!strcmp(argv[i],"--registration-resources-digest")) option=&registration.snapshotDigest;
+        else if (!strcmp(argv[i],"--registration-key-file")) option=&registration.keyFile;
+        else if (!strcmp(argv[i],"--active-resources")) option=&registration.query.path;
+        else if (!strcmp(argv[i],"--metadata-profile")) option=&registration.query.profile;
+        else if (!strcmp(argv[i],"--org-resource-id")) option=&registration.query.organization;
+        else if (!strcmp(argv[i],"--storage-id")) option=&registration.query.storage;
+        else if (!strcmp(argv[i],"--document-id")) option=&registration.query.document;
         else if (!strcmp(argv[i],"--publication-digest")) option=&publicationDigestText;
         else if (!strcmp(argv[i],"--current-registry")) option=&currentRegistryText;
         else if (!strcmp(argv[i],"--current-catalog")) option=&currentCatalogText;
@@ -1972,9 +2081,10 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     verifyReceipt=!strcmp(action,"--verify-staged-v2");
     receiptAction=verifyReceipt || !strcmp(action,"--approve-staged-v2");
     reading=!strcmp(action,"--read-v2-copy");
+    registrationPreview=!strcmp(action,"--preview-v2-registration");
     if (!strcmp(action,"--commit-v2-catalog")) catalogOperation=cmeCatalogV2Commit;
     if (!strcmp(action,"--advance-v2-catalog-witness")) catalogOperation=cmeCatalogV2Advance;
-    catalogStep=reading || catalogOperation!=cmeCatalogV2Status || !strcmp(action,"--status-v2-catalog");
+    catalogStep=reading || registrationPreview || catalogOperation!=cmeCatalogV2Status || !strcmp(action,"--status-v2-catalog");
     catalogAction=catalogStep || !strcmp(action,"--preview-v2-catalog");
     intentRequired=catalogAction || !strcmp(action,"--promote-v2");
     promotion=intentRequired || !strcmp(action,"--prepare-promotion-v2");
@@ -1989,7 +2099,11 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         promotion!=!!destinationImage || promotion!=!!promotionIntent || intentRequired!=!!intentDigestText ||
         catalogAction!=!!destinationMap || catalogAction!=!!catalogPreviewFile ||
         catalogStep!=!!catalogPreviewDigestText || catalogStep!=!!approvedCatalogText ||
-        reading!=!!catalogWitnessText || reading!=!!read.table || reading!=!!readRow || reading!=!!read.field) goto done;
+        (reading || registrationPreview)!=!!catalogWitnessText || reading!=!!read.table || reading!=!!readRow || reading!=!!read.field ||
+        registrationPreview!=!!registration.snapshot || registrationPreview!=!!registration.snapshotDigest ||
+        registrationPreview!=!!registration.keyFile || registrationPreview!=!!registration.query.path ||
+        registrationPreview!=!!registration.query.profile || registrationPreview!=!!registration.query.organization ||
+        registrationPreview!=!!registration.query.storage || registrationPreview!=!!registration.query.document) goto done;
     if (((receiptAction || promotion) && cmeOfflineDecodeHex(imageDigestText,imageDigest,32)) ||
         ((verifyReceipt || promotion) && cmeOfflineDecodeHex(receiptDigestText,receiptDigest,32)) ||
         (intentRequired && cmeOfflineDecodeHex(intentDigestText,intentDigest,32))) goto done;
@@ -2000,15 +2114,20 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         for (i=0;i<8;i++) approvedCatalog.revision=(approvedCatalog.revision<<8)|bytes[i];
         memcpy(approvedCatalog.digest,bytes+8,32);
     }
+    if (catalogWitnessText)
+    {
+        if (cmeOfflineDecodeHex(catalogWitnessText,bytes,40)) goto done;
+        for (i=0;i<8;i++) catalogWitness.revision=(catalogWitness.revision<<8)|bytes[i];
+        memcpy(catalogWitness.digest,bytes+8,32);
+        if (!catalogWitness.revision) goto done;
+    }
     if (reading)
     {
         long long row;
-        if (strspn(readRow,"0123456789")!=strlen(readRow) || cmeOfflineDecodeHex(catalogWitnessText,bytes,40)) goto done;
-        for (i=0;i<8;i++) read.token.revision=(read.token.revision<<8)|bytes[i];
-        memcpy(read.token.digest,bytes+8,32);
+        if (strspn(readRow,"0123456789")!=strlen(readRow)) goto done;
         errno=0;
         row=strtoll(readRow,NULL,10);
-        if (errno || row<1 || row>INT64_MAX || !read.token.revision) goto done;
+        if (errno || row<1 || row>INT64_MAX) goto done;
         read.row=row;
         read.passwordFile=targetPasswordFile;
     }
@@ -2066,8 +2185,17 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         if (catalogStep)
         {
             cmeContextCopyV2CatalogPins pins={destinationMap,intentDigest,catalogPreviewDigest,&bindToken,&approvedCatalog};
+            if (registrationPreview)
+            {
+                /* Keep legacy metadata crypto diagnostics out of the preview response. */
+                int fd=dup(STDOUT_FILENO);
+                if (fd<0 || !(output=fdopen(fd,"w"))) { if (fd>=0) close(fd); goto done; }
+                fd=dup(STDERR_FILENO);
+                if (fd<0 || !(diagnostics=fdopen(fd,"w"))) { if (fd>=0) close(fd); goto done; }
+                if (fflush(NULL) || !freopen("/dev/null","w",stdout) || !freopen("/dev/null","w",stderr)) goto done;
+            }
             result=cmeCopyOwnerCatalogV2(manager,witness,&retained,&approval,lookups,digest,&request,&pins,catalogOperation,
-                reading ? &read : NULL);
+                catalogWitnessText ? &catalogWitness : NULL,reading ? &read : NULL,registrationPreview ? &registration : NULL,output);
         }
         else result=cmeCopyOwnerPromotionV2(manager,witness,&retained,&bindToken,&approval,lookups,digest,&request);
         goto done;

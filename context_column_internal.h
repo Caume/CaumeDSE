@@ -56,6 +56,9 @@ typedef enum
 } cmeColumnCatalogAction;
 
 int cmeColumnCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query);
+/* Inspect two immutable ResourcesDB snapshots and the independently verified copy bytes. */
+int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present);
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, cmeContextColumnReadRelease *release, cmeColumnCatalogAction action);
 int cmeColumnUpdateRegistration(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,

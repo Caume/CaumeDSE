@@ -14,6 +14,7 @@ from contextlib import closing
 
 import herradura_registry_contract as registry_contract
 import test_context_column_released_read as released
+from test_context_column import PAYLOAD
 from test_context_manager import token
 from test_context_frame import PASSWORD
 
@@ -32,7 +33,7 @@ class CommandTests(unittest.TestCase):
         for action in ('--preview-v2', '--status-v2', '--commit-v2', '--advance-v2-witness', '--bind-v2',
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
-                       '--advance-v2-catalog-witness', '--read-v2-copy'):
+                       '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -78,6 +79,9 @@ class CommandTests(unittest.TestCase):
 
 
 class ReleasedReadCommandTests(released.ReleasedReadTests):
+    registration_org = 'EngineOrg'
+    registration_storage = 'EngineStorage'
+
     def setUp(self):
         super().setUp()
         self.registry_key = self.private('registry.key', (b'k' * 32).hex().encode() + b'\n')
@@ -161,7 +165,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                     output_image=None, staged_image=None, image_digest=None, image_receipt=None,
                     receipt_digest=None, destination_image=None, promotion_intent=None, intent_digest=None,
                     destination_map=None, catalog_preview=None, catalog_preview_digest=None, approved_catalog=None,
-                    catalog_witness=None, table=None, row=None, field=None, output=None):
+                    catalog_witness=None, table=None, row=None, field=None, registration=(), output=None):
             manifest.write_text(json.dumps(dict(approval, **(changes or {}))))
             args = [ADMIN, 'context-copy-plan', '--approval', manifest, '--confirmed-offline', manifest,
                     '--registry-key-file', self.registry_key, '--witness-directory', self.witness,
@@ -179,6 +183,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                   ('catalog-witness-token', catalog_witness), ('table', table), ('row', row), ('field', field)):
                 if value is not None:
                     args.extend([f'--{option}', str(value)])
+            args.extend(registration)
             result = self.invoke(args) if output is None else subprocess.run(args, stdout=output,
                                                                             stderr=subprocess.PIPE, timeout=90)
             self.assertNotIn(PASSWORD, result.stderr)
@@ -911,8 +916,93 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         os.replace(saved, destination)
         accepted(read(new_token), b'fixture-alpha')
+        self.check_floor_two_registration_preview(destination, current_token, new_token, options, step)
         self.assertEqual(witness_file.read_bytes(), witness_bytes)
         self.assertEqual(registry_file.read_bytes(), durable)
+
+    def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step):
+        control = self.root / 'registration-control'
+        control.mkdir(mode=0o700)
+        engine = control / 'engine'
+        engine.mkdir(mode=0o700)
+        key = self.private('registration-control/org.key', b'fixture-source-key')
+        snapshot = self.private('registration-control/CandidateResourcesDB', self.resources.read_bytes())
+        self.private('registration-control/candidate.sqlite', destination.read_bytes())
+        env = dict(self.reg_env, CDSE_FIXTURE_V2_FIELD='columnFile', CDSE_FIXTURE_V2_VALUE=destination.name)
+        for directory, action in ((engine, 'init-test-engine'), (control, 'v2-registration')):
+            result = subprocess.run([PAYLOAD, directory, action], env=env, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, 'registration preview fixture creation failed')
+        active = engine / 'ResourcesDB'
+        with closing(sqlite3.connect(active)) as db:
+            db.execute('pragma journal_mode=DELETE')
+        active.chmod(0o600)
+        snapshot_bytes = snapshot.read_bytes()
+        active_bytes = active.read_bytes()
+        args = {'registration-resources': snapshot, 'registration-resources-digest': hashlib.sha256(snapshot_bytes).hexdigest(),
+                'active-resources': active, 'registration-key-file': key, 'org-resource-id': self.registration_org,
+                'storage-id': self.registration_storage, 'document-id': 'fixture-copy', 'metadata-profile': self.metadata_profile}
+
+        def preview(witness=token, **overrides):
+            options = args | overrides
+            flags = tuple(arg for name, value in options.items() if value is not None for arg in (f'--{name}', str(value)))
+            result = step('--preview-v2-registration', catalog_witness=witness, registration=flags)
+            self.assertNotIn(b'fixture-source-key', (result.stdout or b'') + result.stderr)
+            self.assertNotIn(str(self.root).encode(), result.stderr)
+            return result
+
+        def expect(effect):
+            parts = (b'CDSE-HKX-FLOOR2-REGISTRATION-PREVIEW-v1\0', bytes.fromhex(catalog_options['catalog_preview_digest']),
+                     bytes.fromhex(token), hashlib.sha256(snapshot_bytes).digest(), hashlib.sha256(active.read_bytes()).digest(),
+                     bytes([int(effect == 'present')]))
+            fields = ('registration-resources', 'active-resources', 'org-resource-id', 'storage-id', 'document-id', 'metadata-profile')
+            digest = hashlib.sha256(b''.join(parts) + b''.join(str(args[f]).encode() + b'\0' for f in fields)).hexdigest()
+            result = preview()
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, f'state=registration-preview-v2\nregistration-effect={effect}\n'
+                                 f'registration-preview-digest={digest}\n'.encode(), b''))
+
+        expect('insert')
+        expect('insert')
+        stale = preview(previous_token)
+        self.assertEqual((stale.returncode, stale.stdout), (2, b''), stale.stderr)
+        wrong_key = self.private('registration-control/wrong.key', b'invalid-key')
+        for override in ({'registration-key-file': wrong_key}, {'document-id': 'wrong'},
+                         {'registration-resources-digest': '00' * 32}, {'registration-resources-digest': None},
+                         {'org-resource-id': 'wrong'}, {'storage-id': 'wrong'}):
+            denied = preview(**override)
+            self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
+        self.assertEqual((active.read_bytes(), snapshot.read_bytes()), (active_bytes, snapshot_bytes))
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('DELETE FROM storage')
+        missing_storage = active.read_bytes()
+        denied = preview()
+        self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
+        self.assertEqual(active.read_bytes(), missing_storage)
+        active.write_bytes(active_bytes)
+
+        with closing(sqlite3.connect(snapshot)) as db:
+            row = db.execute('SELECT * FROM documents WHERE id=2').fetchone()
+            self.assertIsNotNone(row)
+            old_row = db.execute('SELECT * FROM documents WHERE id=1').fetchone()
+        # Compute a valid row and lookup set for the wrong copy bytes.
+        (control / 'candidate.sqlite').write_bytes(b'wrong payload')
+        result = subprocess.run([PAYLOAD, control, 'v2-registration'], env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, 'registration MAC fixture creation failed')
+        bad = preview(**{'registration-resources-digest': hashlib.sha256(snapshot.read_bytes()).hexdigest()})
+        self.assertEqual((bad.returncode, bad.stdout), (1, b''), bad.stderr)
+        snapshot.write_bytes(snapshot_bytes)
+
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')', row)
+        exact = active.read_bytes()
+        expect('present')
+        self.assertEqual(active.read_bytes(), exact)
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('UPDATE documents SET resourceInfo=? WHERE id=2', (old_row[4],))
+        conflicting = active.read_bytes()
+        rejected = preview()
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        self.assertEqual((active.read_bytes(), snapshot.read_bytes()), (conflicting, snapshot_bytes))
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

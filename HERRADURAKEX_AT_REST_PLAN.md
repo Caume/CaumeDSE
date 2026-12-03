@@ -4955,3 +4955,41 @@ returns the selected cell's raw bytes on stdout after the final custody
 and authority checks. An empty cell produces zero bytes with exit status 0.
 Catalog or witness disagreement returns status 2. The command performs the
 read offline. Runtime registration still requires a separate step.
+
+## Floor-2 runtime registration preview (#147 phase 61)
+
+Keep the engine and authority and storage writers stopped. Supply the same
+proofs and separate catalog witness token as for the offline copy reader.
+Prepare a private, closed SQLite ResourcesDB snapshot containing one
+proposed `file.csv.cdse-v2` document row for the requested organization,
+storage and document. The protected row must name the promoted image by its
+leaf filename and carry its whole-image `partMAC` and protected lookup values.
+Retain the snapshot SHA-256 separately. Use the engine's existing private
+`ResourcesDB` as the active catalog, with its organization key in a separate
+private text file.
+
+```bash
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" \
+    --preview-v2-registration --catalog-witness-token "$catalog_witness_token" \
+    --registration-resources "$registration_resources" --registration-resources-digest "$registration_resources_digest" \
+    --active-resources "$active_resources" --registration-key-file "$registration_key_file" \
+    --metadata-profile "$metadata_profile" --org-resource-id "$org_resource_id" \
+    --storage-id "$storage_id" --document-id "$document_id"
+```
+
+The preflight verifies the promoted copy and current witnesses, authenticates
+the registration row and its payload MAC, and checks the active organization,
+local storage and row conflicts without opening either database for writes.
+It reports `state=registration-preview-v2`, `registration-effect=insert` or
+`registration-effect=present`, and `registration-preview-digest`. Retain the
+digest separately after reviewing the inputs and reported effect. Exact
+retries recover the same result. Runtime apply and live routing are subsequent
+steps.
+
+The preview digest covers `CDSE-HKX-FLOOR2-REGISTRATION-PREVIEW-v1` with a
+trailing NUL, the catalog preview digest, the 40-byte catalog witness token,
+the snapshot and active ResourcesDB SHA-256 digests, and one effect byte
+(0 for insert, 1 for present). It ends with the NUL-terminated snapshot path,
+active ResourcesDB path, organization ID, storage ID, document ID and metadata
+profile in that order. The complete active database digest makes changes to
+unrelated catalog records invalidate the reviewed preview too.

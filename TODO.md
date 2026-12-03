@@ -1527,6 +1527,9 @@
   - Phase 60 adds `--read-v2-copy` to verify and read a selected cell from the exact promoted floor-2 image. Require the catalog acknowledgement, retained promotion proofs and destination password, authenticate the complete mapped image, and recheck custody and the witness before emitting raw cell bytes. Advance to 2.61.0. #147 remains open for runtime registration, broader migration acceptance and production custody.
   - Phase 60 validation passed 15 current-provider DEBUG cases, three ASAN/UBSAN cases with leak detection, and 42 default DEBUG cases. Coverage includes data and metadata reads, refusal before acknowledgement, stale or forged pins, wrong credentials, invalid selectors, and same-byte image replacement. Version, OpenAPI and workflow validators pass.
 
+  - Phase 61 adds `--preview-v2-registration`. Bind a proposed protected document row to the exact witnessed copy, authenticate its lookup fields and payload MAC, and check the active organization, local storage and conflicting rows on private snapshots. Report the proposed insert or exact existing row and a digest for review. Advance to 2.62.0. #147 remains open for registration apply and live reads, broader migration acceptance and production custody.
+  - Phase 61 validation passed 11 current-provider DEBUG cases, four ASAN/UBSAN cases with leak detection, and 34 default DEBUG cases. The integration test verifies the digest independently and checks exact retry, conflict refusal, payload MAC validation, active storage scope and preservation of both databases. Version, OpenAPI and workflow validators pass.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.
