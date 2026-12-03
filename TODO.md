@@ -1530,6 +1530,9 @@
   - Phase 61 adds `--preview-v2-registration`. Bind a proposed protected document row to the exact witnessed copy, authenticate its lookup fields and payload MAC, and check the active organization, local storage and conflicting rows on private snapshots. Report the proposed insert or exact existing row and a digest for review. Advance to 2.62.0. #147 remains open for registration apply and live reads, broader migration acceptance and production custody.
   - Phase 61 validation passed 11 current-provider DEBUG cases, four ASAN/UBSAN cases with leak detection, and 34 default DEBUG cases. The integration test verifies the digest independently and checks exact retry, conflict refusal, payload MAC validation, active storage scope and preservation of both databases. Version, OpenAPI and workflow validators pass.
 
+  - Phase 62 adds `--apply-v2-registration`. Require the reviewed preview digest, recheck the exact active catalog and expected effect under a write lock, and verify custody and the witness before committing the approved row. Recover an uncertain result with a fresh preview. Advance to 2.63.0. #147 remains open for guarded live reads, broader migration acceptance and production custody.
+  - Phase 62 validation passed 13 current-provider DEBUG cases, four ASAN/UBSAN cases with leak detection, and 34 default DEBUG cases. The floor-2 test covers stale approval refusal, lock contention and rollback, exact insertion, lost output and confirmation of the existing row. Version, OpenAPI and workflow validators pass.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.
