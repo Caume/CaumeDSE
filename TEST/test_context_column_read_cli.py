@@ -32,7 +32,7 @@ class CommandTests(unittest.TestCase):
         for action in ('--preview-v2', '--status-v2', '--commit-v2', '--advance-v2-witness', '--bind-v2',
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
-                       '--advance-v2-catalog-witness'):
+                       '--advance-v2-catalog-witness', '--read-v2-copy'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -161,7 +161,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                     output_image=None, staged_image=None, image_digest=None, image_receipt=None,
                     receipt_digest=None, destination_image=None, promotion_intent=None, intent_digest=None,
                     destination_map=None, catalog_preview=None, catalog_preview_digest=None, approved_catalog=None,
-                    output=None):
+                    catalog_witness=None, table=None, row=None, field=None, output=None):
             manifest.write_text(json.dumps(dict(approval, **(changes or {}))))
             args = [ADMIN, 'context-copy-plan', '--approval', manifest, '--confirmed-offline', manifest,
                     '--registry-key-file', self.registry_key, '--witness-directory', self.witness,
@@ -175,13 +175,16 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                   ('receipt-digest', receipt_digest), ('destination-image', destination_image),
                                   ('promotion-intent', promotion_intent), ('intent-digest', intent_digest),
                                   ('destination-map', destination_map), ('catalog-preview', catalog_preview),
-                                  ('catalog-preview-digest', catalog_preview_digest), ('approved-catalog', approved_catalog)):
+                                  ('catalog-preview-digest', catalog_preview_digest), ('approved-catalog', approved_catalog),
+                                  ('catalog-witness-token', catalog_witness), ('table', table), ('row', row), ('field', field)):
                 if value is not None:
-                    args.extend([f'--{option}', value])
+                    args.extend([f'--{option}', str(value)])
             result = self.invoke(args) if output is None else subprocess.run(args, stdout=output,
                                                                             stderr=subprocess.PIPE, timeout=90)
             self.assertNotIn(PASSWORD, result.stderr)
-            self.assertNotIn(b'fixture-alpha', (result.stdout or b'') + result.stderr)
+            self.assertNotIn(b'fixture-alpha', result.stderr)
+            if action != '--read-v2-copy':
+                self.assertNotIn(b'fixture-alpha', result.stdout or b'')
             return result
 
         waiting = preview(self.final_token)
@@ -567,10 +570,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(image.read_bytes(), image_bytes)
         self.assertEqual((self.authority_files(), (self.authority / 'registry.sqlite').read_bytes()), authority)
         self.check_floor_two_image_promotion(approval, current_token, original_token, image, image_digest,
-                                            receipt, receipt_digest, target_password, run_plan)
+                                            receipt, receipt_digest, key, run_plan)
 
     def check_floor_two_image_promotion(self, approval, current_token, original_token, image, image_digest,
-                                       receipt, receipt_digest, target_password, run_plan):
+                                       receipt, receipt_digest, target_password_file, run_plan):
         custody = self.root / 'promotion-custody'
         custody.mkdir(mode=0o700)
         destination = custody / 'copy.sqlite'
@@ -684,7 +687,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((self.authority_files(), tuple(path.read_bytes() for path in preserved)), before)
         os.replace(original, destination)
         self.check_floor_two_catalog_commit(approval, current_token, original_token, catalog_approval,
-                                           destination, target_password, command)
+                                           destination, target_password_file, command)
         self.assertEqual((destination.read_bytes(), destination.stat().st_ino), (data, staged_stat.st_ino))
 
     def check_floor_two_catalog_preview(self, approval, current_token, original_token, options, run_promotion):
@@ -757,7 +760,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         return options | dict(catalog_preview_digest=digest, approved_catalog=next_catalog)
 
     def check_floor_two_catalog_commit(self, approval, current_token, original_token, options,
-                                      destination, target_password, run_promotion):
+                                      destination, target_password_file, run_promotion):
         original_catalog, next_catalog = approval['catalog'], options['approved_catalog']
         name, path = options['destination_map'], options['catalog_preview']
         registry_file = self.authority / 'registry.sqlite'
@@ -777,9 +780,16 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             result = step('--commit-v2-catalog', **overrides)
             self.assertEqual((result.returncode, result.stdout), (1, b''), result.stderr)
 
+        def read(token, **overrides):
+            selection = dict(catalog_witness=token, target_password=target_password_file,
+                             table='data', row=1, field='value')
+            return step('--read-v2-copy', **(selection | overrides))
+
         accepted(step(), ready)
         advance = '--advance-v2-catalog-witness'
         early = step(advance)
+        self.assertEqual((early.returncode, early.stdout), (2, b''), early.stderr)
+        early = read(current_token)
         self.assertEqual((early.returncode, early.stdout), (2, b''), early.stderr)
         encoded = path.read_bytes()
         forged = self.private('preview-control/forged.catalog', encoded[:-1] + bytes([encoded[-1] ^ 1]))
@@ -820,6 +830,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         durable = registry_file.read_bytes()
         accepted(step(), committed)
         accepted(step('--commit-v2-catalog'), committed)
+        unacknowledged = read(current_token)
+        self.assertEqual((unacknowledged.returncode, unacknowledged.stdout), (2, b''), unacknowledged.stderr)
         denied(catalog_preview=forged, catalog_preview_digest=hashlib.sha256(forged.read_bytes()).hexdigest())
         after = self.authority_files()
         self.assertEqual((after[0], after[1], after[2:]), (before[0][0], next_catalog, before[0][2:]))
@@ -831,7 +843,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                              zip(approval['lookups'], self.ordered)]))
         guard = self.command('witness-check', self.current(), next_catalog, directory=self.witness)
         self.assertEqual(guard.returncode, 2, guard.stderr)
-        codec = self.codec_args(token=current_token, password=target_password)
+        codec = self.codec_args(token=current_token, password=target_password_file.read_bytes())
         codec[5], codec[6], codec[9] = self.current(), next_catalog, name
         ordinal = next(i + 1 for i, slot in enumerate(self.ordered) if slot[1:] == ['data', 1, 'value'])
         with closing(sqlite3.connect(destination.as_uri() + '?mode=ro', uri=True)) as db:
@@ -876,6 +888,31 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         opened = self.invoke(codec)
         self.assertEqual((opened.returncode, opened.stdout), (0, b'fixture-alpha'.hex().encode() + b'\n'),
                          opened.stderr)
+
+        accepted(read(new_token), b'fixture-alpha')
+        accepted(read(new_token, row=2), b'fixture-beta')
+        accepted(read(new_token, table='meta', row=2, field='attributeData'), b'fixture-column')
+        for token, changes, code in (
+            (current_token, {}, 2),
+            (new_token[:16] + '00' * 32, {}, 2),
+            (None, {}, 1),
+            (new_token, {'row': 0}, 1),
+            (new_token, {'field': 'absent'}, 1),
+            (new_token, {'target_password': self.password_file}, 1),
+            (new_token, {'catalog_preview': forged,
+                         'catalog_preview_digest': hashlib.sha256(forged.read_bytes()).hexdigest()}, 1),
+        ):
+            rejected = read(token, **changes)
+            self.assertEqual((rejected.returncode, rejected.stdout), (code, b''), rejected.stderr)
+        saved = destination.with_suffix('.saved')
+        destination.rename(saved)
+        self.private(str(destination.relative_to(self.root)), saved.read_bytes())
+        rejected = read(new_token)
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        os.replace(saved, destination)
+        accepted(read(new_token), b'fixture-alpha')
+        self.assertEqual(witness_file.read_bytes(), witness_bytes)
+        self.assertEqual(registry_file.read_bytes(), durable)
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

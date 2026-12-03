@@ -1524,6 +1524,9 @@
   - Phase 59 adds `--advance-v2-catalog-witness` as a separate approval step for the exact committed floor-2 catalog. Recheck the retained proofs and promoted image custody, advance the witness once, and recover the same token after lost output. Status and commit retries recognize the exact witnessed successor. Advance to 2.60.0. #147 remains open for runtime registration, broader migration acceptance and production custody.
   - Phase 59 validation passed three current-provider DEBUG cases, three ASAN/UBSAN cases with leak detection, and 42 default DEBUG cases. The floor-2 test covers refusal before catalog commit, conflicting catalog and proof rejection, lost output, exact token recovery and opening the promoted cell with the new token. Version, OpenAPI and workflow validators pass.
 
+  - Phase 60 adds `--read-v2-copy` to verify and read a selected cell from the exact promoted floor-2 image. Require the catalog acknowledgement, retained promotion proofs and destination password, authenticate the complete mapped image, and recheck custody and the witness before emitting raw cell bytes. Advance to 2.61.0. #147 remains open for runtime registration, broader migration acceptance and production custody.
+  - Phase 60 validation passed 15 current-provider DEBUG cases, three ASAN/UBSAN cases with leak detection, and 42 default DEBUG cases. Coverage includes data and metadata reads, refusal before acknowledgement, stale or forged pins, wrong credentials, invalid selectors, and same-byte image replacement. Version, OpenAPI and workflow validators pass.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.
