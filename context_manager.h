@@ -302,16 +302,30 @@ typedef struct
     const cmeContextWitnessAnchor *acknowledged;
     const cmeContextMapAnchor *approved;
 } cmeContextCopyV2CatalogPins;
+typedef enum
+{
+    cmeCatalogV2Status,
+    cmeCatalogV2Commit,
+    cmeCatalogV2Advance
+} cmeContextCopyV2CatalogAction;
+typedef enum
+{
+    cmeCatalogV2Unknown,
+    cmeCatalogV2Ready,
+    cmeCatalogV2Committed,
+    cmeCatalogV2Witnessed
+} cmeContextCopyV2CatalogState;
 /* Trusted offline adapter core. The caller verifies all retained physical
-   evidence and keeps readers and writers stopped. Require the original
-   witnessed allocation pair and the exact signed catalog preview. State 1
-   means ready and state 2 means the approved catalog is already present.
-   Commit inserts only the approved map, with no witness or registry change.
-   Exact retries use the original acknowledgement. Outputs clear on failure. */
+   evidence and keeps readers and writers stopped. Authenticate the original
+   allocation and exact signed catalog preview. Commit inserts only the
+   approved map. Advance requires that map already be present and updates
+   only the witness. Exact retries use the original acknowledgement. Return
+   the witness token for the witnessed state. Clear outputs on failure, 0/1/2. */
 int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWitness *witness,
     const unsigned char *plan, size_t length, const unsigned char planDigest[32],
     const cmeContextAnchor *originalRegistry, const cmeContextMapAnchor *originalCatalog,
-    const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins, int commit, int *state);
+    const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins,
+    cmeContextCopyV2CatalogAction action, cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken);
 int cmeContextManagerCopyPlanStatus(cmeContextManager *manager, const unsigned char *plan,
     size_t length, const unsigned char digest[32], const cmeContextAnchor *expected,
     const cmeContextMapAnchor *catalog, int *state, cmeContextMap **copy, cmeContextAnchor *next);

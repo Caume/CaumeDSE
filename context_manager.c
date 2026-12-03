@@ -2216,21 +2216,42 @@ int cmeContextManagerCopyV2CatalogPreview(cmeContextManager *manager, const cmeC
     return(0);
 }
 
+static int cmeCopyV2CatalogWitness(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
+    const cmeContextAnchor *registry, const cmeContextMapAnchor *original, const cmeContextCopyV2CatalogPins *pins,
+    cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken)
+{
+    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
+    cmeContextWitnessAnchor current={0};
+    int result=cmeContextWitnessReconcile(witness,pins->acknowledged,registry,pins->approved,&recovery,&current);
+    if (result) return(result);
+    if (recovery==cmeWitnessRecoveryAdvanceRequired)
+        return(cmeCopyV2AllocationAcknowledged(witness,retained,pins->acknowledged,registry,original));
+    if (recovery!=cmeWitnessRecoveryAlreadyAdvanced) return(2);
+    *state=cmeCatalogV2Witnessed;
+    *witnessToken=current;
+    return(0);
+}
+
 int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWitness *witness,
     const unsigned char *plan, size_t length, const unsigned char planDigest[32],
     const cmeContextAnchor *originalRegistry, const cmeContextMapAnchor *originalCatalog,
-    const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins, int commit, int *state)
+    const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins,
+    cmeContextCopyV2CatalogAction action, cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken)
 {
     cmeContextMap *allocation=NULL;
     cmeContextAnchor registry={0};
     cmeContextMapAnchor published={0};
+    cmeContextCopyV2CatalogState observed=cmeCatalogV2Ready;
+    cmeContextWitnessAnchor witnessed={0};
     char *source=NULL;
     const unsigned char *snapshot=NULL;
     unsigned char bytes[cmeContextCopyV2CatalogMaxBytes],snapshotTag[32];
     size_t encodedLength=0,snapshotLength=0,i;
-    int result=1,classification=1;
-    if (state) *state=0;
-    if (!state || !witness || !originalCatalog || originalCatalog->revision==UINT64_MAX ||
+    int result=1;
+    if (state) *state=cmeCatalogV2Unknown;
+    if (witnessToken) memset(witnessToken,0,sizeof(*witnessToken));
+    if (!state || !witnessToken || !witness || !originalCatalog || originalCatalog->revision==UINT64_MAX ||
+        (action!=cmeCatalogV2Status && action!=cmeCatalogV2Commit && action!=cmeCatalogV2Advance) ||
         !pins || !pins->acknowledged || !pins->approved || !pins->intentDigest || !pins->previewDigest ||
         pins->approved->revision!=originalCatalog->revision+1 ||
         cmeCopyPreviewDecode(manager,plan,length,planDigest,originalRegistry,originalCatalog,allocationPins,
@@ -2238,25 +2259,45 @@ int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWit
         cmeCopyV2CatalogEncode(manager,planDigest,&registry,originalCatalog,pins,bytes,&encodedLength) ||
         cmeCopyV2EvidenceMatch(bytes,encodedLength,pins->previewDigest)) goto done;
     for (i=0;i<allocation->count;i++) if (allocation->slots[i].row<1) goto done;
-    result=cmeCopyV2AllocationAcknowledged(witness,allocationPins->retained,pins->acknowledged,&registry,originalCatalog);
-    if (result) goto done;
     result=cmeContextManagerCheckAnchors(manager,&registry,originalCatalog);
     if (result==2)
     {
         result=cmeContextManagerCheckAnchors(manager,&registry,pins->approved);
-        classification=2;
+        observed=cmeCatalogV2Committed;
     }
-    else if (!result && commit)
+    else if (!result)
     {
-        result=cmeManagerMapWrite(manager,pins->name,allocation->resource,allocation->role,allocation->slots,
-            allocation->count,&registry,originalCatalog,&published,cmeMapInsert,pins->approved,1);
-        classification=2;
+        if (action==cmeCatalogV2Advance) { result=2; goto done; }
+        result=cmeCopyV2AllocationAcknowledged(witness,allocationPins->retained,pins->acknowledged,&registry,originalCatalog);
+        if (result) goto done;
+        if (action==cmeCatalogV2Commit)
+        {
+            result=cmeManagerMapWrite(manager,pins->name,allocation->resource,allocation->role,allocation->slots,
+                allocation->count,&registry,originalCatalog,&published,cmeMapInsert,pins->approved,1);
+            observed=cmeCatalogV2Committed;
+        }
     }
     if (result) goto done;
-    result=cmeCopyV2AllocationAcknowledged(witness,allocationPins->retained,pins->acknowledged,&registry,originalCatalog);
-    if (result) goto done;
-    result=cmeContextManagerCheckAnchors(manager,&registry,classification==2 ? pins->approved : originalCatalog);
-    if (!result) *state=classification;
+    if (observed==cmeCatalogV2Committed)
+    {
+        result=cmeCopyV2CatalogWitness(witness,allocationPins->retained,&registry,originalCatalog,pins,&observed,&witnessed);
+        if (result) goto done;
+        if (action==cmeCatalogV2Advance && observed==cmeCatalogV2Committed)
+        {
+            cmeContextWitnessAnchor advanced={0};
+            result=cmeContextManagerCheckAnchors(manager,&registry,pins->approved);
+            if (result) goto done;
+            result=cmeContextWitnessAdvance(witness,pins->acknowledged,&registry,pins->approved,&advanced);
+            if (result) goto done;
+            result=cmeCopyV2CatalogWitness(witness,allocationPins->retained,&registry,originalCatalog,pins,&observed,&witnessed);
+            if (result) goto done;
+            if (observed!=cmeCatalogV2Witnessed || witnessed.revision!=advanced.revision ||
+                CRYPTO_memcmp(witnessed.digest,advanced.digest,32)) { result=2; goto done; }
+        }
+    }
+    result=cmeContextManagerCheckAnchors(manager,&registry,
+        observed==cmeCatalogV2Ready ? originalCatalog : pins->approved);
+    if (!result) { *state=observed; *witnessToken=witnessed; }
 done:
     free(source); cmeContextMapFree(&allocation);
     return(result);
