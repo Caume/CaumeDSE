@@ -31,7 +31,7 @@ class CommandTests(unittest.TestCase):
         usage = subprocess.run([*args, '--help'], capture_output=True, timeout=30, check=True)
         for action in ('--preview-v2', '--status-v2', '--commit-v2', '--advance-v2-witness', '--bind-v2',
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
-                       '--promote-v2', '--preview-v2-catalog'):
+                       '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -159,7 +159,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                     digest=None, approved_registry=None, current_token=None, target_password=None,
                     output_image=None, staged_image=None, image_digest=None, image_receipt=None,
                     receipt_digest=None, destination_image=None, promotion_intent=None, intent_digest=None,
-                    destination_map=None, catalog_preview=None, output=None):
+                    destination_map=None, catalog_preview=None, catalog_preview_digest=None, approved_catalog=None,
+                    output=None):
             manifest.write_text(json.dumps(dict(approval, **(changes or {}))))
             args = [ADMIN, 'context-copy-plan', '--approval', manifest, '--confirmed-offline', manifest,
                     '--registry-key-file', self.registry_key, '--witness-directory', self.witness,
@@ -172,7 +173,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                   ('image-digest', image_digest), ('image-receipt', image_receipt),
                                   ('receipt-digest', receipt_digest), ('destination-image', destination_image),
                                   ('promotion-intent', promotion_intent), ('intent-digest', intent_digest),
-                                  ('destination-map', destination_map), ('catalog-preview', catalog_preview)):
+                                  ('destination-map', destination_map), ('catalog-preview', catalog_preview),
+                                  ('catalog-preview-digest', catalog_preview_digest), ('approved-catalog', approved_catalog)):
                 if value is not None:
                     args.extend([f'--{option}', value])
             result = self.invoke(args) if output is None else subprocess.run(args, stdout=output,
@@ -664,17 +666,24 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                          (0, f'state=promoted-v2\nintent-digest={intent_digest}\n'.encode(), b''))
         self.assertFalse(image.exists())
         self.assertEqual((destination.read_bytes(), destination.stat().st_ino), (data, staged_stat.st_ino))
-        self.check_floor_two_catalog_preview(approval, current_token, original_token, catalog_options, command)
+        catalog_approval = self.check_floor_two_catalog_preview(approval, current_token, original_token,
+                                                               catalog_options, command)
         denied()
         replacement = self.private('promotion-custody/replacement.sqlite', data)
         os.utime(replacement, ns=(staged_stat.st_atime_ns, staged_stat.st_mtime_ns))
+        original = destination.with_name('held.sqlite')
+        destination.rename(original)
         os.replace(replacement, destination)
         denied('--promote-v2', intent_digest=intent_digest)
         denied('--preview-v2-catalog', **catalog_options)
+        denied('--commit-v2-catalog', **catalog_approval)
         self.assertFalse(image.exists())
         self.assertEqual(destination.read_bytes(), data)
         self.assertEqual((intent.read_bytes(), intent.stat().st_ino), (intent_bytes, intent_inode))
         self.assertEqual((self.authority_files(), tuple(path.read_bytes() for path in preserved)), before)
+        os.replace(original, destination)
+        self.check_floor_two_catalog_commit(approval, current_token, original_token, catalog_approval, command)
+        self.assertEqual((destination.read_bytes(), destination.stat().st_ino), (data, staged_stat.st_ino))
 
     def check_floor_two_catalog_preview(self, approval, current_token, original_token, options, run_promotion):
         path, name = options['catalog_preview'], options['destination_map']
@@ -743,6 +752,82 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(registry_file.read_bytes(), before)
         self.assertEqual(self.map_current(), original)
         self.assertEqual(self.map_read(name=name).returncode, 1)
+        return options | dict(catalog_preview_digest=digest, approved_catalog=next_catalog)
+
+    def check_floor_two_catalog_commit(self, approval, current_token, original_token, options, run_promotion):
+        original_catalog, next_catalog = approval['catalog'], options['approved_catalog']
+        name, path = options['destination_map'], options['catalog_preview']
+        registry_file = self.authority / 'registry.sqlite'
+        before = self.authority_files(), registry_file.read_bytes()
+        source_map = self.map_read(name=approval['map']).stdout
+        ready = f'state=catalog-ready-v2\nnext-catalog={next_catalog}\nwitness-state=current\n'.encode()
+        committed = (f'state=catalog-committed-v2\nnext-catalog={next_catalog}\n'
+                     'witness-state=advance-required\n').encode()
+
+        def step(action='--status-v2-catalog', **overrides):
+            return run_promotion(action, **(options | overrides))
+
+        def accepted(result, stdout):
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, stdout, b''))
+
+        def denied(**overrides):
+            result = step('--commit-v2-catalog', **overrides)
+            self.assertEqual((result.returncode, result.stdout), (1, b''), result.stderr)
+
+        accepted(step(), ready)
+        encoded = path.read_bytes()
+        forged = self.private('preview-control/forged.catalog', encoded[:-1] + bytes([encoded[-1] ^ 1]))
+        denied(catalog_preview=forged, catalog_preview_digest=hashlib.sha256(forged.read_bytes()).hexdigest())
+        denied(catalog_preview_digest='00' * 32)
+        denied(approved_catalog=original_catalog)
+        denied(approved_catalog=None)
+        denied(destination_map='wrong-copy')
+        denied(current_token=original_token)
+        self.assertEqual((self.authority_files(), registry_file.read_bytes()), before)
+        self.assertEqual(self.map_read(name=name).returncode, 1)
+
+        fork = self.root / 'different-catalog'
+        fork.mkdir(mode=0o700)
+        fork_file = self.private('different-catalog/registry.sqlite', before[1])
+        lookups = approval['lookups']
+        slots = [(lookup, *slot[1:]) for lookup, slot in zip(lookups, self.ordered)]
+        args = self.map_store_args(slots, name='other-copy', resource=lookups[0],
+                                   registry=before[0][0], catalog=original_catalog)
+        diverged = self.command('map-store', *args, directory=fork)
+        self.assertEqual(diverged.returncode, 0, diverged.stderr)
+        self.assertEqual(diverged.stdout[:16], next_catalog[:16].encode())
+        self.assertNotEqual(diverged.stdout.decode().strip(), next_catalog)
+        fork_bytes = fork_file.read_bytes()
+        rejected = step('--commit-v2-catalog', changes={'manager': str(fork)})
+        self.assertEqual((rejected.returncode, rejected.stdout), (2, b''), rejected.stderr)
+        self.assertEqual(fork_file.read_bytes(), fork_bytes)
+
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = step('--commit-v2-catalog', output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+            self.assertEqual(self.map_current(), next_catalog)
+        else:
+            accepted(step('--commit-v2-catalog'), committed)
+
+        durable = registry_file.read_bytes()
+        accepted(step(), committed)
+        accepted(step('--commit-v2-catalog'), committed)
+        denied(catalog_preview=forged, catalog_preview_digest=hashlib.sha256(forged.read_bytes()).hexdigest())
+        after = self.authority_files()
+        self.assertEqual((after[0], after[1], after[2:]), (before[0][0], next_catalog, before[0][2:]))
+        self.assertEqual(registry_file.read_bytes(), durable)
+        self.assertEqual(self.map_read(name=approval['map']).stdout, source_map)
+        mapped = json.loads(self.map_read(name=name).stdout)
+        self.assertEqual(mapped, dict(resource=approval['lookups'][0], role=4, active=1,
+                                      slots=[[lookup, *slot[1:]] for lookup, slot in
+                                             zip(approval['lookups'], self.ordered)]))
+        guard = self.command('witness-check', self.current(), next_catalog, directory=self.witness)
+        self.assertEqual(guard.returncode, 2, guard.stderr)
+        codec = self.codec_args(token=current_token)
+        codec[5], codec[6], codec[9] = self.current(), next_catalog, name
+        blocked = self.invoke(codec)
+        self.assertEqual((blocked.returncode, blocked.stdout), (2, b''), blocked.stderr)
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

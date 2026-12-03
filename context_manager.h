@@ -283,6 +283,10 @@ int cmeContextManagerCopyV2ImageReceipt(cmeContextManager *manager, const cmeCon
 #define cmeContextCopyV2PromotionIntentMaxBytes 128U
 int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cmeContextBinding *target,
     const unsigned char requestDigest[32], unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes], size_t *length);
+/* Authenticate the intent for measured custody after the original binding may
+   be obsolete. The caller must verify the retained file and current authority. */
+int cmeContextManagerCopyV2PromotionMatch(cmeContextManager *manager, const unsigned char requestDigest[32],
+    const unsigned char intentDigest[32]);
 /* Trusted owner preview after physical promotion verification. Project one new
    map from the exact bound allocation under current witnessed pins and roll
    back the transaction. The signed preview binds the approved promotion digest
@@ -291,6 +295,23 @@ int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cme
 int cmeContextManagerCopyV2CatalogPreview(cmeContextManager *manager, const cmeContextBinding *target,
     const char *name, const unsigned char intentDigest[32], unsigned char preview[cmeContextCopyV2CatalogMaxBytes],
     size_t *length, cmeContextMapAnchor *next);
+typedef struct
+{
+    const char *name;
+    const unsigned char *intentDigest,*previewDigest;
+    const cmeContextWitnessAnchor *acknowledged;
+    const cmeContextMapAnchor *approved;
+} cmeContextCopyV2CatalogPins;
+/* Trusted offline adapter core. The caller verifies all retained physical
+   evidence and keeps readers and writers stopped. Require the original
+   witnessed allocation pair and the exact signed catalog preview. State 1
+   means ready and state 2 means the approved catalog is already present.
+   Commit inserts only the approved map, with no witness or registry change.
+   Exact retries use the original acknowledgement. Outputs clear on failure. */
+int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWitness *witness,
+    const unsigned char *plan, size_t length, const unsigned char planDigest[32],
+    const cmeContextAnchor *originalRegistry, const cmeContextMapAnchor *originalCatalog,
+    const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins, int commit, int *state);
 int cmeContextManagerCopyPlanStatus(cmeContextManager *manager, const unsigned char *plan,
     size_t length, const unsigned char digest[32], const cmeContextAnchor *expected,
     const cmeContextMapAnchor *catalog, int *state, cmeContextMap **copy, cmeContextAnchor *next);

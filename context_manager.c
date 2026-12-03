@@ -2017,6 +2017,17 @@ done:
     return(result);
 }
 
+static int cmeCopyV2AllocationAcknowledged(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
+    const cmeContextWitnessAnchor *acknowledged, const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog)
+{
+    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
+    cmeContextWitnessAnchor current={0};
+    int result=cmeContextWitnessReconcile(witness,retained,registry,catalog,&recovery,&current);
+    if (result) return(result);
+    return(recovery==cmeWitnessRecoveryAlreadyAdvanced && current.revision==acknowledged->revision &&
+        !CRYPTO_memcmp(current.digest,acknowledged->digest,32) ? 0 : 2);
+}
+
 int cmeContextManagerCopyPreviewV2Bind(cmeContextManager *manager, cmeContextWitness *witness,
     const cmeContextWitnessAnchor *acknowledged, const unsigned char *plan, size_t length,
     const unsigned char digest[32], const cmeContextAnchor *expected, const cmeContextMapAnchor *catalog,
@@ -2025,8 +2036,6 @@ int cmeContextManagerCopyPreviewV2Bind(cmeContextManager *manager, cmeContextWit
     cmeContextAnchor original,next={0};
     cmeContextMap *copy=NULL;
     cmeContextBinding *sourceBinding=NULL,*candidate=NULL;
-    cmeContextWitnessAnchor current={0};
-    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
     const unsigned char *snapshot=NULL;
     char *source=NULL;
     unsigned char snapshotTag[32];
@@ -2042,10 +2051,8 @@ int cmeContextManagerCopyPreviewV2Bind(cmeContextManager *manager, cmeContextWit
     result=cmeCopyPlanClassify(manager,source,expected,catalog,&next,&state);
     if (result) goto done;
     if (state!=2) { result=2; goto done; }
-    result=cmeContextWitnessReconcile(witness,pins->retained,&next,catalog,&recovery,&current);
+    result=cmeCopyV2AllocationAcknowledged(witness,pins->retained,acknowledged,&next,catalog);
     if (result) goto done;
-    if (recovery!=cmeWitnessRecoveryAlreadyAdvanced || current.revision!=acknowledged->revision ||
-        CRYPTO_memcmp(current.digest,acknowledged->digest,32)) { result=2; goto done; }
     result=cmeContextManagerMapBindWitness(manager,witness,acknowledged,source,&next,catalog,&sourceBinding);
     if (result) goto done;
     result=1;
@@ -2114,20 +2121,21 @@ int cmeContextManagerCopyV2ImageReceipt(cmeContextManager *manager, const cmeCon
     return(0);
 }
 
-int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cmeContextBinding *target,
-    const unsigned char requestDigest[32], unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes], size_t *length)
+static int cmeCopyV2EvidenceMatch(const unsigned char *bytes, size_t length, const unsigned char digest[32])
+{
+    unsigned char actual[32];
+    unsigned int written=0;
+    return(!EVP_Digest(bytes,length,actual,&written,EVP_sha256(),NULL) || written!=32 ||
+        CRYPTO_memcmp(actual,digest,32));
+}
+
+static int cmeCopyV2PromotionEncode(cmeContextManager *manager, const unsigned char requestDigest[32],
+    unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes], size_t *length)
 {
     static const unsigned char domain[]="CDSE-HKX-FLOOR2-PROMOTION-v1";
     unsigned char bytes[sizeof(domain)+64];
     unsigned int written=0;
-    int result;
-
     _Static_assert(sizeof(bytes)<=cmeContextCopyV2PromotionIntentMaxBytes,"floor-2 promotion intent bound");
-    if (length) *length=0;
-    if (intent) memset(intent,0,cmeContextCopyV2PromotionIntentMaxBytes);
-    if (!intent || !length || !requestDigest) return(1);
-    result=cmeContextBindingCheckCopyTargetV2(manager,target);
-    if (result) return(result);
     memcpy(bytes,domain,sizeof(domain));
     memcpy(bytes+sizeof(domain),requestDigest,32);
     if (!HMAC(EVP_sha256(),manager->key,32,bytes,sizeof(domain)+32,bytes+sizeof(domain)+32,&written) ||
@@ -2136,19 +2144,58 @@ int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cme
     return(0);
 }
 
+int cmeContextManagerCopyV2PromotionIntent(cmeContextManager *manager, const cmeContextBinding *target,
+    const unsigned char requestDigest[32], unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes], size_t *length)
+{
+    int result;
+    if (length) *length=0;
+    if (intent) memset(intent,0,cmeContextCopyV2PromotionIntentMaxBytes);
+    if (!intent || !length || !requestDigest) return(1);
+    result=cmeContextBindingCheckCopyTargetV2(manager,target);
+    return(result ? result : cmeCopyV2PromotionEncode(manager,requestDigest,intent,length));
+}
+
+int cmeContextManagerCopyV2PromotionMatch(cmeContextManager *manager, const unsigned char requestDigest[32],
+    const unsigned char intentDigest[32])
+{
+    unsigned char intent[cmeContextCopyV2PromotionIntentMaxBytes];
+    size_t length=0;
+    return(!manager || !requestDigest || !intentDigest || cmeCopyV2PromotionEncode(manager,requestDigest,intent,&length) ||
+        cmeCopyV2EvidenceMatch(intent,length,intentDigest));
+}
+
+static int cmeCopyV2CatalogEncode(cmeContextManager *manager, const unsigned char planDigest[32],
+    const cmeContextAnchor *registry, const cmeContextMapAnchor *original, const cmeContextCopyV2CatalogPins *pins,
+    unsigned char bytes[cmeContextCopyV2CatalogMaxBytes], size_t *length)
+{
+    static const unsigned char domain[]="CDSE-HKX-FLOOR2-CATALOG-PREVIEW-v1";
+    unsigned char packed[CME_ANCHOR_BYTES],tag[32];
+    cmeMapEncoding encoded={bytes,0};
+    unsigned int written=0;
+    _Static_assert(sizeof(domain)+64+CME_ANCHOR_BYTES+120+129+32<=cmeContextCopyV2CatalogMaxBytes,
+        "floor-2 catalog preview bound");
+    if (cmeManagerName(pins->name,1) || cmeManagerAnchorPack(registry,packed) ||
+        cmeMapAppend(&encoded,domain,sizeof(domain)) || cmeMapAppend(&encoded,planDigest,32) ||
+        cmeMapAppend(&encoded,pins->intentDigest,32) || cmeMapAppend(&encoded,packed,sizeof(packed)) ||
+        cmeMapNumber(&encoded,original->revision,8) || cmeMapAppend(&encoded,original->digest,32) ||
+        cmeMapNumber(&encoded,pins->acknowledged->revision,8) || cmeMapAppend(&encoded,pins->acknowledged->digest,32) ||
+        cmeMapNumber(&encoded,pins->approved->revision,8) || cmeMapAppend(&encoded,pins->approved->digest,32) ||
+        cmeCopyText(&encoded,pins->name) ||
+        !HMAC(EVP_sha256(),manager->key,32,bytes,encoded.length,tag,&written) || written!=32 ||
+        cmeMapAppend(&encoded,tag,32)) return(1);
+    *length=encoded.length;
+    return(0);
+}
+
 int cmeContextManagerCopyV2CatalogPreview(cmeContextManager *manager, const cmeContextBinding *target,
     const char *name, const unsigned char intentDigest[32], unsigned char preview[cmeContextCopyV2CatalogMaxBytes],
     size_t *length, cmeContextMapAnchor *next)
 {
-    static const unsigned char domain[]="CDSE-HKX-FLOOR2-CATALOG-PREVIEW-v1";
-    unsigned char bytes[cmeContextCopyV2CatalogMaxBytes],registry[CME_ANCHOR_BYTES],tag[32];
-    cmeMapEncoding encoded={bytes,0};
+    unsigned char bytes[cmeContextCopyV2CatalogMaxBytes];
     cmeContextMapAnchor planned={0};
     const cmeContextMap *allocation;
-    unsigned int written=0;
+    size_t encodedLength=0;
     int result;
-
-    _Static_assert(sizeof(domain)+64+CME_ANCHOR_BYTES+120+129+32<=sizeof(bytes),"floor-2 catalog preview bound");
     if (length) *length=0;
     if (next) memset(next,0,sizeof(*next));
     if (preview) memset(preview,0,cmeContextCopyV2CatalogMaxBytes);
@@ -2160,19 +2207,59 @@ int cmeContextManagerCopyV2CatalogPreview(cmeContextManager *manager, const cmeC
     result=cmeManagerMapWrite(manager,name,allocation->resource,allocation->role,allocation->slots,allocation->count,
         &target->anchor,&target->mapAnchor,&planned,cmeMapInsert,NULL,0);
     if (result) return(result);
-    if (cmeManagerAnchorPack(&target->anchor,registry) || cmeMapAppend(&encoded,domain,sizeof(domain)) ||
-        cmeMapAppend(&encoded,target->copyPlanDigest,32) || cmeMapAppend(&encoded,intentDigest,32) ||
-        cmeMapAppend(&encoded,registry,sizeof(registry)) ||
-        cmeMapNumber(&encoded,target->mapAnchor.revision,8) || cmeMapAppend(&encoded,target->mapAnchor.digest,32) ||
-        cmeMapNumber(&encoded,target->acknowledged.revision,8) || cmeMapAppend(&encoded,target->acknowledged.digest,32) ||
-        cmeMapNumber(&encoded,planned.revision,8) || cmeMapAppend(&encoded,planned.digest,32) ||
-        cmeCopyText(&encoded,name) ||
-        !HMAC(EVP_sha256(),manager->key,32,bytes,encoded.length,tag,&written) || written!=32 ||
-        cmeMapAppend(&encoded,tag,32)) return(1);
+    cmeContextCopyV2CatalogPins pins={name,intentDigest,NULL,&target->acknowledged,&planned};
+    if (cmeCopyV2CatalogEncode(manager,target->copyPlanDigest,&target->anchor,&target->mapAnchor,&pins,
+        bytes,&encodedLength)) return(1);
     result=cmeContextBindingCheckCopyTargetV2(manager,target);
     if (result) return(result);
-    memcpy(preview,bytes,encoded.length); *length=encoded.length; *next=planned;
+    memcpy(preview,bytes,encodedLength); *length=encodedLength; *next=planned;
     return(0);
+}
+
+int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWitness *witness,
+    const unsigned char *plan, size_t length, const unsigned char planDigest[32],
+    const cmeContextAnchor *originalRegistry, const cmeContextMapAnchor *originalCatalog,
+    const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins, int commit, int *state)
+{
+    cmeContextMap *allocation=NULL;
+    cmeContextAnchor registry={0};
+    cmeContextMapAnchor published={0};
+    char *source=NULL;
+    const unsigned char *snapshot=NULL;
+    unsigned char bytes[cmeContextCopyV2CatalogMaxBytes],snapshotTag[32];
+    size_t encodedLength=0,snapshotLength=0,i;
+    int result=1,classification=1;
+    if (state) *state=0;
+    if (!state || !witness || !originalCatalog || originalCatalog->revision==UINT64_MAX ||
+        !pins || !pins->acknowledged || !pins->approved || !pins->intentDigest || !pins->previewDigest ||
+        pins->approved->revision!=originalCatalog->revision+1 ||
+        cmeCopyPreviewDecode(manager,plan,length,planDigest,originalRegistry,originalCatalog,allocationPins,
+            &allocation,&registry,&source,&snapshot,&snapshotLength,snapshotTag) ||
+        cmeCopyV2CatalogEncode(manager,planDigest,&registry,originalCatalog,pins,bytes,&encodedLength) ||
+        cmeCopyV2EvidenceMatch(bytes,encodedLength,pins->previewDigest)) goto done;
+    for (i=0;i<allocation->count;i++) if (allocation->slots[i].row<1) goto done;
+    result=cmeCopyV2AllocationAcknowledged(witness,allocationPins->retained,pins->acknowledged,&registry,originalCatalog);
+    if (result) goto done;
+    result=cmeContextManagerCheckAnchors(manager,&registry,originalCatalog);
+    if (result==2)
+    {
+        result=cmeContextManagerCheckAnchors(manager,&registry,pins->approved);
+        classification=2;
+    }
+    else if (!result && commit)
+    {
+        result=cmeManagerMapWrite(manager,pins->name,allocation->resource,allocation->role,allocation->slots,
+            allocation->count,&registry,originalCatalog,&published,cmeMapInsert,pins->approved,1);
+        classification=2;
+    }
+    if (result) goto done;
+    result=cmeCopyV2AllocationAcknowledged(witness,allocationPins->retained,pins->acknowledged,&registry,originalCatalog);
+    if (result) goto done;
+    result=cmeContextManagerCheckAnchors(manager,&registry,classification==2 ? pins->approved : originalCatalog);
+    if (!result) *state=classification;
+done:
+    free(source); cmeContextMapFree(&allocation);
+    return(result);
 }
 
 int cmeContextManagerCopyPlanBind(cmeContextManager *manager,

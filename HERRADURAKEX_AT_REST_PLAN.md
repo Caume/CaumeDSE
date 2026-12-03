@@ -4880,3 +4880,32 @@ the 40-byte current witness token and the 40-byte projected catalog anchor.
 The map name follows as one length byte and the name bytes. A 32-byte manager
 HMAC covers the preceding bytes. The reported preview digest hashes the full
 artifact with SHA-256.
+
+## Witnessed floor-2 catalog commit (#147 phase 58)
+
+Keep the engine and file and authority readers and writers stopped. Use the
+phase-57 catalog preview arguments with the original allocation acknowledgement
+as `--current-witness-token`. Add the independently retained catalog preview
+digest and the exact `next-catalog` token reviewed in phase 57.
+
+```bash
+catalog_args=(--intent-digest "$intent_digest" --destination-map "$destination_map"
+    --catalog-preview "$catalog_preview" --catalog-preview-digest "$catalog_preview_digest"
+    --approved-catalog "$next_catalog")
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" --status-v2-catalog
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" --commit-v2-catalog
+```
+
+Both commands verify the exact signed allocation and catalog preview, retained
+image receipt and promotion intent, and the approved inode and image bytes.
+Status reports `state=catalog-ready-v2` while the catalog and witness are
+at the original pair. Commit inserts one map and atomically publishes only
+the approved catalog revision. The result reports
+`state=catalog-committed-v2`, `next-catalog` and `witness-state=advance-required`.
+
+After an interruption, repeat status or commit with the same files and
+retained tokens while the witness still records the original catalog. Both
+recognize the exact successor and avoid a second catalog write. A catalog at
+the same revision with a different digest is refused. Keep the original
+allocation, image and proof files for recovery. Witness advancement and
+runtime registration remain separate steps.
