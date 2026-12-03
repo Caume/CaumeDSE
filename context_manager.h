@@ -320,12 +320,14 @@ typedef enum
    allocation and exact signed catalog preview. Commit inserts only the
    approved map. Advance requires that map already be present and updates
    only the witness. Exact retries use the original acknowledgement. Return
-   the witness token for the witnessed state. Clear outputs on failure, 0/1/2. */
+   the committed registry and the witness token for the witnessed state.
+   Clear outputs on failure, 0/1/2. */
 int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWitness *witness,
     const unsigned char *plan, size_t length, const unsigned char planDigest[32],
     const cmeContextAnchor *originalRegistry, const cmeContextMapAnchor *originalCatalog,
     const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins,
-    cmeContextCopyV2CatalogAction action, cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken);
+    cmeContextCopyV2CatalogAction action, cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken,
+    cmeContextAnchor *committed);
 int cmeContextManagerCopyPlanStatus(cmeContextManager *manager, const unsigned char *plan,
     size_t length, const unsigned char digest[32], const cmeContextAnchor *expected,
     const cmeContextMapAnchor *catalog, int *state, cmeContextMap **copy, cmeContextAnchor *next);

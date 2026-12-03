@@ -4933,3 +4933,25 @@ token. Status and commit retries also return the token with
 `witness-state=already-advanced` while the same acknowledged catalog is
 current. A different successor or subsequent authority change invalidates
 this recovery.
+
+## Witnessed floor-2 copy reads (#147 phase 60)
+
+Keep the engine and image and authority writers stopped. Use the same
+original approval, allocation acknowledgement and retained catalog and
+promotion evidence as phase 59. Supply the separate catalog witness token
+returned by phase 59 and the target password file used to stage the copy.
+The file holds 1–256 raw password bytes and has owner-only access.
+
+```bash
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" \
+    --read-v2-copy --catalog-witness-token "$catalog_witness_token" \
+    --target-password-file "$target_password_file" --table data --row 1 --field value
+```
+
+The command verifies the signed catalog preview, exact committed registry,
+catalog and witness, and the original promoted inode and image digest. It
+authenticates the complete image against the witnessed destination map and
+returns the selected cell's raw bytes on stdout after the final custody
+and authority checks. An empty cell produces zero bytes with exit status 0.
+Catalog or witness disagreement returns status 2. The command performs the
+read offline. Runtime registration still requires a separate step.

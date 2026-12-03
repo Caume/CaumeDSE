@@ -2236,7 +2236,8 @@ int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWit
     const unsigned char *plan, size_t length, const unsigned char planDigest[32],
     const cmeContextAnchor *originalRegistry, const cmeContextMapAnchor *originalCatalog,
     const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins,
-    cmeContextCopyV2CatalogAction action, cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken)
+    cmeContextCopyV2CatalogAction action, cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken,
+    cmeContextAnchor *committed)
 {
     cmeContextMap *allocation=NULL;
     cmeContextAnchor registry={0};
@@ -2250,7 +2251,8 @@ int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWit
     int result=1;
     if (state) *state=cmeCatalogV2Unknown;
     if (witnessToken) memset(witnessToken,0,sizeof(*witnessToken));
-    if (!state || !witnessToken || !witness || !originalCatalog || originalCatalog->revision==UINT64_MAX ||
+    if (committed) memset(committed,0,sizeof(*committed));
+    if (!state || !witnessToken || !committed || !witness || !originalCatalog || originalCatalog->revision==UINT64_MAX ||
         (action!=cmeCatalogV2Status && action!=cmeCatalogV2Commit && action!=cmeCatalogV2Advance) ||
         !pins || !pins->acknowledged || !pins->approved || !pins->intentDigest || !pins->previewDigest ||
         pins->approved->revision!=originalCatalog->revision+1 ||
@@ -2297,7 +2299,7 @@ int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWit
     }
     result=cmeContextManagerCheckAnchors(manager,&registry,
         observed==cmeCatalogV2Ready ? originalCatalog : pins->approved);
-    if (!result) { *state=observed; *witnessToken=witnessed; }
+    if (!result) { *state=observed; *witnessToken=witnessed; *committed=registry; }
 done:
     free(source); cmeContextMapFree(&allocation);
     return(result);
