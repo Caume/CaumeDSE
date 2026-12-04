@@ -1545,6 +1545,9 @@
   - Phase 66 extends the floor-2 lifecycle acceptance tests to mixed AES exports. The offline and HTTPS suites select opposite source profiles and verify that both legacy documents remain readable, the prior release expires when the floor rises, and the accepted export files remain byte-identical through revocation. Advance to 2.66.1. #147 remains open for wider migration acceptance and production custody.
   - Phase 66 validation passed eight cases with the current pinned provider and seven with the historical migration provider. Both passed the offline AES-256-GCM migration with an AES-256-CBC companion and the reverse with HTTPS readback. Version, OpenAPI and workflow validators pass.
 
+  - Phase 67 adds read-only `context-checkpoint-verify` for restored registry and witness databases. Require a separately retained witness token, authenticate both authorities, and reject an older matching backup pair or a pending witness update. Exercise these checks after floor-2 revocation. Advance to 2.67.0. #147 remains open for independent monotonic token custody, key rotation and wider migration acceptance.
+  - Phase 67 validation passed 23 default DEBUG tests, seven current-provider DEBUG tests including the HTTPS revocation case, and four ASAN/UBSAN tests with leak detection. The version, OpenAPI and workflow validators passed.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.

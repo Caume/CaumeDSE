@@ -3451,6 +3451,106 @@ static void cmeOwnerRegisteredOutput(FILE *output, const char *action, const cme
     cmeOwnerWriteHex(output,catalog->digest,32); fputc('\n',output);
 }
 
+static int cmeOwnerReadCheckpointToken(const char *path, cmeContextWitnessAnchor *token)
+{
+    unsigned char bytes[40];
+    char *text=NULL;
+    size_t length=0,i;
+    int result=1;
+
+    *token=(cmeContextWitnessAnchor){0};
+    if (cmeOfflineReadPrivate(path,81,&text,&length,cmeOfflineTextFile)) return(1);
+    if (length==81 && text[80]=='\n') text[80]=0;
+    if (!cmeOfflineDecodeHex(text,bytes,sizeof(bytes)))
+    {
+        for (i=0;i<8;i++) token->revision=(token->revision<<8)|bytes[i];
+        memcpy(token->digest,bytes+8,32);
+        result=!token->revision;
+    }
+    free(text);
+    return(result);
+}
+
+static int cmeOwnerCheckpointVerify(int argc, char **argv)
+{
+    enum { registryDir,witnessDir,deploymentId,organizationId,registryKey,witnessKey,tokenFile,optionCount };
+    static const char *const names[optionCount]={
+        "--registry-directory","--witness-directory","--deployment","--organization",
+        "--registry-key-file","--witness-key-file","--retained-witness-token-file"
+    };
+    static const char *const databases[]={"registry.sqlite","witness.sqlite"};
+    const char *values[optionCount]={0};
+    cmeOfflineArtifact files[2]={{.file=-1,.directory=-1},{.file=-1,.directory=-1}};
+    char paths[2][PATH_MAX];
+    unsigned char keys[2][32]={{0}},deployment[16],organization[16],registry[73];
+    cmeContextManager *manager=NULL;
+    cmeContextWitness *witness=NULL;
+    cmeContextWitnessState state={0};
+    cmeContextWitnessAnchor expected={0},current={0};
+    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
+    size_t i,j;
+    int result=1;
+
+    if (argc==3 && !strcmp(argv[2],"--help"))
+    {
+        puts("Usage: caumedse-admin context-checkpoint-verify --registry-directory DIRECTORY --witness-directory DIRECTORY\n"
+             "  --deployment HEX32 --organization HEX32 --registry-key-file FILE --witness-key-file FILE\n"
+             "  --retained-witness-token-file FILE\n"
+             "Stop authority writers. Use private canonical paths and retain the latest witness token outside both backups.\n"
+             "Verify the existing registry/catalog and witness pair read-only. Success prints the verified tokens.\n"
+             "Exit 2 indicates a checkpoint mismatch. Exit 1 indicates invalid or unavailable inputs.");
+        return(0);
+    }
+    for (i=2;i<(size_t)argc;i++)
+    {
+        for (j=0;j<optionCount;j++) if (!strcmp(argv[i],names[j])) break;
+        if (j==optionCount || values[j] || ++i>=(size_t)argc || !*argv[i]) goto done;
+        values[j]=argv[i];
+    }
+    for (j=0;j<optionCount;j++) if (!values[j]) goto done;
+    if (!cmeOwnerOutside(values[registryDir],values[witnessDir]) ||
+        !cmeOwnerOutside(values[witnessDir],values[registryDir]) ||
+        !cmeOwnerOutside(values[registryDir],values[tokenFile]) ||
+        !cmeOwnerOutside(values[witnessDir],values[tokenFile]) ||
+        cmeOfflineDecodeHex(values[deploymentId],deployment,sizeof(deployment)) ||
+        cmeOfflineDecodeHex(values[organizationId],organization,sizeof(organization)) ||
+        cmeOwnerReadCheckpointToken(values[tokenFile],&expected) ||
+        cmeOfflineReadKey(values[registryKey],keys[0]) || cmeOfflineReadKey(values[witnessKey],keys[1]) ||
+        !CRYPTO_memcmp(keys[0],keys[1],32) || signal(SIGPIPE,SIG_IGN)==SIG_ERR) goto done;
+    for (j=0;j<2;j++)
+        if (snprintf(paths[j],sizeof(paths[j]),"%s/%s",values[j],databases[j])>=(int)sizeof(paths[j]) ||
+            cmeOfflineOpenReadOnly(paths[j],cmeOfflineMaxBytes,&files[j])) goto done;
+    if (cmeContextManagerOpenReadOnly(values[registryDir],keys[0],deployment,organization,&manager) ||
+        cmeContextWitnessOpenReadOnly(values[witnessDir],keys[1],deployment,organization,&witness) ||
+        cmeContextWitnessFetch(witness,&state)) goto done;
+    if (expected.revision!=state.anchor.revision || CRYPTO_memcmp(expected.digest,state.anchor.digest,32))
+    { result=2; goto done; }
+    result=cmeContextManagerCheckAnchors(manager,&state.registry,&state.catalog);
+    if (result) goto done;
+    result=cmeContextWitnessReconcile(witness,&expected,&state.registry,&state.catalog,&recovery,&current);
+    if (result) goto done;
+    if (recovery!=cmeWitnessRecoveryCurrent) { result=2; goto done; }
+    result=1;
+    for (j=0;j<2;j++)
+        if (cmeOfflineVerifyParent(paths[j],&files[j]) || cmeOfflineVerify(&files[j])) goto done;
+    if (cmeOwnerReadCheckpointToken(values[tokenFile],&current)) goto done;
+    if (expected.revision!=current.revision || CRYPTO_memcmp(expected.digest,current.digest,32))
+    { result=2; goto done; }
+
+    cmeCopyOwnerRegistry(&state.registry,registry);
+    printf("state=checkpoint-verified\nregistry="); cmeOwnerPrint(registry,sizeof(registry)); putchar('\n');
+    cmeColumnOwnerAnchor("catalog=",state.catalog.revision,state.catalog.digest);
+    cmeColumnOwnerAnchor("witness-token=",expected.revision,expected.digest);
+    result=(fflush(stdout) || ferror(stdout));
+done:
+    if (result) fprintf(stderr,"context-checkpoint-verify: %s\n",
+        result==2 ? "checkpoint does not match the independently retained state" : "invalid or unavailable checkpoint inputs");
+    cmeContextWitnessClose(&witness); cmeContextManagerClose(&manager);
+    for (j=0;j<2;j++) cmeOfflineClose(&files[j]);
+    OPENSSL_cleanse(keys,sizeof(keys));
+    return(result);
+}
+
 int cmeContextOwnerMain(int argc, char **argv)
 {
     if (argc>1 && (!strcmp(argv[1],"context-column-read") || !strcmp(argv[1],"context-column-register") ||
@@ -3459,6 +3559,7 @@ int cmeContextOwnerMain(int argc, char **argv)
         !strcmp(argv[1],"context-column-admission") || !strcmp(argv[1],"context-column-publication")))
         return(cmeColumnOwnerMain(argc,argv));
     if (argc>1 && !strcmp(argv[1],"context-copy-plan")) return(cmeCopyOwnerMain(argc,argv));
+    if (argc>1 && !strcmp(argv[1],"context-checkpoint-verify")) return(cmeOwnerCheckpointVerify(argc,argv));
     cmeOwnerApproval approval={0};
     cmeContextManager *manager=NULL;
     cmeContextMap *source=NULL;

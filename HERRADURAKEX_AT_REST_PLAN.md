@@ -5154,3 +5154,38 @@ case compares the bytes and inode identities of the legacy payloads, the
 original V2 image, and the source and published database files against
 their pre-migration values.
 These cases cover single-part CSV exports in both profile orientations.
+
+## Verify a restored authority checkpoint (#147 phase 67)
+
+After each authorized witness advance, retain the new `witness-token` in
+a recovery domain independent of the manager and witness backups. Retain
+the deployment and organization IDs and protect both authority keys.
+Retrieve the latest token through the independent custody process and
+place its 80 lowercase hex digits, with an optional trailing newline,
+in a private mode-`0600` file outside both restored directories.
+
+Keep the engine and authority writers stopped. Use the existing
+`registry.sqlite`, `witness.sqlite` and `witness.initialized` files in
+separate private canonical directories. The databases must be closed,
+in rollback-journal mode and free of SQLite sidecars.
+
+```bash
+caumedse-admin context-checkpoint-verify \
+    --registry-directory "$restored_registry" --witness-directory "$restored_witness" \
+    --deployment "$deployment" --organization "$organization" \
+    --registry-key-file "$registry_key_file" --witness-key-file "$witness_key_file" \
+    --retained-witness-token-file "$latest_witness_token_file"
+```
+
+Exit 0 reports `state=checkpoint-verified` and the verified registry,
+catalog and witness tokens. Exit 2 means the authenticated checkpoint
+disagrees with the retained token or with the registry/catalog pair.
+For a pending advance, use the original approved operation's recovery
+procedure before checking again. Exit 1 indicates invalid or unavailable
+input. Both failure outcomes withhold checkpoint output.
+
+The command opens the authority databases read-only. Its result covers
+the authority pair at verification time. Use the original release and
+registration checks to verify storage artifacts before enabling reads.
+Production use still depends on independent custody of the latest
+token and both keys.

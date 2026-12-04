@@ -224,6 +224,7 @@ int main(int argc, char **argv)
     FILE *output;
     if (argc>1 && !strcmp(argv[1],"reprotect-storage")) return(cmeStorageMain(argc,argv));
     if (argc>1 && (!strcmp(argv[1],"context-shuffle") || !strcmp(argv[1],"context-witness") ||
+        !strcmp(argv[1],"context-checkpoint-verify") ||
         !strcmp(argv[1],"context-registered-shuffle") || !strcmp(argv[1],"context-copy-plan") ||
         !strcmp(argv[1],"context-column-read") || !strcmp(argv[1],"context-column-register") ||
         !strcmp(argv[1],"context-column-unregister") || !strcmp(argv[1],"context-column-release") ||
@@ -241,6 +242,7 @@ int main(int argc, char **argv)
              "Whole exports: caumedse-admin reprotect-storage --help\n"
              "Owner-approved offline shuffles: caumedse-admin context-shuffle --help\n"
              "Independent owner anchor checkpoint: caumedse-admin context-witness --help\n"
+             "Verify a restored checkpoint: caumedse-admin context-checkpoint-verify --help\n"
              "Guarded registered shuffles: caumedse-admin context-registered-shuffle --help\n"
              "Retained copy allocations: caumedse-admin context-copy-plan --help\n"
              "Verified V2 export reads: caumedse-admin context-column-read --help\n"
