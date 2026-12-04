@@ -1629,6 +1629,12 @@ typedef struct
 
 typedef struct
 {
+    const unsigned char *token;
+    cmeContextMapAnchor successor;
+} cmeCopyOwnerV2Revocation;
+
+typedef struct
+{
     const char *path;
     const unsigned char *digest;
     size_t maximum;
@@ -1783,12 +1789,77 @@ done:
     return(result);
 }
 
+static int cmeCopyOwnerRevokeV2Catalog(cmeCopyOwnerV2CatalogGuard *guard, cmeContextWitness *witness,
+    const cmeContextAnchor *registry, const cmeContextCopyV2CatalogPins *pins,
+    const cmeContextWitnessAnchor *acknowledged, const cmeCopyOwnerV2Revocation *revocation)
+{
+    cmeContextManager *manager=guard->manager;
+    cmeContextBinding *binding=NULL;
+    cmeContextMapAnchor next=revocation->successor;
+    cmeContextWitnessAnchor current={0};
+    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
+    unsigned char token[32];
+    int result=1,complete=revocation->token!=NULL;
+
+    if (acknowledged->revision==UINT64_MAX || pins->approved->revision==UINT64_MAX ||
+        (complete && (next.revision!=pins->approved->revision+1 ||
+            cmeContextManagerCopyV2RevocationToken(manager,pins->previewDigest,acknowledged,&next,token) ||
+            CRYPTO_memcmp(revocation->token,token,32)))) goto done;
+    result=cmeContextManagerCheckAnchors(manager,registry,pins->approved);
+    if (!result)
+    {
+        result=cmeContextWitnessReconcile(witness,pins->acknowledged,registry,pins->approved,&recovery,&current);
+        if (result) goto done;
+        if (recovery!=cmeWitnessRecoveryAlreadyAdvanced || current.revision!=acknowledged->revision ||
+            CRYPTO_memcmp(current.digest,acknowledged->digest,32)) { result=2; goto done; }
+        result=cmeContextManagerMapBindWitness(manager,witness,acknowledged,pins->name,registry,pins->approved,&binding);
+        if (result) goto done;
+        guard->binding=binding;
+        result=cmeCopyOwnerCheckV2Catalog(guard);
+        if (result) goto done;
+        if (!complete)
+        {
+            result=cmeContextManagerMapRemovePlan(manager,pins->name,registry,pins->approved,&next);
+            if (result) goto done;
+            result=cmeCopyOwnerCheckV2Catalog(guard);
+            if (result) goto done;
+            result=cmeContextManagerCopyV2RevocationToken(manager,pins->previewDigest,acknowledged,&next,token);
+            if (result) goto done;
+            printf("state=revocation-preview-v2\n");
+            cmeColumnOwnerAnchor("next-catalog=",next.revision,next.digest);
+            printf("revocation-token="); cmeOwnerPrint(token,32); putchar('\n');
+            result=(fflush(stdout) || ferror(stdout));
+            goto done;
+        }
+        result=cmeContextManagerMapRemoveApproved(manager,pins->name,registry,pins->approved,&next);
+        if (result) goto done;
+        guard->binding=NULL;
+    }
+    else if (result!=2 || !complete) goto done;
+
+    result=cmeCopyOwnerCheckV2Catalog(guard);
+    if (result) goto done;
+    result=cmeColumnRevocationFinish(manager,witness,pins->name,registry,pins->approved,&next,acknowledged,&current);
+    if (result) goto done;
+    result=cmeCopyOwnerCheckV2Catalog(guard);
+    if (result) goto done;
+    printf("state=catalog-revoked-v2\n");
+    cmeColumnOwnerAnchor("catalog=",next.revision,next.digest);
+    cmeColumnOwnerAnchor("witness-token=",current.revision,current.digest);
+    result=(fflush(stdout) || ferror(stdout));
+done:
+    guard->binding=NULL;
+    cmeContextBindingFree(&binding);
+    return(result);
+}
+
 static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *witness,
     const cmeContextWitnessAnchor *retained, const cmeOwnerApproval *approval, const char *const *lookups,
     const unsigned char planDigest[32], const cmeCopyOwnerV2PromotionRequest *request,
     const cmeContextCopyV2CatalogPins *pins, cmeContextCopyV2CatalogAction action,
     const cmeContextWitnessAnchor *catalogWitness, const cmeCopyOwnerV2ReadRequest *read,
-    const cmeCopyOwnerV2Registration *registration, FILE *registrationOutput)
+    const cmeCopyOwnerV2Registration *registration, FILE *registrationOutput,
+    const cmeCopyOwnerV2Revocation *revocation)
 {
     cmeCopyOwnerV2CatalogProof proof[]={
         {.path=request->receipt,.digest=request->receiptDigest,.maximum=cmeContextCopyV2ImageReceiptMaxBytes},
@@ -1826,6 +1897,13 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
         cmeContextManagerCopyV2PromotionMatch(manager,custody,pins->intentDigest) ||
         cmeOfflineReadPrivate(approval->values[8],cmeContextCopyPlanMaxBytes,&plan,&length,cmeOfflineDurableBinaryFile) ||
         cmeOfflineSync(&image,&staged) || cmeCopyOwnerCheckV2Catalog(&guard)) goto done;
+    if (revocation)
+    {
+        result=cmeContextManagerCopyV2CatalogMatch(manager,(const unsigned char *)plan,length,planDigest,
+            &approval->registry,&approval->catalog,&allocationPins,pins,&committed);
+        if (!result) result=cmeCopyOwnerRevokeV2Catalog(&guard,witness,&committed,pins,catalogWitness,revocation);
+        goto done;
+    }
     result=cmeContextManagerCopyV2CatalogStep(manager,witness,(const unsigned char *)plan,length,planDigest,
         &approval->registry,&approval->catalog,&allocationPins,pins,action,&outcome,&witnessToken,&committed);
     if (result) goto done;
@@ -1975,20 +2053,22 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     const char *catalogPreviewDigestText=NULL,*approvedCatalogText=NULL;
     const char *catalogWitnessText=NULL,*readRow=NULL;
     const char *registrationDigestText=NULL;
+    const char *revocationTokenText=NULL,*revokedCatalogText=NULL;
     cmeCopyOwnerV2ReadRequest read={0};
     cmeCopyOwnerV2Registration registration={0};
+    cmeCopyOwnerV2Revocation revocation={0};
     const char **lookups=NULL;
     char *body=NULL,*keyText=NULL,*witnessText=NULL,*planText=NULL,*orgText=NULL,*intentText=NULL;
     FILE *output=NULL,*diagnostics=NULL;
     unsigned char key[32]={0},witnessKey[32]={0},digest[32],bytes[73],approved[73],*prepared=NULL;
     unsigned char publicationDigest[32],requestDigest[32],*intent=NULL;
     unsigned char imageDigest[32],receiptDigest[32],intentDigest[32],catalogPreviewDigest[32];
-    unsigned char registrationDigest[32];
+    unsigned char registrationDigest[32],revocationToken[32];
     size_t length=0,i,intentLength=0;
     int result=1,state=0,prepare=0,advance=0,check=0,registered=0,export=0,destination=0;
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
     int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogAction=0,catalogStep=0,reading=0;
-    int registrationStep=0;
+    int registrationStep=0,revoking=0,completeRevocation=0;
     cmeContextCopyV2CatalogAction catalogOperation=cmeCatalogV2Status;
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
@@ -2038,6 +2118,9 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "    and reports the digest for the HTTPS floor-2 reader.\n"
              "  Schema 7: --retire-v2-registration takes the apply arguments with a reviewed present digest\n"
              "    and removes the exact approved document row from the stopped engine's ResourcesDB.\n"
+             "  Schema 7: --preview-v2-catalog-revocation | --revoke-v2-catalog\n"
+             "    require the original catalog proofs and --catalog-witness-token TOKEN.\n"
+             "    Revoke also requires --revocation-token HMAC_SHA256 and --approved-revoked-catalog TOKEN.\n"
              "Private schema-1 approval, original pins, independently retained digest/token.\n"
              "Prepare exclusively creates and syncs the plan, never overwrites or allocates IDs.\n"
              "Stop all readers/writers. Retain uncertain files; never reset/blindly regenerate.\n"
@@ -2064,6 +2147,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
             !strcmp(argv[i],"--advance-v2-catalog-witness") || !strcmp(argv[i],"--read-v2-copy") ||
             !strcmp(argv[i],"--preview-v2-registration") || !strcmp(argv[i],"--apply-v2-registration") ||
             !strcmp(argv[i],"--prepare-v2-live-read") || !strcmp(argv[i],"--retire-v2-registration") ||
+            !strcmp(argv[i],"--preview-v2-catalog-revocation") || !strcmp(argv[i],"--revoke-v2-catalog") ||
             !strcmp(argv[i],"--status") ||
             !strcmp(argv[i],"--commit") || !strcmp(argv[i],"--advance-witness") || !strcmp(argv[i],"--check-candidate") ||
             !strcmp(argv[i],"--check-registration") || !strcmp(argv[i],"--check-export") ||
@@ -2103,6 +2187,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         else if (!strcmp(argv[i],"--registration-resources")) option=&registration.snapshot;
         else if (!strcmp(argv[i],"--registration-resources-digest")) option=&registration.snapshotDigest;
         else if (!strcmp(argv[i],"--registration-preview-digest")) option=&registrationDigestText;
+        else if (!strcmp(argv[i],"--revocation-token")) option=&revocationTokenText;
+        else if (!strcmp(argv[i],"--approved-revoked-catalog")) option=&revokedCatalogText;
         else if (!strcmp(argv[i],"--registration-key-file")) option=&registration.keyFile;
         else if (!strcmp(argv[i],"--active-resources")) option=&registration.query.path;
         else if (!strcmp(argv[i],"--metadata-profile")) option=&registration.query.profile;
@@ -2136,9 +2222,12 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     else if (!strcmp(action,"--prepare-v2-live-read")) registration.action=cmeCopyOwnerV2RegistrationPrepareLive;
     else if (!strcmp(action,"--retire-v2-registration")) registration.action=cmeCopyOwnerV2RegistrationRetire;
     registrationStep=registration.action!=cmeCopyOwnerV2RegistrationPreview || !strcmp(action,"--preview-v2-registration");
+    completeRevocation=!strcmp(action,"--revoke-v2-catalog");
+    revoking=completeRevocation || !strcmp(action,"--preview-v2-catalog-revocation");
     if (!strcmp(action,"--commit-v2-catalog")) catalogOperation=cmeCatalogV2Commit;
     if (!strcmp(action,"--advance-v2-catalog-witness")) catalogOperation=cmeCatalogV2Advance;
-    catalogStep=reading || registrationStep || catalogOperation!=cmeCatalogV2Status || !strcmp(action,"--status-v2-catalog");
+    catalogStep=reading || registrationStep || revoking || catalogOperation!=cmeCatalogV2Status ||
+        !strcmp(action,"--status-v2-catalog");
     catalogAction=catalogStep || !strcmp(action,"--preview-v2-catalog");
     intentRequired=catalogAction || !strcmp(action,"--promote-v2");
     promotion=intentRequired || !strcmp(action,"--prepare-promotion-v2");
@@ -2153,12 +2242,22 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         promotion!=!!destinationImage || promotion!=!!promotionIntent || intentRequired!=!!intentDigestText ||
         catalogAction!=!!destinationMap || catalogAction!=!!catalogPreviewFile ||
         catalogStep!=!!catalogPreviewDigestText || catalogStep!=!!approvedCatalogText ||
-        (reading || registrationStep)!=!!catalogWitnessText || reading!=!!read.table || reading!=!!readRow || reading!=!!read.field ||
+        (reading || registrationStep || revoking)!=!!catalogWitnessText ||
+        reading!=!!read.table || reading!=!!readRow || reading!=!!read.field ||
         registrationStep!=!!registration.snapshot || registrationStep!=!!registration.snapshotDigest ||
         registrationStep!=!!registration.keyFile || registrationStep!=!!registration.query.path ||
         registrationStep!=!!registration.query.profile || registrationStep!=!!registration.query.organization ||
         registrationStep!=!!registration.query.storage || registrationStep!=!!registration.query.document ||
-        (registration.action!=cmeCopyOwnerV2RegistrationPreview)!=!!registrationDigestText) goto done;
+        (registration.action!=cmeCopyOwnerV2RegistrationPreview)!=!!registrationDigestText ||
+        completeRevocation!=!!revocationTokenText || completeRevocation!=!!revokedCatalogText) goto done;
+    if (completeRevocation)
+    {
+        if (cmeOfflineDecodeHex(revocationTokenText,revocationToken,32) ||
+            cmeOfflineDecodeHex(revokedCatalogText,bytes,40)) goto done;
+        for (i=0;i<8;i++) revocation.successor.revision=(revocation.successor.revision<<8)|bytes[i];
+        memcpy(revocation.successor.digest,bytes+8,32);
+        revocation.token=revocationToken;
+    }
     if (registrationDigestText)
     {
         if (cmeOfflineDecodeHex(registrationDigestText,registrationDigest,32)) goto done;
@@ -2255,7 +2354,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
                 if (fflush(NULL) || !freopen("/dev/null","w",stdout) || !freopen("/dev/null","w",stderr)) goto done;
             }
             result=cmeCopyOwnerCatalogV2(manager,witness,&retained,&approval,lookups,digest,&request,&pins,catalogOperation,
-                catalogWitnessText ? &catalogWitness : NULL,reading ? &read : NULL,registrationStep ? &registration : NULL,output);
+                catalogWitnessText ? &catalogWitness : NULL,reading ? &read : NULL,registrationStep ? &registration : NULL,
+                output,revoking ? &revocation : NULL);
         }
         else result=cmeCopyOwnerPromotionV2(manager,witness,&retained,&bindToken,&approval,lookups,digest,&request);
         goto done;

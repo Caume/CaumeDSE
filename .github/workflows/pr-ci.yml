@@ -81,8 +81,15 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           CDSE_VERSION_BASE_REF: ${{ github.event.pull_request.base.sha }}
-          CDSE_VERSION_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: TEST/validate_version_bump.sh
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Read the current labels even when this run was queued before labeling.
+          version_labels="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '
+            [.labels[].name | select(. == "version:major" or . == "version:minor" or . == "version:patch")] | join(",")
+          ')"
+          CDSE_VERSION_LABELS="$version_labels" TEST/validate_version_bump.sh
 
       - name: Test pull request version impact validator
         run: TEST/test_validate_version_bump.sh

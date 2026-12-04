@@ -330,6 +330,16 @@ int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWit
     const cmeContextCopyPreviewPins *allocationPins, const cmeContextCopyV2CatalogPins *pins,
     cmeContextCopyV2CatalogAction action, cmeContextCopyV2CatalogState *state, cmeContextWitnessAnchor *witnessToken,
     cmeContextAnchor *committed);
+/* Verify the retained signed allocation and catalog preview even after the
+   catalog changes. This does not grant access to the map. */
+int cmeContextManagerCopyV2CatalogMatch(cmeContextManager *manager, const unsigned char *plan, size_t length,
+    const unsigned char planDigest[32], const cmeContextAnchor *originalRegistry,
+    const cmeContextMapAnchor *originalCatalog, const cmeContextCopyPreviewPins *allocationPins,
+    const cmeContextCopyV2CatalogPins *pins, cmeContextAnchor *committed);
+/* Authenticate the exact removal proposal. The owner verifies that the
+   preview and witness are current before issuing a token. */
+int cmeContextManagerCopyV2RevocationToken(cmeContextManager *manager, const unsigned char previewDigest[32],
+    const cmeContextWitnessAnchor *acknowledged, const cmeContextMapAnchor *next, unsigned char token[32]);
 int cmeContextManagerCopyPlanStatus(cmeContextManager *manager, const unsigned char *plan,
     size_t length, const unsigned char digest[32], const cmeContextAnchor *expected,
     const cmeContextMapAnchor *catalog, int *state, cmeContextMap **copy, cmeContextAnchor *next);

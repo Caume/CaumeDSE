@@ -34,7 +34,8 @@ class CommandTests(unittest.TestCase):
                        '--stage-v2', '--approve-staged-v2', '--verify-staged-v2', '--prepare-promotion-v2',
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
-                       '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration'):
+                       '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
+                       '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -166,7 +167,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                     output_image=None, staged_image=None, image_digest=None, image_receipt=None,
                     receipt_digest=None, destination_image=None, promotion_intent=None, intent_digest=None,
                     destination_map=None, catalog_preview=None, catalog_preview_digest=None, approved_catalog=None,
-                    catalog_witness=None, table=None, row=None, field=None, registration=(), output=None):
+                    catalog_witness=None, table=None, row=None, field=None, registration=(), output=None,
+                    revocation_token=None, approved_revoked_catalog=None):
             manifest.write_text(json.dumps(dict(approval, **(changes or {}))))
             args = [ADMIN, 'context-copy-plan', '--approval', manifest, '--confirmed-offline', manifest,
                     '--registry-key-file', self.registry_key, '--witness-directory', self.witness,
@@ -181,7 +183,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                   ('promotion-intent', promotion_intent), ('intent-digest', intent_digest),
                                   ('destination-map', destination_map), ('catalog-preview', catalog_preview),
                                   ('catalog-preview-digest', catalog_preview_digest), ('approved-catalog', approved_catalog),
-                                  ('catalog-witness-token', catalog_witness), ('table', table), ('row', row), ('field', field)):
+                                  ('catalog-witness-token', catalog_witness), ('table', table), ('row', row), ('field', field),
+                                  ('revocation-token', revocation_token), ('approved-revoked-catalog', approved_revoked_catalog)):
                 if value is not None:
                     args.extend([f'--{option}', str(value)])
             args.extend(registration)
@@ -636,7 +639,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(intent.stat().st_mode & 0o777, 0o600)
         intent_digest = hashlib.sha256(intent_bytes).hexdigest()
         catalog_preview = image.with_name('catalog.preview')
-        catalog_options = dict(intent_digest=intent_digest, destination_map='new-copy', catalog_preview=catalog_preview)
+        catalog_options = dict(intent_digest=intent_digest, destination_map='new-copy', catalog_preview=catalog_preview,
+                               image_receipt=receipt, promotion_intent=intent)
         denied('--preview-v2-catalog', **catalog_options)
         self.assertFalse(catalog_preview.exists())
         prepared = command()
@@ -797,6 +801,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((early.returncode, early.stdout), (2, b''), early.stderr)
         early = read(current_token)
         self.assertEqual((early.returncode, early.stdout), (2, b''), early.stderr)
+        early = step('--preview-v2-catalog-revocation', catalog_witness=current_token)
+        self.assertEqual((early.returncode, early.stdout), (2, b''), early.stderr)
         encoded = path.read_bytes()
         forged = self.private('preview-control/forged.catalog', encoded[:-1] + bytes([encoded[-1] ^ 1]))
         denied(catalog_preview=forged, catalog_preview_digest=hashlib.sha256(forged.read_bytes()).hexdigest())
@@ -921,6 +927,88 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         accepted(read(new_token), b'fixture-alpha')
         self.assertEqual(witness_file.read_bytes(), witness_bytes)
         self.assertEqual(registry_file.read_bytes(), durable)
+        self.check_floor_two_map_revocation(approval, destination, current_token, new_token, options, step, read)
+
+    def check_floor_two_map_revocation(self, approval, destination, previous_token, token, options, step, read):
+        catalog, name = options['approved_catalog'], options['destination_map']
+        registry, witness = self.authority / 'registry.sqlite', self.witness / 'witness.sqlite'
+        registry_token = self.current()
+        authority = (registry.read_bytes(), witness.read_bytes())
+        source_map = self.map_read(name=approval['map']).stdout
+        retained = (destination, Path(approval['source']), Path(approval['plan']), options['catalog_preview'],
+                    options['image_receipt'], options['promotion_intent'])
+        preserved = tuple((path.read_bytes(), path.stat().st_ino) for path in retained)
+        preview = '--preview-v2-catalog-revocation'
+        stale = step(preview, catalog_witness=previous_token)
+        self.assertEqual((stale.returncode, stale.stdout), (2, b''), stale.stderr)
+
+        clone = self.root / 'revocation-replay'
+        clone.mkdir(mode=0o700)
+        self.private('revocation-replay/registry.sqlite', authority[0])
+        planned = self.command('map-remove', name, registry_token, catalog, directory=clone)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        successor = planned.stdout.decode().strip()
+        self.assertEqual(int(successor[:16], 16), int(catalog[:16], 16) + 1)
+
+        def approval_token(next_catalog):
+            body = b'CDSE-HKX-FLOOR2-CATALOG-REVOCATION-v1\0' + bytes.fromhex(
+                options['catalog_preview_digest'] + token + next_catalog)
+            return hmac.digest(b'k' * 32, body, 'sha256').hex()
+
+        pin = approval_token(successor)
+        expected = (f'state=revocation-preview-v2\nnext-catalog={successor}\nrevocation-token={pin}\n').encode()
+        for _ in range(2):
+            ready = step(preview, catalog_witness=token)
+            self.assertEqual((ready.returncode, ready.stdout, ready.stderr), (0, expected, b''))
+
+        def complete(**overrides):
+            args = dict(catalog_witness=token, revocation_token=pin, approved_revoked_catalog=successor)
+            return step('--revoke-v2-catalog', **(args | overrides))
+
+        conflicting = successor[:16] + '00' * 32
+        for override, code in (
+            ({'revocation_token': None}, 1),
+            ({'revocation_token': '00' * 32}, 1),
+            ({'catalog_witness': previous_token}, 1),
+            ({'approved_revoked_catalog': conflicting, 'revocation_token': approval_token(conflicting)}, 2),
+        ):
+            refused = complete(**override)
+            self.assertEqual((refused.returncode, refused.stdout), (code, b''), refused.stderr)
+        self.assertEqual((registry.read_bytes(), witness.read_bytes()), authority)
+
+        with closing(sqlite3.connect(witness)) as db:
+            db.execute('BEGIN IMMEDIATE')
+            pending = complete()
+            self.assertEqual((pending.returncode, pending.stdout), (1, b''), pending.stderr)
+            db.rollback()
+        self.assertEqual(witness.read_bytes(), authority[1])
+        self.assertEqual(self.map_current(), successor)
+        tombstone = json.loads(self.map_read(name=name).stdout)
+        self.assertEqual(tombstone, dict(resource=approval['lookups'][0], role=4, active=0, slots=[]))
+        committed = registry.read_bytes()
+        blocked = read(token)
+        self.assertEqual((blocked.returncode, blocked.stdout), (2, b''), blocked.stderr)
+
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = complete(output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+            self.assertNotEqual(witness.read_bytes(), authority[1])
+        done = complete()
+        self.assertEqual((done.returncode, done.stderr), (0, b''))
+        acknowledged = dict(line.split('=', 1) for line in done.stdout.decode().splitlines())['witness-token']
+        self.assertEqual(int(acknowledged[:16], 16), int(token[:16], 16) + 1)
+        expected = (f'state=catalog-revoked-v2\ncatalog={successor}\nwitness-token={acknowledged}\n').encode()
+        self.assertEqual(done.stdout, expected)
+        finished = witness.read_bytes()
+        retry = complete()
+        self.assertEqual((retry.returncode, retry.stdout, retry.stderr), (0, expected, b''))
+        denied = read(acknowledged)
+        self.assertEqual((denied.returncode, denied.stdout), (2, b''), denied.stderr)
+        self.assertEqual((registry.read_bytes(), witness.read_bytes()), (committed, finished))
+        self.assertEqual(self.current(), registry_token)
+        self.assertEqual(self.map_read(name=approval['map']).stdout, source_map)
+        self.assertEqual(tuple((path.read_bytes(), path.stat().st_ino) for path in retained), preserved)
 
     def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
         control = self.root / 'registration-control'
