@@ -1539,6 +1539,9 @@
   - Phase 64 adds `--retire-v2-registration`. Require a reviewed `present` preview, remove the exact floor-2 registration under a write lock, and recheck the copy and witness before commit. The catalog-backed HTTPS reader returns 404 after retirement, and the witnessed offline reader remains available. Advance to 2.65.0. #147 remains open for floor-2 map revocation, broader migration acceptance and production custody.
   - Phase 64 validation passed seven current-provider DEBUG cases, 25 default DEBUG cases, and the floor-2 retirement workflow under ASAN/UBSAN with leak detection. Coverage includes stale and conflicting approvals, rollback under lock contention, unchanged unrelated rows, confirmation after lost output, and offline readback after HTTPS retirement. Version, OpenAPI and workflow validators pass.
 
+  - Phase 65 adds `--preview-v2-catalog-revocation` and `--revoke-v2-catalog`. Authenticate the original floor-2 copy proofs, preview the exact tombstone, and require the retained revocation token and successor catalog before committing. Recover an interrupted witness update at the exact tombstone. Advance to 2.66.0. #147 remains open for broader migration acceptance and production custody.
+  - Phase 65 validation passed seven current-provider DEBUG cases, 25 default DEBUG cases, and the floor-2 revocation workflow under ASAN/UBSAN with leak detection. Coverage includes independent successor and token verification, wrong and stale approvals, refusal before witness advancement, exact recovery after lost output, and preserved copy files and other maps. Version, OpenAPI and workflow validators pass.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.

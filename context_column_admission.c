@@ -765,6 +765,42 @@ done:
     return(result);
 }
 
+int cmeColumnRevocationFinish(cmeContextManager *manager, cmeContextWitness *witness,
+    const char *name, const cmeContextAnchor *registry, const cmeContextMapAnchor *original,
+    const cmeContextMapAnchor *next, const cmeContextWitnessAnchor *acknowledged, cmeContextWitnessAnchor *published)
+{
+    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
+    cmeContextWitnessAnchor current={0};
+    cmeContextMap *map=NULL;
+    int result;
+
+    *published=(cmeContextWitnessAnchor){0};
+    result=cmeContextManagerMapRead(manager,name,registry,next,&map);
+    if (result) return(result);
+    result=map->active || map->blocked || map->count;
+    cmeContextMapFree(&map);
+    if (result) return(2);
+    result=cmeContextWitnessReconcile(witness,acknowledged,registry,next,&recovery,&current);
+    if (result) return(result);
+    if (recovery==cmeWitnessRecoveryAdvanceRequired)
+    {
+        result=cmeContextWitnessCheck(witness,registry,original);
+        if (result) return(result);
+        result=cmeContextManagerCheckAnchors(manager,registry,next);
+        if (result) return(result);
+        result=cmeContextWitnessAdvance(witness,acknowledged,registry,next,&current);
+        if (result) return(result);
+    }
+    else if (recovery!=cmeWitnessRecoveryAlreadyAdvanced) return(2);
+    result=cmeContextManagerCheckAnchors(manager,registry,next);
+    if (result) return(result);
+    result=cmeContextWitnessReconcile(witness,acknowledged,registry,next,&recovery,&current);
+    if (result) return(result);
+    if (recovery!=cmeWitnessRecoveryAlreadyAdvanced) return(2);
+    *published=current;
+    return(0);
+}
+
 int cmeContextColumnRevocationRun(cmeContextManager *manager, cmeContextWitness *witness,
     const cmeContextColumnCustodyRoot *source, const cmeContextColumnCustodyRoot *published,
     const unsigned char *envelope, size_t length, const unsigned char digest[32],
@@ -776,9 +812,7 @@ int cmeContextColumnRevocationRun(cmeContextManager *manager, cmeContextWitness 
     cmeContextColumnAdmissionResult completed={0};
     cmeContextColumnReadRelease *guard=NULL;
     cmeContextWitnessAnchor previous={0},acknowledged={0};
-    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
     cmeContextMapAnchor catalog={0};
-    cmeContextMap *map=NULL;
     unsigned char hash[32],originalDigest[32],request[32];
     int result=1;
     if (output) *output=(cmeContextColumnAdmissionResult){0};
@@ -804,30 +838,11 @@ int cmeContextColumnRevocationRun(cmeContextManager *manager, cmeContextWitness 
     }
     else if (result!=2) goto done;
 
-    /* Recover only at the exact committed catalog and tombstone. */
-    result=cmeContextManagerMapRead(manager,plan.name,&completed.registry,&completed.catalog,&map);
+    result=cmeColumnRevocationFinish(manager,witness,plan.name,&completed.registry,&catalog,
+        &completed.catalog,&acknowledged,&completed.witness);
     if (result) goto done;
-    if (map->active || map->blocked || map->count) { result=2; goto done; }
-    result=cmeContextWitnessReconcile(witness,&acknowledged,&completed.registry,&completed.catalog,&recovery,&completed.witness);
-    if (result) goto done;
-    if (recovery==cmeWitnessRecoveryAdvanceRequired)
-    {
-        result=cmeContextWitnessCheck(witness,&completed.registry,&catalog);
-        if (result) goto done;
-        result=cmeContextManagerCheckAnchors(manager,&completed.registry,&completed.catalog);
-        if (result) goto done;
-        result=cmeContextWitnessAdvance(witness,&acknowledged,&completed.registry,&completed.catalog,&completed.witness);
-        if (result) goto done;
-    }
-    else if (recovery!=cmeWitnessRecoveryAlreadyAdvanced) { result=2; goto done; }
-    result=cmeContextManagerCheckAnchors(manager,&completed.registry,&completed.catalog);
-    if (result) goto done;
-    result=cmeContextWitnessReconcile(witness,&acknowledged,&completed.registry,&completed.catalog,&recovery,&completed.witness);
-    if (result) goto done;
-    if (recovery!=cmeWitnessRecoveryAlreadyAdvanced) { result=2; goto done; }
     completed.state=2; *output=completed;
 done:
-    cmeContextMapFree(&map);
     cmeContextColumnReadReleaseFree(&guard);
     return(result);
 }

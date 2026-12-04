@@ -5101,3 +5101,40 @@ The retirement changes the active catalog bytes. If the response is lost,
 rerun the preview with the original inputs. An `insert` result confirms the
 approved row is absent. If it still reports `present`, review the current
 state and retain its digest before retrying retirement.
+
+## Revoke the floor-2 copy map (#147 phase 65)
+
+Keep the engine and catalog, storage and authority writers stopped. If the
+active ResourcesDB row needs removal, retire it first while the original
+map is still witnessed. Supply the original schema-7 owner, promotion and
+catalog arguments and the separately retained phase-59 catalog witness token.
+
+```bash
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" \
+    --preview-v2-catalog-revocation --catalog-witness-token "$catalog_witness_token"
+caumedse-admin context-copy-plan "${owner_args[@]}" "${promotion_args[@]}" "${catalog_args[@]}" \
+    --revoke-v2-catalog --catalog-witness-token "$catalog_witness_token" \
+    --approved-revoked-catalog "$next_catalog" --revocation-token "$revocation_token"
+```
+
+Preview verifies the signed copy evidence, the promoted inode, and the
+currently witnessed map. It projects the removal in a rolled-back transaction
+and reports `state=revocation-preview-v2`, `next-catalog` and
+`revocation-token`. Review and retain both values before running revoke.
+The token is HMAC-SHA-256 under the registry key over the NUL-terminated
+ASCII domain `CDSE-HKX-FLOOR2-CATALOG-REVOCATION-v1`, followed by the
+32-byte signed catalog preview digest, the 40-byte catalog witness token,
+and the 40-byte successor catalog token. Each token starts with an eight-byte
+big-endian revision followed by its 32-byte digest.
+
+Revoke commits only the approved catalog successor. It tombstones the map
+name, removes its slots and then advances the witness. The registry
+generation, other maps and retained copy files are preserved. Existing bindings
+expire with the catalog change. Reads of the revoked map fail even during
+the interval between the catalog commit and witness advancement.
+
+If the command stops or its response is lost, repeat revoke with the same
+proofs and retained tokens. Recovery requires the exact approved tombstone
+and recognizes the already advanced witness. Success reports
+`state=catalog-revoked-v2`, `catalog` and `witness-token`. Retain the new
+tokens before restarting readers. Other maps require current approvals.

@@ -85,6 +85,10 @@ int cmeColumnReadMappedCell(cmeContextManager *manager, const cmeContextBinding 
 int cmeContextLiveFloorTwoDigest(const cmeColumnCatalogQuery *query, const char *map,
     const char *imagePath, const cmeOfflineArtifact *image, const char *snapshotPath,
     const unsigned char snapshotDigest[32], const cmeContextWitnessAnchor *witness, unsigned char digest[32]);
+/* Finish or recover a witnessed revocation at its exact approved tombstone. */
+int cmeColumnRevocationFinish(cmeContextManager *manager, cmeContextWitness *witness,
+    const char *name, const cmeContextAnchor *registry, const cmeContextMapAnchor *original,
+    const cmeContextMapAnchor *next, const cmeContextWitnessAnchor *acknowledged, cmeContextWitnessAnchor *published);
 int cmeCustodyRead(const cmeCustodyDirectory *root, cmeCustodyFile *entry, unsigned char **output, int initial);
 int cmeCustodyRootOpen(const cmeContextColumnCustodyRoot *input, cmeCustodyDirectory *root);
 int cmeCustodyPhysicalCheck(cmeContextColumnCustody *custody);
