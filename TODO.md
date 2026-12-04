@@ -1542,6 +1542,9 @@
   - Phase 65 adds `--preview-v2-catalog-revocation` and `--revoke-v2-catalog`. Authenticate the original floor-2 copy proofs, preview the exact tombstone, and require the retained revocation token and successor catalog before committing. Recover an interrupted witness update at the exact tombstone. Advance to 2.66.0. #147 remains open for broader migration acceptance and production custody.
   - Phase 65 validation passed seven current-provider DEBUG cases, 25 default DEBUG cases, and the floor-2 revocation workflow under ASAN/UBSAN with leak detection. Coverage includes independent successor and token verification, wrong and stale approvals, refusal before witness advancement, exact recovery after lost output, and preserved copy files and other maps. Version, OpenAPI and workflow validators pass.
 
+  - Phase 66 extends the floor-2 lifecycle acceptance tests to mixed AES exports. The offline and HTTPS suites select opposite source profiles and verify that both legacy documents remain readable, the prior release expires when the floor rises, and the accepted export files remain byte-identical through revocation. Advance to 2.66.1. #147 remains open for wider migration acceptance and production custody.
+  - Phase 66 validation passed eight cases with the current pinned provider and seven with the historical migration provider. Both passed the offline AES-256-GCM migration with an AES-256-CBC companion and the reverse with HTTPS readback. Version, OpenAPI and workflow validators pass.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.

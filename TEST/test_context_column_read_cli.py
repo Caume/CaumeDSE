@@ -85,6 +85,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
     registration_storage = 'EngineStorage'
 
     def setUp(self):
+        if self._testMethodName.startswith('test_floor_two_copy_preview_and_witnessed_allocation'):
+            self.use_profiled_export = True
         super().setUp()
         self.registry_key = self.private('registry.key', (b'k' * 32).hex().encode() + b'\n')
         self.witness_key = self.private('witness.key', (b'w' * 32).hex().encode())
@@ -132,6 +134,12 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(result.stdout, expected)
         self.assertEqual(result.stderr, b'')
 
+    def assert_legacy_document_readback(self, path, profile):
+        result = subprocess.run([PAYLOAD, path, 'registered-readback'],
+                                env=dict(self.reg_env, CDSE_DEFAULT_ENC_ALG=profile),
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, f'{profile} readback failed for {path.name}')
+
     def test_installed_raw_read_preserves_authority_and_artifacts(self):
         before = self.authority_files(), self.global_path.read_bytes(), (self.authority/'registry.sqlite').read_bytes()
         self.read_cell()
@@ -144,11 +152,29 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.read_cell()
 
     def test_floor_two_copy_preview_and_witnessed_allocation(self):
+        self.assertEqual(set(self.companion_profiles.values()), {'aes-256-gcm', 'aes-256-cbc'})
+        self.assertEqual(self.companion_profiles['source.sqlite'], self.profile)
+        names = (*self.companion_profiles, 'ResourcesDB', 'RolesDB', 'LogsDB')
+        retained = [root / name for root in (self.source_root, self.published) for name in names]
+        retained.append(self.published / 'candidate.sqlite')
+
+        def retained_state():
+            return {path.relative_to(self.root): (path.stat().st_ino, hashlib.sha256(path.read_bytes()).hexdigest())
+                    for path in retained}
+
+        before_upgrade = retained_state()
+        for name, profile in self.companion_profiles.items():
+            self.assertEqual((self.source_root / name).read_bytes(), (self.published / name).read_bytes())
+            self.assert_legacy_document_readback(self.published / name, profile)
+        self.read_cell()
+
         previous = self.copy_snapshot()
         _, _, anchor = registry_contract.issue(previous, b'k' * 32)
         self.assertEqual(self.current(), token(anchor))
         floor_two = dict(previous, generation=previous['generation'] + 1, minimumFormat=2)
         self.assertEqual(self.publish(floor_two, anchor).returncode, 0)
+        expired = self.cli()
+        self.assertEqual((expired.returncode, expired.stdout), (2, b''), expired.stderr)
         registry, catalog = self.current(), self.map_current()
         source = self.published / 'candidate.sqlite'
         image_digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -272,6 +298,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(plan.read_bytes(), encoded)
         self.assertEqual((self.authority_files(), registry_file.read_bytes(), witness_file.read_bytes()), before)
         self.check_floor_two_allocation(preview, approval, witness_token, digest, planned.hex(), snapshot)
+
+        for name, profile in self.companion_profiles.items():
+            self.assert_legacy_document_readback(self.published / name, profile)
+        self.assertEqual(retained_state(), before_upgrade)
 
     def check_floor_two_allocation(self, run_plan, approval, witness_token, digest, planned, snapshot):
         registry_file = self.authority / 'registry.sqlite'
