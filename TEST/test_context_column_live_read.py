@@ -77,10 +77,15 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
         env = dict(os.environ, **self.environment)
+        env.pop('CDSE_V2_READ_WITNESS_TOKEN_FILE', None)
         env['CDSE_DEBUG_TEST_SKIP_AUTHZ'] = '0'
         env['CDSE_V2_READ_CATALOG'] = '0'
         env[f'CDSE_DEBUG_TEST_{protocol.upper()}_PORT'] = str(port)
-        env.update(overrides)
+        for name, value in overrides.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
         log = self.root / 'live-service.log'
         with log.open('wb') as stream:
             process = subprocess.Popen(
@@ -169,6 +174,8 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
                 self.assert_refused(self.request(port, route=route), (503,))
         with self.server(protocol='http', **settings) as port:
             self.assert_refused(self.request(port, route=route, tls=False), (401, 403))
+        retained = self.private('floor-two-witness.token', token.encode() + b'\n')
+        settings.update(CDSE_V2_READ_WITNESS_TOKEN=None, CDSE_V2_READ_WITNESS_TOKEN_FILE=str(retained))
         with self.server(**settings) as port:
             def accepted(row, expected):
                 status, headers, body = self.request(port, row, route=route)
@@ -255,6 +262,46 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
                 self.assert_refused(self.request(port), (status,))
         with self.server(protocol='http') as port:
             self.assert_refused(self.request(port, tls=False), (401, 403))
+
+    def test_live_reader_rechecks_private_witness_token_file(self):
+        before = self.authority_files()
+        token = self.final_token.encode()
+        retained = self.private('https-witness.token', token + b'\n')
+        settings = dict(CDSE_V2_READ_WITNESS_TOKEN=None, CDSE_V2_READ_WITNESS_TOKEN_FILE=str(retained))
+
+        def accepted(port):
+            status, headers, body = self.request(port)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(headers.get('Cache-Control'), 'no-store')
+            self.assertEqual(json.loads(body), {'valueHex': PLAINTEXT.hex()})
+
+        with self.server(**settings) as port:
+            accepted(port)
+            retained.unlink()
+            self.assert_refused(self.request(port), (503,))
+            retained.symlink_to(self.private('alias-target.token', token))
+            self.assert_refused(self.request(port), (503,))
+            retained.unlink()
+            self.private(retained.name, self.acknowledged.encode())
+            self.assert_refused(self.request(port), (503,))
+            for value in (token + b'\r\n', token + b'\0', b'0' * 80):
+                retained.write_bytes(value)
+                self.assert_refused(self.request(port), (503,))
+            retained.write_bytes(token)
+            retained.chmod(0o644)
+            self.assert_refused(self.request(port), (503,))
+            retained.chmod(0o600)
+            accepted(port)
+            self.assert_refused(self.request(port, cert=False), (401, 403))
+
+        embedded = self.private(str(self.witness.relative_to(self.root) / 'embedded.token'), token)
+        for override in ({'CDSE_V2_READ_WITNESS_TOKEN': self.final_token},
+                         {'CDSE_V2_READ_WITNESS_TOKEN': ''},
+                         {'CDSE_V2_READ_WITNESS_TOKEN_FILE': str(embedded)},
+                         {'CDSE_V2_READ_WITNESS_TOKEN_FILE': None}):
+            with self.subTest(override=override), self.server(**(settings | override)) as port:
+                self.assert_refused(self.request(port), (503,))
+        self.assertEqual(self.authority_files(), before)
 
     def initialize_catalog(self):
         setup = subprocess.run([PAYLOAD, self.data, 'init-test-engine'], env=self.reg_env,

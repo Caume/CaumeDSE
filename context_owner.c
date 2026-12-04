@@ -3451,26 +3451,6 @@ static void cmeOwnerRegisteredOutput(FILE *output, const char *action, const cme
     cmeOwnerWriteHex(output,catalog->digest,32); fputc('\n',output);
 }
 
-static int cmeOwnerReadCheckpointToken(const char *path, cmeContextWitnessAnchor *token)
-{
-    unsigned char bytes[40];
-    char *text=NULL;
-    size_t length=0,i;
-    int result=1;
-
-    *token=(cmeContextWitnessAnchor){0};
-    if (cmeOfflineReadPrivate(path,81,&text,&length,cmeOfflineTextFile)) return(1);
-    if (length==81 && text[80]=='\n') text[80]=0;
-    if (!cmeOfflineDecodeHex(text,bytes,sizeof(bytes)))
-    {
-        for (i=0;i<8;i++) token->revision=(token->revision<<8)|bytes[i];
-        memcpy(token->digest,bytes+8,32);
-        result=!token->revision;
-    }
-    free(text);
-    return(result);
-}
-
 static int cmeOwnerCheckpointVerify(int argc, char **argv)
 {
     enum { registryDir,witnessDir,deploymentId,organizationId,registryKey,witnessKey,tokenFile,optionCount };
@@ -3510,11 +3490,9 @@ static int cmeOwnerCheckpointVerify(int argc, char **argv)
     for (j=0;j<optionCount;j++) if (!values[j]) goto done;
     if (!cmeOwnerOutside(values[registryDir],values[witnessDir]) ||
         !cmeOwnerOutside(values[witnessDir],values[registryDir]) ||
-        !cmeOwnerOutside(values[registryDir],values[tokenFile]) ||
-        !cmeOwnerOutside(values[witnessDir],values[tokenFile]) ||
         cmeOfflineDecodeHex(values[deploymentId],deployment,sizeof(deployment)) ||
         cmeOfflineDecodeHex(values[organizationId],organization,sizeof(organization)) ||
-        cmeOwnerReadCheckpointToken(values[tokenFile],&expected) ||
+        cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&expected) ||
         cmeOfflineReadKey(values[registryKey],keys[0]) || cmeOfflineReadKey(values[witnessKey],keys[1]) ||
         !CRYPTO_memcmp(keys[0],keys[1],32) || signal(SIGPIPE,SIG_IGN)==SIG_ERR) goto done;
     for (j=0;j<2;j++)
@@ -3533,7 +3511,7 @@ static int cmeOwnerCheckpointVerify(int argc, char **argv)
     result=1;
     for (j=0;j<2;j++)
         if (cmeOfflineVerifyParent(paths[j],&files[j]) || cmeOfflineVerify(&files[j])) goto done;
-    if (cmeOwnerReadCheckpointToken(values[tokenFile],&current)) goto done;
+    if (cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&current)) goto done;
     if (expected.revision!=current.revision || CRYPTO_memcmp(expected.digest,current.digest,32))
     { result=2; goto done; }
 

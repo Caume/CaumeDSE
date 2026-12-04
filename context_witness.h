@@ -16,6 +16,12 @@ typedef struct
     cmeContextMapAnchor catalog;
 } cmeContextWitnessState;
 
+/* Exact lowercase hex token, or a private file with an optional trailing LF.
+   Keep the retained token outside both canonical authority directories. */
+int cmeContextWitnessDecodeToken(const char *text, cmeContextWitnessAnchor *token);
+int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, cmeContextWitnessAnchor *token);
+
 /* Independently protected local checkpoint, outside manager/export backups.
    Separate random key and private canonical uid-owned 0700 directory required.
    Explicit create requires a new DB and independently approved current pins.

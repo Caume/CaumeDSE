@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.67.0
+# Caume Data Security Engine (CaumeDSE) version 2.68.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -2973,6 +2973,8 @@ Use [floor-2 map revocation](HERRADURAKEX_AT_REST_PLAN.md#revoke-the-floor-2-cop
 to retire its witnessed map and expire reads using the old catalog.
 Use [checkpoint verification](HERRADURAKEX_AT_REST_PLAN.md#verify-a-restored-authority-checkpoint-147-phase-67)
 to check a restored registry and witness against the separately retained token before restarting readers.
+The HTTPS reader can use that [private token file](HERRADURAKEX_AT_REST_PLAN.md#supply-the-https-witness-token-from-a-private-file-147-phase-68)
+through `CDSE_V2_READ_WITNESS_TOKEN_FILE`.
 Its optional [schema-2 candidate check](HERRADURAKEX_AT_REST_PLAN.md#legacy-copy-candidate-preflight-147-phase-19)
 verifies complete selected ColumnFile cell coverage and a distinct byte-exact
 legacy candidate under current plan/witness approval. It publishes nothing and

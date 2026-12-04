@@ -1548,6 +1548,9 @@
   - Phase 67 adds read-only `context-checkpoint-verify` for restored registry and witness databases. Require a separately retained witness token, authenticate both authorities, and reject an older matching backup pair or a pending witness update. Exercise these checks after floor-2 revocation. Advance to 2.67.0. #147 remains open for independent monotonic token custody, key rotation and wider migration acceptance.
   - Phase 67 validation passed 23 default DEBUG tests, seven current-provider DEBUG tests including the HTTPS revocation case, and four ASAN/UBSAN tests with leak detection. The version, OpenAPI and workflow validators passed.
 
+  - Phase 68 lets the witnessed HTTPS reader load the separately retained token file used by the restore check. Require exactly one token source, refuse files inside either authority directory, and reread the token before returning cell bytes. Exercise the private-file option through HTTPS and the floor-2 lifecycle. Advance to 2.68.0. Independent monotonic token custody, key rotation and wider migration acceptance remain open.
+  - Phase 68 validation passed nine live-reader tests and three checkpoint tests in the current-provider DEBUG build. Five focused ASAN/UBSAN tests passed with leak detection. The version, OpenAPI and workflow validators passed.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.

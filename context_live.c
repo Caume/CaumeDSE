@@ -114,19 +114,23 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     const char *routeDocument=getenv("CDSE_V2_READ_DOCUMENT");
     const char *sourcePath=getenv("CDSE_V2_READ_SOURCE_EXPORT");
     const char *publishedPath=getenv("CDSE_V2_READ_PUBLISHED_EXPORT");
+    const char *registryDirectory=getenv("CDSE_V2_READ_REGISTRY_DIRECTORY");
+    const char *witnessDirectory=getenv("CDSE_V2_READ_WITNESS_DIRECTORY");
+    const char *witnessToken=getenv("CDSE_V2_READ_WITNESS_TOKEN");
+    const char *witnessTokenFile=getenv("CDSE_V2_READ_WITNESS_TOKEN_FILE");
     cmeOfflineArtifact source={.file=-1,.directory=-1};
     cmeOfflineArtifact published={.file=-1,.directory=-1};
     cmeContextColumnCustodyRoot roots[2];
     cmeContextManager *manager=NULL;
     cmeContextWitness *witness=NULL;
     cmeContextColumnReadRelease *release=NULL;
-    cmeContextWitnessAnchor acknowledged={0};
+    cmeContextWitnessAnchor acknowledged={0},retained={0};
     char activePath[PATH_MAX];
     cmeColumnCatalogQuery catalog={activePath,org,storage,document,orgKey,cmeDefaultEncAlg};
-    unsigned char deployment[16],organization[16],digest[32],token[40];
+    unsigned char deployment[16],organization[16],digest[32];
     unsigned char registryKey[32],witnessKey[32];
     char *envelope=NULL,*password=NULL;
-    size_t envelopeLength=0,passwordLength=0,i;
+    size_t envelopeLength=0,passwordLength=0;
     int status=503,result,useCatalog,floorTwo,pathLength;
 
     if (!enabled || strcmp(enabled,"1") || !routeOrg || strcmp(routeOrg,org) ||
@@ -143,21 +147,20 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     }
     if (pthread_mutex_trylock(&cmeContextLiveLock)) return(503);
 
-    if (cmeOfflineDecodeHex(getenv("CDSE_V2_READ_DEPLOYMENT"),deployment,sizeof(deployment)) ||
+    if ((witnessToken && witnessTokenFile) ||
+        (witnessTokenFile ? cmeContextWitnessReadToken(witnessTokenFile,registryDirectory,witnessDirectory,&acknowledged) :
+            cmeContextWitnessDecodeToken(witnessToken,&acknowledged)) ||
+        cmeOfflineDecodeHex(getenv("CDSE_V2_READ_DEPLOYMENT"),deployment,sizeof(deployment)) ||
         cmeOfflineDecodeHex(getenv("CDSE_V2_READ_ORGANIZATION"),organization,sizeof(organization)) ||
         cmeOfflineDecodeHex(getenv("CDSE_V2_READ_RELEASE_DIGEST"),digest,sizeof(digest)) ||
-        cmeOfflineDecodeHex(getenv("CDSE_V2_READ_WITNESS_TOKEN"),token,sizeof(token))) goto done;
-    for (i=0;i<8;i++) acknowledged.revision=(acknowledged.revision<<8)|token[i];
-    memcpy(acknowledged.digest,token+8,sizeof(acknowledged.digest));
-    if (!acknowledged.revision ||
         cmeOfflineReadKey(getenv("CDSE_V2_READ_REGISTRY_KEY_FILE"),registryKey) ||
         cmeOfflineReadKey(getenv("CDSE_V2_READ_WITNESS_KEY_FILE"),witnessKey) ||
         !CRYPTO_memcmp(registryKey,witnessKey,sizeof(registryKey)) ||
         cmeOfflineReadPrivate(getenv("CDSE_V2_READ_PASSWORD_FILE"),256,&password,&passwordLength,cmeOfflineBinaryFile)) goto done;
     if (floorTwo)
     {
-        if (cmeContextManagerOpenReadOnly(getenv("CDSE_V2_READ_REGISTRY_DIRECTORY"),registryKey,deployment,organization,&manager) ||
-            cmeContextWitnessOpenReadOnly(getenv("CDSE_V2_READ_WITNESS_DIRECTORY"),witnessKey,deployment,organization,&witness)) goto done;
+        if (cmeContextManagerOpenReadOnly(registryDirectory,registryKey,deployment,organization,&manager) ||
+            cmeContextWitnessOpenReadOnly(witnessDirectory,witnessKey,deployment,organization,&witness)) goto done;
         result=cmeContextLiveReadFloorTwo(manager,witness,&acknowledged,&catalog,digest,
             (const unsigned char *)password,passwordLength,row,value);
         goto outcome;
@@ -165,9 +168,8 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     if (!sourcePath || !publishedPath || cmeOfflineOpen(sourcePath,0,&source) || cmeOfflineOpen(publishedPath,0,&published) ||
         cmeOfflineReadPrivate(getenv("CDSE_V2_READ_RELEASE_ENVELOPE"),cmeContextColumnGlobalMaxBytes,
             &envelope,&envelopeLength,cmeOfflineBinaryFile) ||
-        cmeContextManagerOpen(getenv("CDSE_V2_READ_REGISTRY_DIRECTORY"),0,registryKey,deployment,organization,&manager) ||
-        cmeContextWitnessOpen(getenv("CDSE_V2_READ_WITNESS_DIRECTORY"),0,witnessKey,deployment,organization,
-            NULL,NULL,&witness)) goto done;
+        cmeContextManagerOpen(registryDirectory,0,registryKey,deployment,organization,&manager) ||
+        cmeContextWitnessOpen(witnessDirectory,0,witnessKey,deployment,organization,NULL,NULL,&witness)) goto done;
 
     roots[0]=(cmeContextColumnCustodyRoot){.parent=source.directory,.name=source.name};
     roots[1]=(cmeContextColumnCustodyRoot){.parent=published.directory,.name=published.name};
@@ -178,6 +180,13 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     else
         result=cmeContextColumnRead(release,"data",row,"value",(const unsigned char *)password,passwordLength,value);
 outcome:
+    if (!result && witnessTokenFile &&
+        (cmeContextWitnessReadToken(witnessTokenFile,registryDirectory,witnessDirectory,&retained) ||
+         retained.revision!=acknowledged.revision || CRYPTO_memcmp(retained.digest,acknowledged.digest,sizeof(retained.digest))))
+    {
+        cmeContextV2BufferFree(value);
+        goto done;
+    }
     if (!result) status=200;
     else if (result==cmeColumnCatalogMissing) status=404;
 
