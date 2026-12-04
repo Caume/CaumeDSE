@@ -23,6 +23,112 @@ ADMIN = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_ADMIN', './caumedse-admin'))
 PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fixture')).resolve())
 
 
+def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained):
+    return [ADMIN, 'context-checkpoint-verify', '--registry-directory', str(registry),
+            '--witness-directory', str(witness), '--deployment', deployment, '--organization', organization,
+            '--registry-key-file', str(registry_key), '--witness-key-file', str(witness_key),
+            '--retained-witness-token-file', str(retained)]
+
+
+class CheckpointOwnerTests(manager_tests.ManagerTests):
+    def setUp(self):
+        super().setUp()
+        self.bootstrap()
+        self.catalog = self.map_init()
+        self.witness = self.root / 'witness'
+        self.witness.mkdir(mode=0o700)
+        self.registry_key = self.private('registry.key', (b'k' * 32).hex().encode() + b'\n')
+        self.witness_key = self.private('witness.key', (b'w' * 32).hex().encode())
+        initialized = self.command('witness-init', self.current(), self.catalog, directory=self.witness)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        self.retained = self.private('retained.token', initialized.stdout)
+
+    def private(self, name, content):
+        path = self.root / name
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
+            stream.write(content)
+        return path
+
+    def verify(self, expected=0, *, extra=(), **overrides):
+        options = dict(registry=self.authority, witness=self.witness, deployment=self.anchor.deployment,
+                       organization=self.anchor.organization, registry_key=self.registry_key,
+                       witness_key=self.witness_key, retained=self.retained)
+        result = subprocess.run([*checkpoint_args(**(options | overrides)), *extra], capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        for sensitive in (str(self.root).encode(), self.registry_key.read_bytes().strip(),
+                          self.witness_key.read_bytes().strip()):
+            self.assertNotIn(sensitive, result.stdout + result.stderr)
+        if expected:
+            self.assertEqual(result.stdout, b'')
+        return result
+
+    def test_checkpoint_help_and_exact_pair_are_read_only(self):
+        usage = subprocess.check_output([ADMIN, '--help'], timeout=30)
+        self.assertIn(b'context-checkpoint-verify --help', usage)
+        usage = subprocess.check_output([ADMIN, 'context-checkpoint-verify', '--help'], timeout=30)
+        self.assertIn(b'--retained-witness-token-file', usage)
+        incomplete = subprocess.run([ADMIN, 'context-checkpoint-verify'], capture_output=True, timeout=30)
+        self.assertEqual((incomplete.returncode, incomplete.stdout), (1, b''))
+        paths = [self.authority / 'registry.sqlite', self.witness / 'witness.sqlite',
+                 self.witness / 'witness.initialized', self.retained]
+        before = [(path.stat().st_ino, path.read_bytes()) for path in paths]
+        expected = (f'state=checkpoint-verified\nregistry={self.current()}\ncatalog={self.catalog}\n'.encode()
+                    + b'witness-token=' + self.retained.read_bytes())
+        for _ in range(2):
+            result = self.verify()
+            self.assertEqual((result.stdout, result.stderr), (expected, b''))
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in paths], before)
+        self.assertEqual({path.name for path in self.authority.iterdir()}, {'registry.sqlite'})
+        self.assertEqual({path.name for path in self.witness.iterdir()}, {'witness.sqlite', 'witness.initialized'})
+
+    def test_checkpoint_rejects_older_pair_and_pending_advancement(self):
+        old_registry = self.root / 'restored-registry'
+        old_witness = self.root / 'restored-witness'
+        shutil.copytree(self.authority, old_registry)
+        shutil.copytree(self.witness, old_witness)
+        old = self.retained.read_text().strip()
+        changed = self.map_store([('column/record/value', 'data', 1, 'value')], resource='column/record/value')
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.verify(2)
+        advanced = self.command('witness-advance', self.current(), self.map_current(), old, directory=self.witness)
+        self.assertEqual(advanced.returncode, 0, advanced.stderr)
+        self.verify(2)
+        self.retained.write_bytes(advanced.stdout)
+        self.verify()
+        for registry, witness in ((old_registry, self.witness), (self.authority, old_witness), (old_registry, old_witness)):
+            paths = (registry / 'registry.sqlite', witness / 'witness.sqlite')
+            before = [path.read_bytes() for path in paths]
+            self.verify(2, registry=registry, witness=witness)
+            self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_checkpoint_rejects_invalid_files_scope_and_sidecars(self):
+        wrong = self.private('wrong.key', (b'x' * 32).hex().encode())
+        malformed = self.private('malformed.token', b'00' * 40)
+        embedded = self.private('authority/retained.token', self.retained.read_bytes())
+        alias = self.root / 'alias.token'
+        alias.symlink_to(self.retained)
+        for options in (dict(retained=malformed), dict(retained=embedded), dict(retained=alias),
+                        dict(registry_key=wrong), dict(witness_key=wrong), dict(witness_key=self.registry_key),
+                        dict(organization='f0' * 16), dict(witness=self.authority), dict(registry=self.root / 'missing')):
+            with self.subTest(options=options):
+                self.verify(1, **options)
+        self.verify(1, extra=('--deployment', self.anchor.deployment))
+        bad_digest = self.private('wrong-digest.token', self.retained.read_bytes()[:16] + b'0' * 64)
+        self.verify(2, retained=bad_digest)
+        for directory, name in ((self.authority, 'registry.sqlite-wal'), (self.witness, 'witness.sqlite-journal')):
+            sidecar = directory / name
+            sidecar.write_bytes(b'fixture sidecar')
+            self.verify(1)
+            self.assertEqual(sidecar.read_bytes(), b'fixture sidecar')
+            sidecar.unlink()
+        self.verify()
+
+
+for _name in vars(manager_tests.ManagerTests):
+    if _name.startswith('test_'):
+        setattr(CheckpointOwnerTests, _name, None)
+
+
 class OwnerTests(manager_tests.ManagerTests):
     def setUp(self):
         super().setUp()

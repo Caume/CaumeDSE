@@ -16,6 +16,7 @@ import herradura_registry_contract as registry_contract
 import test_context_column_released_read as released
 from test_context_column import PAYLOAD
 from test_context_manager import token
+from test_context_owner import checkpoint_args
 from test_context_frame import PASSWORD
 
 
@@ -1039,6 +1040,29 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(self.current(), registry_token)
         self.assertEqual(self.map_read(name=approval['map']).stdout, source_map)
         self.assertEqual(tuple((path.read_bytes(), path.stat().st_ino) for path in retained), preserved)
+        self.check_restored_floor_two_checkpoint(authority, registry_token, successor, acknowledged)
+
+    def check_restored_floor_two_checkpoint(self, previous_pair, registry, catalog, acknowledged):
+        retained = self.private('post-revocation.token', acknowledged.encode() + b'\n')
+        restored_registry = self.root / 'pre-revocation-registry'
+        restored_witness = self.root / 'pre-revocation-witness'
+        for directory in (restored_registry, restored_witness):
+            directory.mkdir(mode=0o700)
+        old_registry = self.private('pre-revocation-registry/registry.sqlite', previous_pair[0])
+        old_witness = self.private('pre-revocation-witness/witness.sqlite', previous_pair[1])
+        self.private('pre-revocation-witness/witness.initialized', b'')
+
+        def verify(registry_directory, witness_directory):
+            return self.invoke(checkpoint_args(registry_directory, witness_directory, self.anchor.deployment,
+                                               self.anchor.organization, self.registry_key, self.witness_key, retained))
+
+        current = verify(self.authority, self.witness)
+        expected = (f'state=checkpoint-verified\nregistry={registry}\ncatalog={catalog}\n'
+                    f'witness-token={acknowledged}\n').encode()
+        self.assertEqual((current.returncode, current.stdout, current.stderr), (0, expected, b''))
+        denied = verify(restored_registry, restored_witness)
+        self.assertEqual((denied.returncode, denied.stdout), (2, b''), denied.stderr)
+        self.assertEqual((old_registry.read_bytes(), old_witness.read_bytes()), previous_pair)
 
     def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
         control = self.root / 'registration-control'
