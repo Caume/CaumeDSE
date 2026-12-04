@@ -4423,7 +4423,7 @@ quiesce their writers while the route is enabled.
 | `CDSE_V2_READ_REGISTRY_DIRECTORY`, `CDSE_V2_READ_WITNESS_DIRECTORY` | Absolute canonical paths to the existing authority and separate witness directories. |
 | `CDSE_V2_READ_SOURCE_EXPORT`, `CDSE_V2_READ_PUBLISHED_EXPORT` | Absolute canonical paths to the original source and published exports. |
 | `CDSE_V2_READ_RELEASE_ENVELOPE`, `CDSE_V2_READ_RELEASE_DIGEST` | Original phase-42 envelope path and independently retained SHA-256 digest, 64 lowercase hexadecimal digits. |
-| `CDSE_V2_READ_WITNESS_TOKEN` | Independently retained W2 token printed on completing the release, 80 lowercase hexadecimal digits. |
+| `CDSE_V2_READ_WITNESS_TOKEN` or `CDSE_V2_READ_WITNESS_TOKEN_FILE` | Choose one source for the independently retained W2 token printed on completing the release. See [witness token files](#supply-the-https-witness-token-from-a-private-file-147-phase-68). |
 | `CDSE_V2_READ_REGISTRY_KEY_FILE`, `CDSE_V2_READ_WITNESS_KEY_FILE` | Paths to files with distinct keys, each 64 lowercase hexadecimal digits with an optional trailing newline. |
 | `CDSE_V2_READ_PASSWORD_FILE` | Path to the exact 1–256 target password bytes, including any newline present in the password. |
 
@@ -5045,7 +5045,7 @@ Set the following values for the floor-2 copy.
 | `CDSE_V2_READ_CATALOG` | `floor2` |
 | `CDSE_V2_READ_DOCUMENT` | Exact reviewed document ID, together with the reviewed organization and storage IDs |
 | `CDSE_V2_READ_RELEASE_DIGEST` | Independently retained `live-read-digest` |
-| `CDSE_V2_READ_WITNESS_TOKEN` | Independently retained catalog witness token from phase 59 |
+| `CDSE_V2_READ_WITNESS_TOKEN` or `CDSE_V2_READ_WITNESS_TOKEN_FILE` | Choose one source for the independently retained catalog witness token from phase 59 |
 | `CDSE_V2_READ_FLOOR2_MAP` | Reviewed destination map name |
 | `CDSE_V2_READ_FLOOR2_IMAGE` | Absolute canonical promoted image path |
 | `CDSE_V2_READ_FLOOR2_REGISTRATION` | Absolute canonical phase-61 ResourcesDB snapshot path |
@@ -5189,3 +5189,25 @@ the authority pair at verification time. Use the original release and
 registration checks to verify storage artifacts before enabling reads.
 Production use still depends on independent custody of the latest
 token and both keys.
+
+## Supply the HTTPS witness token from a private file (#147 phase 68)
+
+For any witnessed HTTPS read mode, set exactly one of
+`CDSE_V2_READ_WITNESS_TOKEN` and `CDSE_V2_READ_WITNESS_TOKEN_FILE`.
+The first accepts the inline 80 lowercase hex digits. The second
+accepts the absolute canonical path of the same private token file used
+by `context-checkpoint-verify`. Unset the inline variable when using
+the file. An empty value counts as a configured variable.
+
+The file must contain only the 80 lowercase hex digits and an optional
+trailing newline. The service account must own the single-link
+mode-`0600` file and its mode-`0700` parent. Keep it outside both
+authority directories and any backups containing the authority pair.
+Retrieve the current token from independent custody before enabling the
+reader after restore. Keep the release digest and the original release or
+registration evidence configured for the same approved checkpoint.
+
+The HTTPS reader opens the file for each request and rechecks its token
+before releasing the cell. Conflicting, missing, invalid, stale, or
+changed token inputs yield `503` without returning cell bytes. Custody
+and advancement of the token remain operator responsibilities.

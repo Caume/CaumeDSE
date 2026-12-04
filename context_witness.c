@@ -1,4 +1,5 @@
 #include "common.h"
+#include "context_offline.h"
 #include "context_witness.h"
 
 struct cmeContextWitness
@@ -29,6 +30,43 @@ static uint64_t cmeWitnessDecode(const unsigned char bytes[8])
     uint64_t value=0;
     for (i=0;i<8;i++) value=(value<<8)|bytes[i];
     return(value);
+}
+
+int cmeContextWitnessDecodeToken(const char *text, cmeContextWitnessAnchor *token)
+{
+    unsigned char bytes[40];
+    uint64_t revision;
+
+    *token=(cmeContextWitnessAnchor){0};
+    if (cmeOfflineDecodeHex(text,bytes,sizeof(bytes))) return(1);
+    revision=cmeWitnessDecode(bytes);
+    if (!revision) return(1);
+    token->revision=revision;
+    memcpy(token->digest,bytes+8,sizeof(token->digest));
+    return(0);
+}
+
+int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, cmeContextWitnessAnchor *token)
+{
+    const char *directories[]={registryDirectory,witnessDirectory};
+    char *text=NULL;
+    size_t i,length;
+    int result;
+
+    *token=(cmeContextWitnessAnchor){0};
+    if (!path || *path!='/') return(1);
+    for (i=0;i<sizeof(directories)/sizeof(*directories);i++)
+    {
+        if (!directories[i] || *directories[i]!='/') return(1);
+        length=strlen(directories[i]);
+        if (!strncmp(path,directories[i],length) && (!path[length] || path[length]=='/')) return(1);
+    }
+    if (cmeOfflineReadPrivate(path,81,&text,&length,cmeOfflineTextFile)) return(1);
+    if (length==81 && text[80]=='\n') text[80]=0;
+    result=cmeContextWitnessDecodeToken(text,token);
+    free(text);
+    return(result);
 }
 
 static int cmeWitnessPair(cmeContextWitness *witness, const cmeContextAnchor *registry,
