@@ -1536,6 +1536,9 @@
   - Phase 63 adds `--prepare-v2-live-read` and opt-in HTTPS content-row reads for one floor-2 registration. Retain the digest for the exact witnessed map, promoted image and registration. The engine checks the live catalog before and after authenticating the mapped image. Advance to 2.64.0. #147 remains open for broader migration acceptance and production custody.
   - Phase 63 validation passed eight current-provider DEBUG cases, 25 default DEBUG cases, and the floor-2 HTTP and HTTPS workflow under ASAN/UBSAN with leak detection. Coverage includes both legacy reader modes, WAL catalog updates, stale witness and wrong password refusal, and same-byte image replacement. Version, OpenAPI and workflow validators pass.
 
+  - Phase 64 adds `--retire-v2-registration`. Require a reviewed `present` preview, remove the exact floor-2 registration under a write lock, and recheck the copy and witness before commit. The catalog-backed HTTPS reader returns 404 after retirement, and the witnessed offline reader remains available. Advance to 2.65.0. #147 remains open for floor-2 map revocation, broader migration acceptance and production custody.
+  - Phase 64 validation passed seven current-provider DEBUG cases, 25 default DEBUG cases, and the floor-2 retirement workflow under ASAN/UBSAN with leak detection. Coverage includes stale and conflicting approvals, rollback under lock contention, unchanged unrelated rows, confirmation after lost output, and offline readback after HTTPS retirement. Version, OpenAPI and workflow validators pass.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.
