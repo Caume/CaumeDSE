@@ -3,6 +3,7 @@
 from contextlib import closing
 import copy
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -23,11 +24,15 @@ ADMIN = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_ADMIN', './caumedse-admin'))
 PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fixture')).resolve())
 
 
-def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained):
-    return [ADMIN, 'context-checkpoint-verify', '--registry-directory', str(registry),
+def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained, *, transition=None):
+    command = 'context-checkpoint-retain' if transition else 'context-checkpoint-verify'
+    args = [ADMIN, command, '--registry-directory', str(registry),
             '--witness-directory', str(witness), '--deployment', deployment, '--organization', organization,
             '--registry-key-file', str(registry_key), '--witness-key-file', str(witness_key),
             '--retained-witness-token-file', str(retained)]
+    if transition:
+        args += ['--previous-witness-token', transition[0], '--approved-witness-token', transition[1]]
+    return args
 
 
 class CheckpointOwnerTests(manager_tests.ManagerTests):
@@ -49,11 +54,14 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
             stream.write(content)
         return path
 
-    def verify(self, expected=0, *, extra=(), **overrides):
+    def checkpoint_command(self, **overrides):
         options = dict(registry=self.authority, witness=self.witness, deployment=self.anchor.deployment,
                        organization=self.anchor.organization, registry_key=self.registry_key,
                        witness_key=self.witness_key, retained=self.retained)
-        result = subprocess.run([*checkpoint_args(**(options | overrides)), *extra], capture_output=True, timeout=30)
+        return checkpoint_args(**(options | overrides))
+
+    def verify(self, expected=0, *, extra=(), **overrides):
+        result = subprocess.run([*self.checkpoint_command(**overrides), *extra], capture_output=True, timeout=30)
         self.assertEqual(result.returncode, expected, result.stderr)
         for sensitive in (str(self.root).encode(), self.registry_key.read_bytes().strip(),
                           self.witness_key.read_bytes().strip()):
@@ -121,6 +129,86 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
             self.verify(1)
             self.assertEqual(sidecar.read_bytes(), b'fixture sidecar')
             sidecar.unlink()
+        self.verify()
+
+    def advance(self, previous, *, remove=False):
+        resource = 'column/record/value'
+        changed = self.map_remove() if remove else self.map_store([(resource, 'data', 1, 'value')], resource=resource)
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        advanced = self.command('witness-advance', self.current(), self.map_current(), previous, directory=self.witness)
+        self.assertEqual(advanced.returncode, 0, advanced.stderr)
+        return advanced.stdout.decode().strip()
+
+    def test_retention_commits_once_and_recovers_after_lost_output(self):
+        usage = subprocess.check_output([ADMIN, '--help'], timeout=30)
+        self.assertIn(b'context-checkpoint-retain --help', usage)
+        usage = subprocess.check_output([ADMIN, 'context-checkpoint-retain', '--help'], timeout=30)
+        self.assertIn(b'--approved-witness-token', usage)
+        incomplete = subprocess.run([ADMIN, 'context-checkpoint-retain'], capture_output=True, timeout=30)
+        self.assertEqual((incomplete.returncode, incomplete.stdout), (1, b''))
+
+        previous = self.retained.read_text().strip()
+        approved = self.advance(previous)
+        transition = (previous, approved)
+        paths = (self.authority / 'registry.sqlite', self.witness / 'witness.sqlite', self.witness / 'witness.initialized')
+        before = [(path.stat().st_ino, path.read_bytes()) for path in paths]
+        original = self.retained.stat().st_ino
+        fd = os.open(self.retained.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.verify(1, transition=transition)
+            self.assertEqual(self.retained.read_text().strip(), previous)
+        finally:
+            os.close(fd)
+
+        expected = (f'state=checkpoint-retained\nregistry={self.current()}\ncatalog={self.map_current()}\n'
+                    f'witness-token={approved}\n').encode()
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = subprocess.run(self.checkpoint_command(transition=transition), stdout=sink,
+                                      stderr=subprocess.PIPE, timeout=30)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+            self.assertEqual(self.retained.read_text(), approved + '\n')
+        else:
+            self.assertEqual(self.verify(transition=transition).stdout, expected)
+        installed = self.retained.stat()
+        self.assertNotEqual(installed.st_ino, original)
+        self.assertEqual(installed.st_mode & 0o7777, 0o600)
+        self.assertEqual(installed.st_nlink, 1)
+        for _ in range(2):
+            self.assertEqual(self.verify(transition=transition).stdout, expected)
+            self.assertEqual(self.retained.read_text(), approved + '\n')
+            self.assertEqual(self.retained.stat().st_ino, installed.st_ino)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in paths], before)
+        self.assertFalse(list(self.retained.parent.glob('.cdse-token-*')))
+        self.verify()
+
+    def test_retention_refuses_unapproved_and_replayed_transitions(self):
+        previous = self.retained.read_text().strip()
+        future = f'{int(previous[:16], 16) + 1:016x}' + '00' * 32
+        self.verify(2, transition=(previous, future))
+        approved = self.advance(previous)
+        wrong_previous = previous[:16] + '00' * 32
+        skipped = f'{int(approved[:16], 16) + 1:016x}' + '00' * 32
+        transition = (previous, approved)
+        for attempt in ((previous, future), (previous, skipped), (approved, previous), (wrong_previous, approved)):
+            self.verify(2, transition=attempt)
+        self.verify(1, retained=self.root / 'missing.token', transition=transition)
+        embedded = self.private('witness/embedded.token', self.retained.read_bytes())
+        self.verify(1, retained=embedded, transition=transition)
+        self.assertEqual(embedded.read_text().strip(), previous)
+        self.assertEqual(self.retained.read_text().strip(), previous)
+        self.verify(transition=transition)
+        self.verify(2, transition=(wrong_previous, approved))
+
+        old_registry = self.root / 'restored-registry'
+        old_witness = self.root / 'restored-witness'
+        shutil.copytree(self.authority, old_registry)
+        shutil.copytree(self.witness, old_witness)
+        latest = self.advance(approved, remove=True)
+        self.verify(transition=(approved, latest))
+        self.verify(2, transition=transition, registry=old_registry, witness=old_witness)
+        self.assertEqual(self.retained.read_text(), latest + '\n')
         self.verify()
 
 

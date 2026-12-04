@@ -150,6 +150,45 @@ int cmeOfflineInstall(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)
     return(cmeOfflineSync(active,staged));
 }
 
+int cmeOfflineReplace(const char *path, cmeOfflineArtifact *active, const void *bytes, size_t length)
+{
+    static const char prefix[]=".cdse-token-";
+    static const char hex[]="0123456789abcdef";
+    unsigned char nonce[16];
+    char name[sizeof(prefix)+2*sizeof(nonce)];
+    struct stat staged,entry;
+    size_t i,offset=0;
+    int fd,result=1;
+
+    if (RAND_bytes(nonce,sizeof(nonce))!=1) return(1);
+    memcpy(name,prefix,sizeof(prefix)-1);
+    for (i=0;i<sizeof(nonce);i++)
+    {
+        name[sizeof(prefix)-1+2*i]=hex[nonce[i]>>4];
+        name[sizeof(prefix)+2*i]=hex[nonce[i]&15];
+    }
+    name[sizeof(name)-1]=0;
+    fd=openat(active->directory,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+    if (fd<0) return(1);
+    while (offset<length)
+    {
+        ssize_t count=write(fd,(const unsigned char *)bytes+offset,length-offset);
+        if (count<0 && errno==EINTR) continue;
+        if (count<=0) goto done;
+        offset+=(size_t)count;
+    }
+    if (fchmod(fd,0600) || fsync(fd) || fstat(fd,&staged) || staged.st_size!=(off_t)length ||
+        cmeOfflineVerifyParent(path,active) || cmeOfflineVerify(active) ||
+        fstatat(active->directory,name,&entry,AT_SYMLINK_NOFOLLOW) || !cmeOfflineSame(&entry,&staged) ||
+        renameat(active->directory,name,active->directory,active->name)) goto done;
+    name[0]=0;
+    result=(fsync(active->directory)!=0);
+done:
+    if (name[0]) unlinkat(active->directory,name,0);
+    if (close(fd)) result=1;
+    return(result);
+}
+
 int cmeOfflineAbsent(const cmeOfflineArtifact *artifact)
 {
     struct stat status;
