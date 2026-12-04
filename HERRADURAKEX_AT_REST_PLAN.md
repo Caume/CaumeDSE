@@ -5138,3 +5138,19 @@ proofs and retained tokens. Recovery requires the exact approved tombstone
 and recognizes the already advanced witness. Success reports
 `state=catalog-revoked-v2`, `catalog` and `witness-token`. Retain the new
 tokens before restarting readers. Other maps require current approvals.
+
+## Mixed-profile floor-2 lifecycle acceptance (#147 phase 66)
+
+The installed command suite migrates a single-part AES-256-GCM document
+alongside an AES-256-CBC companion. The HTTPS suite reverses the two profiles.
+Both follow the scoped copy through release at floor 1, floor advancement,
+witnessed copy and registration at floor 2, retirement and map revocation.
+The HTTPS suite also reads the copy through the live engine before retirement.
+
+Each case reads both legacy payloads through the legacy engine decoder
+before the floor change and again after revocation. The earlier witnessed
+release refuses reads once the format floor advances. At the end, each
+case compares the bytes and inode identities of the legacy payloads, the
+original V2 image, and the source and published database files against
+their pre-migration values.
+These cases cover single-part CSV exports in both profile orientations.

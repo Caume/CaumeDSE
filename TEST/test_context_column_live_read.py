@@ -137,7 +137,7 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         self.assertNotIn(b'valueHex', body)
         self.assertNotIn(PLAINTEXT.hex().encode(), body)
 
-    def test_floor_two_copy_preview_and_witnessed_allocation(self):
+    def test_floor_two_copy_preview_and_witnessed_allocation_payload_cbc(self):
         super().test_floor_two_copy_preview_and_witnessed_allocation()
 
     def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
@@ -294,10 +294,7 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
     def test_active_catalog_requires_exact_released_registration(self):
         sibling = self.published / 'sibling.sqlite'
         self.assertEqual(sibling.read_bytes(), (self.source_root / sibling.name).read_bytes())
-        legacy = subprocess.run([PAYLOAD, sibling, 'registered-readback'],
-                                env=dict(self.reg_env, CDSE_DEFAULT_ENC_ALG='aes-256-cbc'),
-                                capture_output=True, timeout=30)
-        self.assertEqual(legacy.returncode, 0, 'preserved AES-CBC document readback failed')
+        self.assert_legacy_document_readback(sibling, self.companion_profiles[sibling.name])
         active = self.initialize_catalog()
         route = ROUTE.replace('/released/', f'/{self.fields()["destination_document"]}/')
         settings = dict(CDSE_V2_READ_CATALOG='1', CDSE_DEFAULT_ENC_ALG=self.metadata_profile)
