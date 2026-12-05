@@ -5,6 +5,7 @@ import copy
 import base64
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import resource
@@ -24,15 +25,32 @@ ADMIN = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_ADMIN', './caumedse-admin'))
 PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fixture')).resolve())
 
 
-def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained, *, transition=None):
+def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained, *,
+                    transition=None, new_witness_key=None):
     command = 'context-checkpoint-retain' if transition else 'context-checkpoint-verify'
+    if new_witness_key is not None:
+        command = 'context-witness-key-preview'
     args = [ADMIN, command, '--registry-directory', str(registry),
             '--witness-directory', str(witness), '--deployment', deployment, '--organization', organization,
             '--registry-key-file', str(registry_key), '--witness-key-file', str(witness_key),
             '--retained-witness-token-file', str(retained)]
     if transition:
         args += ['--previous-witness-token', transition[0], '--approved-witness-token', transition[1]]
+    if new_witness_key is not None:
+        args += ['--new-witness-key-file', str(new_witness_key)]
     return args
+
+
+def witness_key_preview_output(registry, catalog, retained, current_key, new_key):
+    key_domain = b'CDSE-HKX-WITNESS-KEY-ID-v1\0'
+    current_id = hmac.digest(current_key, key_domain, 'sha256')
+    new_id = hmac.digest(new_key, key_domain, 'sha256')
+    transition = (b'CDSE-HKX-WITNESS-KEY-ROTATION-v1\0' + bytes.fromhex(registry[:64] + retained)
+                  + current_id + new_id)
+    digest = hmac.digest(current_key, transition, 'sha256').hex()
+    return (f'state=witness-key-rotation-preview\nregistry={registry}\ncatalog={catalog}\n'
+            f'witness-token={retained}\ncurrent-key-id={current_id.hex()}\nnew-key-id={new_id.hex()}\n'
+            f'rotation-digest={digest}\n').encode()
 
 
 class CheckpointOwnerTests(manager_tests.ManagerTests):
@@ -210,6 +228,55 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         self.verify(2, transition=transition, registry=old_registry, witness=old_witness)
         self.assertEqual(self.retained.read_text(), latest + '\n')
         self.verify()
+
+    def test_witness_key_preview_binds_both_keys_and_exact_checkpoint_without_writes(self):
+        usage = subprocess.check_output([ADMIN, '--help'], timeout=30)
+        self.assertIn(b'context-witness-key-preview --help', usage)
+        usage = subprocess.check_output([ADMIN, 'context-witness-key-preview', '--help'], timeout=30)
+        self.assertIn(b'--new-witness-key-file', usage)
+        incomplete = subprocess.run([ADMIN, 'context-witness-key-preview'], capture_output=True, timeout=30)
+        self.assertEqual((incomplete.returncode, incomplete.stdout), (1, b''))
+
+        new_key = self.private('new-witness.key', (b'n' * 32).hex().encode() + b'\n')
+        alternate = self.private('alternate-witness.key', (b'a' * 32).hex().encode())
+        files = (self.authority / 'registry.sqlite', self.witness / 'witness.sqlite',
+                 self.witness / 'witness.initialized', self.retained, self.registry_key, self.witness_key,
+                 new_key, alternate)
+        before = [(path.stat().st_ino, path.read_bytes()) for path in files]
+        retained = self.retained.read_text().strip()
+        registry = self.current()
+        for path in (new_key, alternate, new_key):
+            expected = witness_key_preview_output(registry, self.catalog, retained, b'w' * 32,
+                                                  bytes.fromhex(path.read_text()))
+            result = self.verify(new_witness_key=path)
+            self.assertEqual((result.stdout, result.stderr), (expected, b''))
+            self.assertNotIn(path.read_bytes().strip(), result.stdout + result.stderr)
+        self.verify(1, witness_key=new_key)
+        self.verify()
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in files], before)
+
+    def test_witness_key_preview_refuses_unsafe_keys_and_stale_checkpoint(self):
+        new_key = self.private('new-witness.key', (b'n' * 32).hex().encode())
+        alias = self.root / 'alias.key'
+        alias.symlink_to(new_key)
+        malformed = self.private('malformed.key', b'0' * 63)
+        embedded = self.private('witness/embedded.key', new_key.read_bytes())
+        for path in (self.registry_key, self.witness_key, alias, malformed, embedded):
+            self.verify(1, new_witness_key=path)
+        self.verify(1, new_witness_key=new_key, extra=('--approved-witness-token', self.retained.read_text().strip()))
+        self.verify(1, extra=('--new-witness-key-file', str(new_key)))
+        new_key.chmod(0o644)
+        self.verify(1, new_witness_key=new_key)
+        new_key.chmod(0o600)
+        prior = self.verify(new_witness_key=new_key).stdout
+        previous = self.retained.read_text().strip()
+        latest = self.advance(previous)
+        self.verify(2, new_witness_key=new_key)
+        self.verify(transition=(previous, latest))
+        updated = self.verify(new_witness_key=new_key).stdout
+        self.assertNotEqual(prior.splitlines()[-1], updated.splitlines()[-1])
+        self.assertEqual(updated, witness_key_preview_output(self.current(), self.map_current(), latest,
+                                                           b'w' * 32, b'n' * 32))
 
 
 for _name in vars(manager_tests.ManagerTests):
