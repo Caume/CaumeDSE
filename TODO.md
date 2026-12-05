@@ -1554,6 +1554,9 @@
   - Phase 69 adds `context-checkpoint-retain` to save one reviewed witness advance to the private retained token file. Authenticate the exact predecessor and successor, check the registry/catalog, and replace the file atomically under a custody directory lock. Retry the same transition after a lost acknowledgement. Advance to 2.69.0. Independently protected production custody, key rotation and wider migration acceptance remain open.
   - Phase 69 validation passed 25 checkpoint and copy tests plus the HTTPS floor-2 lifecycle in the current-provider DEBUG build. Six ASAN/UBSAN tests passed with leak detection, including the offline floor-2 lifecycle. The version, OpenAPI and workflow validators passed.
 
+  - Phase 70 adds read-only `context-witness-key-preview`. Verify the current registry, catalog and retained witness token, then bind the current and proposed witness key IDs to that exact checkpoint in an authenticated rotation digest. Exercise the preview after floor-2 revocation. Advance to 2.70.0. Applying rotation, independently protected production custody and wider migration acceptance remain open.
+  - Phase 70 validation passed 27 checkpoint and copy tests plus the offline floor-2 lifecycle in the current-provider DEBUG build. Seven checkpoint tests passed with ASAN/UBSAN and leak detection in the provider-disabled build. The version, OpenAPI and workflow validators passed.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.

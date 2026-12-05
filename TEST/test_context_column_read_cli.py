@@ -16,7 +16,7 @@ import herradura_registry_contract as registry_contract
 import test_context_column_released_read as released
 from test_context_column import PAYLOAD
 from test_context_manager import token
-from test_context_owner import checkpoint_args
+from test_context_owner import checkpoint_args, witness_key_preview_output
 from test_context_frame import PASSWORD
 
 
@@ -1052,10 +1052,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         old_witness = self.private('pre-revocation-witness/witness.sqlite', previous_pair[1])
         self.private('pre-revocation-witness/witness.initialized', b'')
 
-        def checkpoint(registry_directory, witness_directory, *, transition=None):
+        def checkpoint(registry_directory, witness_directory, **options):
             return self.invoke(checkpoint_args(registry_directory, witness_directory, self.anchor.deployment,
                                                self.anchor.organization, self.registry_key, self.witness_key, retained,
-                                               transition=transition))
+                                               **options))
 
         stale = checkpoint(self.authority, self.witness)
         self.assertEqual((stale.returncode, stale.stdout), (2, b''), stale.stderr)
@@ -1068,6 +1068,12 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         expected = (f'state=checkpoint-verified\nregistry={registry}\ncatalog={catalog}\n'
                     f'witness-token={acknowledged}\n').encode()
         self.assertEqual((current.returncode, current.stdout, current.stderr), (0, expected, b''))
+        new_key = self.private('post-revocation-witness.key', (b'n' * 32).hex().encode() + b'\n')
+        preview = checkpoint(self.authority, self.witness, new_witness_key=new_key)
+        expected = witness_key_preview_output(registry, catalog, acknowledged, b'w' * 32, b'n' * 32)
+        self.assertEqual((preview.returncode, preview.stdout, preview.stderr), (0, expected, b''))
+        refused = checkpoint(restored_registry, restored_witness, new_witness_key=new_key)
+        self.assertEqual((refused.returncode, refused.stdout), (2, b''), refused.stderr)
         denied = checkpoint(restored_registry, restored_witness)
         self.assertEqual((denied.returncode, denied.stdout), (2, b''), denied.stderr)
         self.assertEqual((old_registry.read_bytes(), old_witness.read_bytes()), previous_pair)

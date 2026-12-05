@@ -5250,3 +5250,41 @@ write can leave a `.cdse-token-*` staging file. Once custody writers are
 stopped, check the retained token and remove any abandoned staging file.
 Protection against restoring an older copy of the custody directory itself
 still depends on the independent storage and recovery policy.
+
+## Preview a witness key rotation (#147 phase 70)
+
+Keep authority writers stopped and use the current verified registry,
+catalog and witness checkpoint. Put the proposed 32-byte witness key in a
+private mode-`0600` file owned by the operator in a mode-`0700` directory
+outside both authority backups. Use independently generated random bytes,
+encoded as 64 lowercase hexadecimal digits with an optional trailing
+newline. The proposed key must differ from both current authority keys.
+
+```bash
+caumedse-admin context-witness-key-preview \
+    --registry-directory "$registry_directory" --witness-directory "$witness_directory" \
+    --deployment "$deployment" --organization "$organization" \
+    --registry-key-file "$registry_key_file" --witness-key-file "$witness_key_file" \
+    --retained-witness-token-file "$retained_token_file" \
+    --new-witness-key-file "$new_witness_key_file"
+```
+
+On success the command reports `state=witness-key-rotation-preview`, the
+verified authority tokens, `current-key-id`, `new-key-id`, and
+`rotation-digest`. It authenticates the registry/catalog pair and the
+current witness, then checks that the retained token and proposed key still
+match. A stale checkpoint returns 2. Invalid or unavailable inputs return 1.
+Keep the reviewed preview with the independently retained checkpoint.
+
+Each key ID is HMAC-SHA-256 under that witness key over the NUL-terminated
+ASCII domain `CDSE-HKX-WITNESS-KEY-ID-v1`. The rotation digest is HMAC-SHA-256
+under the current witness key over the NUL-terminated ASCII domain
+`CDSE-HKX-WITNESS-KEY-ROTATION-v1`, the 16-byte deployment ID, the 16-byte
+organization ID, the 40-byte retained witness token, and the two 32-byte
+key IDs in current-then-proposed order. Use binary values in this order.
+The witness token starts with its unsigned eight-byte big-endian revision,
+followed by its 32-byte digest that binds the registry and catalog anchors.
+
+The preview is read-only. Keep the current witness key configured for readers.
+Applying the transition and durably protecting the current key ID are future
+rotation steps.

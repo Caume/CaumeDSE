@@ -289,6 +289,36 @@ done:
     pthread_mutex_unlock(&witness->mutex); return(result);
 }
 
+int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
+    const unsigned char newKey[32], cmeContextWitnessKeyRotation *preview)
+{
+    static const unsigned char keyIdDomain[]="CDSE-HKX-WITNESS-KEY-ID-v1";
+    static const unsigned char rotationDomain[]="CDSE-HKX-WITNESS-KEY-ROTATION-v1";
+    cmeContextWitnessState state={0};
+    cmeContextWitnessKeyRotation candidate={0};
+    unsigned char body[sizeof(rotationDomain)+32+40+64];
+    size_t offset=sizeof(rotationDomain);
+    unsigned int written;
+
+    if (!preview) return(1);
+    memset(preview,0,sizeof(*preview));
+    if (!witness || !retained || !retained->revision || !newKey || !CRYPTO_memcmp(witness->key,newKey,32) ||
+        cmeContextWitnessFetch(witness,&state)) return(1);
+    if (retained->revision!=state.anchor.revision || CRYPTO_memcmp(retained->digest,state.anchor.digest,32)) return(2);
+    if (!HMAC(EVP_sha256(),witness->key,32,keyIdDomain,sizeof(keyIdDomain),candidate.currentKeyId,&written) || written!=32 ||
+        !HMAC(EVP_sha256(),newKey,32,keyIdDomain,sizeof(keyIdDomain),candidate.newKeyId,&written) || written!=32) return(1);
+    memcpy(body,rotationDomain,offset);
+    memcpy(body+offset,witness->deployment,16); offset+=16;
+    memcpy(body+offset,witness->organization,16); offset+=16;
+    cmeWitnessNumber(retained->revision,body+offset); offset+=8;
+    memcpy(body+offset,retained->digest,32); offset+=32;
+    memcpy(body+offset,candidate.currentKeyId,32); offset+=32;
+    memcpy(body+offset,candidate.newKeyId,32);
+    if (!HMAC(EVP_sha256(),witness->key,32,body,sizeof(body),candidate.digest,&written) || written!=32) return(1);
+    *preview=candidate;
+    return(0);
+}
+
 int cmeContextWitnessCheck(cmeContextWitness *witness, const cmeContextAnchor *registry,
                            const cmeContextMapAnchor *catalog)
 {

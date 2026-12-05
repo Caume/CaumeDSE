@@ -38,6 +38,14 @@ int cmeContextWitnessOpenReadOnly(const char *directory, const unsigned char key
 /* Protect directory from rename; finish concurrent operations before close. */
 void cmeContextWitnessClose(cmeContextWitness **witness);
 int cmeContextWitnessFetch(cmeContextWitness *witness, cmeContextWitnessState *state);
+typedef struct
+{
+    unsigned char currentKeyId[32],newKeyId[32],digest[32];
+} cmeContextWitnessKeyRotation;
+/* Read-only preview. Caller verifies the manager pair and obtains the retained
+   token independently. 0 preview, 2 stale token, 1 invalid/unavailable. */
+int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
+    const unsigned char newKey[32], cmeContextWitnessKeyRotation *preview);
 /* 0 exact current pair, 2 mismatch, 1 invalid/unavailable. No lease. */
 int cmeContextWitnessCheck(cmeContextWitness *witness, const cmeContextAnchor *registry,
                            const cmeContextMapAnchor *catalog);
