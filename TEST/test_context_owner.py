@@ -26,12 +26,14 @@ PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fix
 
 
 def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained, *,
-                    transition=None, new_witness_key=None, stage=None, witness_key_id_file=None):
+                    transition=None, new_witness_key=None, stage=None, witness_key_id_file=None, retain_key_id=False):
     command = 'context-checkpoint-retain' if transition else 'context-checkpoint-verify'
     if new_witness_key is not None:
         command = 'context-witness-key-preview'
     if stage is not None:
         command = 'context-witness-key-stage'
+    if retain_key_id:
+        command = 'context-witness-key-retain'
     args = [ADMIN, command, '--registry-directory', str(registry),
             '--witness-directory', str(witness), '--deployment', deployment, '--organization', organization,
             '--registry-key-file', str(registry_key), '--witness-key-file', str(witness_key),
@@ -389,12 +391,77 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         rotated = dict(witness=destination, witness_key=candidate)
         self.verify(2, **rotated, **options)
 
-        replacement = self.private('next-key-id', next_id)
-        os.replace(replacement, pin)
+        usage = subprocess.check_output([ADMIN, '--help'], timeout=30)
+        self.assertIn(b'context-witness-key-retain --help', usage)
+        usage = subprocess.check_output([ADMIN, 'context-witness-key-retain', '--help'], timeout=30)
+        self.assertIn(b'--retained-witness-key-id-file FILE\n', usage)
+        retained = dict(new_witness_key=candidate, stage=(destination, digest), retain_key_id=True, **options)
+        expected = preview.replace(b'state=witness-key-rotation-preview', b'state=witness-key-id-retained', 1)
+        guarded = (self.authority / 'registry.sqlite', self.witness / 'witness.sqlite', self.retained,
+                   self.registry_key, self.witness_key, candidate, destination / 'witness.sqlite',
+                   destination / 'witness.initialized')
+        before = [(path.stat().st_ino, path.read_bytes()) for path in guarded]
+        fd = os.open(pin.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.verify(1, **retained)
+            self.assertEqual(pin.read_bytes(), original_id + b'\n')
+        finally:
+            os.close(fd)
+        previous_inode = pin.stat().st_ino
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = subprocess.run(self.checkpoint_command(**retained), stdout=sink,
+                                      stderr=subprocess.PIPE, timeout=30)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+            self.assertEqual(pin.read_bytes(), next_id + b'\n')
+        else:
+            self.assertEqual(self.verify(**retained).stdout, expected)
+        installed = pin.stat()
+        self.assertNotEqual(installed.st_ino, previous_inode)
+        self.assertEqual(installed.st_mode & 0o7777, 0o600)
+        self.assertEqual(self.verify(**retained).stdout, expected)
+        self.assertEqual((pin.stat().st_ino, pin.read_bytes()), (installed.st_ino, next_id + b'\n'))
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in guarded], before)
+        self.assertFalse(list(pin.parent.glob('.cdse-token-*')))
         self.assertEqual(self.verify(**rotated, **options).stdout, current)
         self.verify(2, **options)
         self.verify(2, new_witness_key=candidate, **options)
         self.assertEqual(self.verify(**rotated).stdout, current)
+
+    def test_witness_key_retention_requires_approved_stage_and_current_pin(self):
+        original_id = witness_key_id(b'w' * 32).hex().encode()
+        pin = self.private('retained-key-id', original_id)
+        candidate = self.private('next-witness.key', (b'n' * 32).hex().encode())
+        preview = self.verify(new_witness_key=candidate, witness_key_id_file=pin).stdout
+        digest = preview.decode().splitlines()[-1].removeprefix('rotation-digest=')
+        destination = self.root / 'rotated'
+        stage = dict(new_witness_key=candidate, stage=(destination, digest))
+        self.verify(1, retain_key_id=True, **stage)
+        self.verify(1, retain_key_id=True, witness_key_id_file=pin, **stage)
+        self.assertFalse(destination.exists())
+        self.verify(witness_key_id_file=pin, **stage)
+        self.verify(2, retain_key_id=True, witness_key_id_file=pin, new_witness_key=candidate,
+                    stage=(destination, '00' * 32))
+        journal = self.private('rotated/witness.sqlite-journal', b'fixture journal')
+        self.verify(1, retain_key_id=True, witness_key_id_file=pin, **stage)
+        self.assertEqual(journal.read_bytes(), b'fixture journal')
+        journal.unlink()
+        for path in (self.witness_key, candidate, self.retained, self.root / 'missing-key-id'):
+            self.verify(1, retain_key_id=True, witness_key_id_file=path, **stage)
+        self.assertEqual(pin.read_bytes(), original_id)
+
+        later_id = witness_key_id(b'x' * 32).hex().encode()
+        pin.write_bytes(later_id)
+        self.verify(2, retain_key_id=True, witness_key_id_file=pin, **stage)
+        self.assertEqual(pin.read_bytes(), later_id)
+
+        pin.write_bytes(original_id)
+        previous = self.retained.read_text().strip()
+        latest = self.advance(previous)
+        self.verify(transition=(previous, latest), witness_key_id_file=pin)
+        self.verify(2, retain_key_id=True, witness_key_id_file=pin, **stage)
+        self.assertEqual(pin.read_bytes(), original_id)
 
     def test_checkpoint_key_id_pin_refuses_unsafe_or_invalid_files(self):
         contents = witness_key_id(b'w' * 32).hex().encode()

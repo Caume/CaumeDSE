@@ -51,10 +51,11 @@ typedef struct
 int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
     const unsigned char newKey[32], cmeContextWitnessKeyRotation *preview);
 /* OFFLINE. Require the independently approved preview and current manager pins.
-   Publish a new private directory or confirm an exact retry. Leaves the source
-   and token unchanged. Return 0 staged, 2 checkpoint conflict, 1 invalid/unavailable. */
+   Publish a new private directory or confirm an exact retry. With verifyOnly,
+   require an existing exact directory. Leaves the source and token unchanged.
+   Return 0 exact stage, 2 checkpoint conflict, 1 invalid/unavailable. */
 int cmeContextWitnessStageKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
-    const unsigned char newKey[32], const unsigned char approvedDigest[32], const char *destination);
+    const unsigned char newKey[32], const unsigned char approvedDigest[32], const char *destination, int verifyOnly);
 /* 0 exact current pair, 2 mismatch, 1 invalid/unavailable. No lease. */
 int cmeContextWitnessCheck(cmeContextWitness *witness, const cmeContextAnchor *registry,
                            const cmeContextMapAnchor *catalog);

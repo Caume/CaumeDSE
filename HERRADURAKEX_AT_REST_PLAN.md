@@ -5345,7 +5345,8 @@ current ID available to the verifier and HTTPS reader as exactly 64 lowercase
 hexadecimal digits with an optional trailing newline. The file must be a
 canonical, single-link mode-`0600` file under a canonical mode-`0700` parent,
 both owned by the service account and outside both authority directories.
-Publish replacements atomically from the operator's custody process.
+Publish replacements atomically from the operator's custody process or use
+[key-ID retention](#retain-the-approved-witness-key-id-147-phase-73).
 
 Verify the cutover configuration before starting readers.
 
@@ -5373,3 +5374,39 @@ and its key are refused while the independently retained ID identifies the
 new key. Protection against rolling back the ID file itself depends on the
 independent custody and recovery process. The operator controls when the
 current key ID advances and when to restart the readers.
+
+## Retain the approved witness key ID (#147 phase 73)
+
+Keep readers, authority writers, and other custody writers stopped. Start
+with the existing independently retained key-ID file and the exact staged
+witness from phase 71. Supply the original witness directory and key, the
+proposed key, and the independently approved rotation digest.
+
+```bash
+caumedse-admin context-witness-key-retain \
+    --registry-directory "$registry_directory" --witness-directory "$witness_directory" \
+    --deployment "$deployment" --organization "$organization" \
+    --registry-key-file "$registry_key_file" --witness-key-file "$witness_key_file" \
+    --retained-witness-token-file "$retained_token_file" \
+    --retained-witness-key-id-file "$retained_key_id_file" \
+    --new-witness-key-file "$new_witness_key_file" \
+    --approved-rotation-digest "$rotation_digest" --staging-directory "$staging_directory"
+```
+
+The command locks the private custody directory and verifies the approved
+transition against the current registry, witness token, and already-staged
+witness. When the file contains the approved predecessor ID, it atomically
+replaces it with `new-key-id` and synchronizes the directory. When the file
+already contains that exact successor, it synchronizes the existing file
+and confirms the same result. The two witnesses, registry, and retained
+token remain read-only. The command changes the key-ID file for the
+operator's subsequent reader cutover.
+
+Exit 0 reports `state=witness-key-id-retained` with the original preview
+fields. Exit 2 indicates an approval, checkpoint, or key-ID conflict.
+Exit 1 covers invalid input, contention, or an I/O error. Retry with the
+same inputs after an interrupted response. Retain the original key,
+directory, and approval until you have confirmed the result. Follow the
+phase-72 verification and reader configuration steps with the staged
+witness key. Protect the custody directory and its recovery history
+independently of the authority backups.

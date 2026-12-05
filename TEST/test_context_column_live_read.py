@@ -337,7 +337,9 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
                         CDSE_V2_READ_WITNESS_KEY_ID_FILE=str(pin))
         with self.server(**settings) as port:
             accepted(port)
-            os.replace(self.private('next-key.id', next_id + b'\n'), pin)
+            retained_result = checkpoint(new_witness_key=new_key, stage=(rotated, approval), retain_key_id=True)
+            self.assertEqual(retained_result.returncode, 0, retained_result.stderr)
+            self.assertEqual(pin.read_bytes(), next_id + b'\n')
             self.assert_refused(self.request(port), (503,))
 
         rejected = checkpoint()

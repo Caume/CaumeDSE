@@ -1563,6 +1563,9 @@
   - Phase 72 adds a separately retained witness key-ID file to the checkpoint commands and HTTPS reader. Document the guarded cutover to the staged witness and require configured pins to match before returning data. Advance to 2.72.0. Automated independent custody and broader migration acceptance remain open.
   - Phase 72 validation passed 31 checkpoint and copy tests and all 10 live-reader tests in the current-provider DEBUG build. Twelve ASAN/UBSAN tests passed with leak detection, including live key cutover. The version, OpenAPI and workflow validators passed.
 
+  - Phase 73 adds `context-witness-key-retain` to atomically replace an existing custody file with the approved staged key ID. Confirm the current checkpoint and staged witness before advancing the pin. Confirm exact retries after lost output. Advance to 2.73.0. Rollback-resistant custody deployment and broader migration acceptance remain open.
+  - Phase 73 validation passed 32 checkpoint and copy tests and two HTTPS lifecycle tests in the current-provider DEBUG build. Twelve ASAN/UBSAN tests passed with leak detection in the provider-disabled build. The version, OpenAPI and workflow validators passed.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.
