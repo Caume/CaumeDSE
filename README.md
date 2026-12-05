@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.73.0
+# Caume Data Security Engine (CaumeDSE) version 2.74.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -738,10 +738,8 @@ partId
 
     Prefixes: match (_) and update (*).
 
-    *FUNCTIONALITY NOT YET IMPLEMENTED*: This attribute may specify the
-    type of storage to allow CaumeDSE to connect and use remote storage
-    in the future.  Right now, only regular file storage available
-    through standard input and output functions is supported.
+    Use `local` for regular filesystem storage. The opt-in
+    `https-archive` type enables [read-only HTTPS archives](#read-only-https-archive-storage).
 
 #### `accessPath`
 
@@ -749,10 +747,8 @@ partId
 
     Prefixes: match (_) and update (*).
 
-    *FUNCTIONALITY NOT YET IMPLEMENTED*: This attribute may specify an
-    access identifier to allow CaumeDSE to connect and use remote
-    storage in the future.  Right now, only regular file storage
-    available through standard input and output functions is supported.
+    For local storage this is a filesystem directory. For `https-archive`
+    it must match the exact HTTPS object prefix in the server configuration.
 
 #### `accessUser`
 
@@ -760,10 +756,8 @@ partId
 
     Prefixes: match (_) and update (*).
 
-    *FUNCTIONALITY NOT YET IMPLEMENTED*: This attribute may specify the
-    user identifier to allow CaumeDSE to connect and use remote storage
-    in the future.  Right now, only regular file storage available
-    through standard input and output functions is supported.
+    This field stores metadata. The HTTPS archive provider uses the
+    server's TLS configuration for upstream authentication.
 
 #### `accessPassword`
 
@@ -771,10 +765,45 @@ partId
 
     Prefixes: match (_) and update (*).
 
-    *FUNCTIONALITY NOT YET IMPLEMENTED*: This attribute may specify
-    access credentials to allow CaumeDSE to connect and use remote
-    storage in the future.  Right now, only regular file storage
-    available through standard input and output functions is supported.
+    This field stores metadata. Keep upstream credentials in the
+    server's TLS configuration.
+
+#### Read-only HTTPS archive storage
+
+Build with `./configure --enable-HTTPS-STORAGE` and libcurl 7.85 or newer
+with TLS and asynchronous DNS support. The default build uses the existing
+local provider. The archive profile serves `GET` and `HEAD` for
+`/organizations/{organization}/storage/{storage}/documentTypes/file.raw/documents/{document}/content`.
+It requires the normal client certificate, organization key, and content
+permissions. Supply `userId`, `orgId`, and `orgKey` as for local reads.
+
+Register a dedicated local storage and upload the single-part raw documents
+while it is local. Copy each encrypted part to the HTTPS origin under its
+existing hexadecimal filename. Retain the protected document registrations
+in the local ResourcesDB. After verifying the copy, change the storage type
+to `https-archive` and set `accessPath` to the exact HTTPS prefix, including
+its final `/`. The archive scope is read-only and supports one part per document.
+
+| Server setting | Purpose |
+|---|---|
+| `CDSE_HTTPS_STORAGE_ORG` | Exact permitted organization resource ID |
+| `CDSE_HTTPS_STORAGE_ID` | Exact permitted storage ID within that organization |
+| `CDSE_HTTPS_STORAGE_BASE_URL` | Trusted HTTPS prefix for the encrypted parts |
+| `CDSE_HTTPS_STORAGE_CA_FILE` | Optional PEM CA bundle for the origin. The system trust store is used by default. |
+| `CDSE_HTTPS_STORAGE_CLIENT_CERT`, `CDSE_HTTPS_STORAGE_CLIENT_KEY` | Optional paired PEM paths for origin mutual TLS. Keep the key private. |
+
+Only the server-configured origin and scope can perform upstream reads.
+The client verifies both the certificate chain and hostname, disables proxies
+and redirects, and bounds each read to 16 KiB and five seconds. The engine
+matches one protected registration in the requested scope and verifies the
+encrypted part's MAC before decrypting it. GET uses the private response
+directory and HEAD checks integrity without creating a plaintext file.
+An unavailable or invalid backend read returns `503` without content.
+[libcurl TLS verification](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYHOST.html)
+
+Run the DEBUG archive regression from a build directory with
+`python3 /path/to/source/TEST/test_https_archive.py`. Set
+`CDSE_TEST_HTTPS_ARCHIVE=disabled` to verify refusal with a default build.
 
 #### `_get`
 

@@ -55,6 +55,9 @@ FILE *cmeStorageFileOpen (const char *filePath, const char *mode);
 int cmeStorageFileClose (FILE *fp);
 // Function wrapper for Cloud storage services or standard filesystem that removes a file.
 int cmeStorageFileRemove (const char *filePath);
+/* Transfer an archived encrypted part from the configured HTTPS origin. */
+void cmeHTTPSStorageInit(void);
+int cmeHTTPSStorageReadPart(const char *base, const char *name, char *bytes, size_t capacity, int *length);
 // Import to memory rows from a CVS file
 int cmeCSVFileRowsToMemTable (const char *fName, char ***elements, int *numCols,
                          int *processedRows, int hasColNames, int rowStart, int rowEnd);

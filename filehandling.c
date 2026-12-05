@@ -46,6 +46,95 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 #define _GNU_SOURCE
 #endif
 #include "common.h"
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+#include <curl/curl.h>
+#include <signal.h>
+
+typedef struct
+{
+    char *bytes;
+    size_t capacity,used;
+} cmeHTTPSStorageBuffer;
+
+static pthread_once_t cmeHTTPSStorageOnce=PTHREAD_ONCE_INIT;
+static int cmeHTTPSStorageReady;
+
+static void cmeHTTPSStorageSetup(void)
+{
+    const curl_version_info_data *version;
+    /* Keep TLS peer disconnects as transfer errors in the server process. */
+    if (signal(SIGPIPE,SIG_IGN)==SIG_ERR || curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK) return;
+    version=curl_version_info(CURLVERSION_NOW);
+    cmeHTTPSStorageReady=version && version->version_num>=0x075500 &&
+        (version->features&CURL_VERSION_SSL) && (version->features&CURL_VERSION_ASYNCHDNS);
+}
+
+static size_t cmeHTTPSStorageReceive(char *bytes, size_t size, size_t count, void *context)
+{
+    cmeHTTPSStorageBuffer *buffer=context;
+    if (size!=1 || count>buffer->capacity-buffer->used) return(0);
+    memcpy(buffer->bytes+buffer->used,bytes,count);
+    buffer->used+=count;
+    return(count);
+}
+#endif
+
+void cmeHTTPSStorageInit(void)
+{
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+    if (getenv("CDSE_HTTPS_STORAGE_BASE_URL")) pthread_once(&cmeHTTPSStorageOnce,cmeHTTPSStorageSetup);
+#endif
+}
+
+int cmeHTTPSStorageReadPart(const char *base, const char *name, char *bytes, size_t capacity, int *length)
+{
+    *length=0;
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+    const char *ca=getenv("CDSE_HTTPS_STORAGE_CA_FILE");
+    const char *certificate=getenv("CDSE_HTTPS_STORAGE_CLIENT_CERT");
+    const char *key=getenv("CDSE_HTTPS_STORAGE_CLIENT_KEY");
+    cmeHTTPSStorageBuffer buffer={bytes,capacity,0};
+    char url[2304];
+    CURL *request=NULL;
+    long status=0;
+    int result=1;
+
+    if (!cmeHTTPSStorageReady || !base || strncmp(base,"https://",8) || !base[8] || base[8]=='/' || strlen(base)>2048 ||
+        base[strlen(base)-1]!='/' || strpbrk(base,"@?#\\ \t\r\n") || !name ||
+        !*name || strlen(name)>128 || strspn(name,"0123456789abcdefABCDEF")!=strlen(name) ||
+        !capacity || capacity>INT_MAX || (ca && !*ca) || ((certificate!=NULL)!=(key!=NULL)) ||
+        (certificate && (!*certificate || !*key)) ||
+        snprintf(url,sizeof(url),"%s%s",base,name)>=(int)sizeof(url)) return(1);
+    request=curl_easy_init();
+    if (!request) return(1);
+    if (curl_easy_setopt(request,CURLOPT_URL,url)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_PROTOCOLS_STR,"https")!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_DISALLOW_USERNAME_IN_URL,1L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_FOLLOWLOCATION,0L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_PROXY,"")!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_NOSIGNAL,1L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_CONNECTTIMEOUT_MS,2000L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_TIMEOUT_MS,5000L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_SSL_VERIFYPEER,1L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_SSL_VERIFYHOST,2L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)capacity)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_WRITEFUNCTION,cmeHTTPSStorageReceive)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_WRITEDATA,&buffer)!=CURLE_OK ||
+        (ca && curl_easy_setopt(request,CURLOPT_CAINFO,ca)!=CURLE_OK) ||
+        (certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,certificate)!=CURLE_OK ||
+                         curl_easy_setopt(request,CURLOPT_SSLKEY,key)!=CURLE_OK)) ||
+        curl_easy_perform(request)!=CURLE_OK ||
+        curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK || status!=200 || !buffer.used) goto done;
+    *length=(int)buffer.used;
+    result=0;
+done:
+    curl_easy_cleanup(request);
+    return(result);
+#else
+    (void)base; (void)name; (void)bytes; (void)capacity;
+    return(1);
+#endif
+}
 
 int cmeDirectoryExists (const char *dirPath)
 {
