@@ -5288,3 +5288,42 @@ followed by its 32-byte digest that binds the registry and catalog anchors.
 The preview is read-only. Keep the current witness key configured for readers.
 Applying the transition and durably protecting the current key ID are future
 rotation steps.
+
+## Stage an approved witness key rotation (#147 phase 71)
+
+Keep authority writers stopped. Use the same inputs as the key preview,
+the independently retained rotation digest, and a new directory name under
+a private mode-`0700` parent. Keep the staging directory separate from both
+authority directories and the key and token files.
+
+```bash
+caumedse-admin context-witness-key-stage \
+    --registry-directory "$registry_directory" --witness-directory "$witness_directory" \
+    --deployment "$deployment" --organization "$organization" \
+    --registry-key-file "$registry_key_file" --witness-key-file "$witness_key_file" \
+    --retained-witness-token-file "$retained_token_file" \
+    --new-witness-key-file "$new_witness_key_file" \
+    --approved-rotation-digest "$rotation_digest" --staging-directory "$staging_directory"
+```
+
+The command verifies the exact approved checkpoint and creates a complete
+witness database and initialization marker. The new database authenticates
+under the proposed key and preserves the witness revision, predecessor token,
+and registry/catalog anchors. The retained witness token therefore stays
+valid for the staged copy. Verify it independently with
+`context-checkpoint-verify`, passing the staging directory and the proposed
+witness key file alongside the original registry and retained token.
+
+The command locks the destination parent and uses a Linux atomic no-replace
+rename to publish the complete private directory. Exit 0 reports
+`state=witness-key-rotation-staged` and the approved preview fields. Exit 2
+indicates an approval or checkpoint conflict. Exit 1 covers invalid input,
+contention, or an I/O error. Retry with the same inputs after interrupted
+reporting. An existing directory is accepted only if it contains the exact
+authenticated checkpoint under the proposed key. An interruption can leave
+a private `.cdse-witness-*` directory under the staging parent. Inspect it
+after stopping staging writers, then remove the abandoned directory.
+
+Keep readers configured with the active witness directory and key. This step
+prepares a verified candidate for a later cutover that independently retains
+the current key ID and protects recovery from old-key replay.

@@ -196,18 +196,23 @@ int cmeOfflineAbsent(const cmeOfflineArtifact *artifact)
     return(cmeOfflineSidecars(artifact));
 }
 
-int cmeOfflineCreate(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)
+int cmeOfflineRenameNoReplace(int source, const char *name, int destination, const char *next)
 {
 #if defined(__linux__) && defined(SYS_renameat2)
+    return(syscall(SYS_renameat2,source,name,destination,next,1U)!=0);
+#else
+    (void)source; (void)name; (void)destination; (void)next; return(1);
+#endif
+}
+
+int cmeOfflineCreate(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)
+{
     if (active->parent.st_dev!=staged->status.st_dev || cmeOfflineAbsent(active) || cmeOfflineVerify(staged) ||
-        syscall(SYS_renameat2,staged->directory,staged->name,active->directory,active->name,1U)) return(1);
+        cmeOfflineRenameNoReplace(staged->directory,staged->name,active->directory,active->name)) return(1);
 #ifdef CDSE_CONTEXT_MANAGER_TESTING
     if (getenv("CDSE_CONTEXT_OFFLINE_CRASH") && !strcmp(getenv("CDSE_CONTEXT_OFFLINE_CRASH"),"after-copy-create")) _exit(86);
 #endif
     return(cmeOfflineSync(active,staged));
-#else
-    (void)active; (void)staged; return(1);
-#endif
 }
 
 int cmeOfflineDecodeHex(const char *value, unsigned char *bytes, size_t length)

@@ -1,6 +1,8 @@
 #include "common.h"
 #include "context_offline.h"
 #include "context_witness.h"
+#include <dirent.h>
+#include <sys/file.h>
 
 struct cmeContextWitness
 {
@@ -184,10 +186,9 @@ void cmeContextWitnessClose(cmeContextWitness **witness)
     free(*witness); *witness=NULL;
 }
 
-static int cmeWitnessOpen(const char *directory, int create, int readOnly, const unsigned char key[32],
-                          const unsigned char deployment[16], const unsigned char organization[16],
-                          const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog,
-                          cmeContextWitness **witness)
+static int cmeWitnessOpen(const char *directory, int readOnly, const unsigned char key[32],
+                         const unsigned char deployment[16], const unsigned char organization[16],
+                         const cmeWitnessRecord *initial, cmeContextWitness **witness)
 {
     cmeContextWitness *candidate=NULL;
     cmeWitnessRecord record={0};
@@ -195,9 +196,9 @@ static int cmeWitnessOpen(const char *directory, int create, int readOnly, const
     struct stat parent,opened,file;
     sqlite3_stmt *stmt=NULL;
     unsigned int i,dep=0,org=0;
-    int result=1,fd=-1;
+    int result=1,fd=-1,create=initial!=NULL;
     if (witness) *witness=NULL;
-    if (!witness || !directory || !key || !deployment || !organization || (create!=0 && create!=1) ||
+    if (!witness || !directory || !key || !deployment || !organization ||
         !realpath(directory,canonical) || strcmp(directory,canonical) || lstat(directory,&parent) || !S_ISDIR(parent.st_mode) ||
         parent.st_uid!=geteuid() || (parent.st_mode&07777)!=0700 ||
         snprintf(path,sizeof(path),"%s/witness.sqlite",directory)>=(int)sizeof(path)) return(1);
@@ -212,7 +213,7 @@ static int cmeWitnessOpen(const char *directory, int create, int readOnly, const
     if (create)
     {
         unsigned char pins[113];
-        if (cmeWitnessPair(candidate,registry,catalog,pins)) goto done;
+        if (cmeWitnessPair(candidate,&initial->state.registry,&initial->state.catalog,pins)) goto done;
         if (!fstatat(candidate->directory,"witness.sqlite",&file,AT_SYMLINK_NOFOLLOW) || errno!=ENOENT) goto done;
         fd=openat(candidate->directory,"witness.initialized",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_NONBLOCK,0600);
         if (fd<0 || fsync(fd)) goto done;
@@ -245,7 +246,7 @@ static int cmeWitnessOpen(const char *directory, int create, int readOnly, const
             "registry BLOB NOT NULL CHECK(length(registry)=73),catalog BLOB NOT NULL CHECK(length(catalog)=40),"
             "previous BLOB NOT NULL CHECK(length(previous)=40),tag BLOB NOT NULL CHECK(length(tag)=32));",
             NULL,NULL,NULL)!=SQLITE_OK) goto done;
-        record.state.anchor.revision=1; record.state.registry=*registry; record.state.catalog=*catalog;
+        record=*initial;
         if (cmeWitnessStore(candidate,&record)) goto done;
         cmeWitnessCheckpoint("after-write");
         if (sqlite3_exec(candidate->db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK || fsync(candidate->directory)) goto done;
@@ -265,28 +266,39 @@ int cmeContextWitnessOpen(const char *directory, int create, const unsigned char
     const unsigned char deployment[16], const unsigned char organization[16],
     const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog, cmeContextWitness **witness)
 {
-    return(cmeWitnessOpen(directory,create,0,key,deployment,organization,registry,catalog,witness));
+    cmeWitnessRecord initial={0};
+    if (!create) return(cmeWitnessOpen(directory,0,key,deployment,organization,NULL,witness));
+    if (witness) *witness=NULL;
+    if (create!=1 || !registry || !catalog) return(1);
+    initial.state.anchor.revision=1; initial.state.registry=*registry; initial.state.catalog=*catalog;
+    return(cmeWitnessOpen(directory,0,key,deployment,organization,&initial,witness));
 }
 
 int cmeContextWitnessOpenReadOnly(const char *directory, const unsigned char key[32],
     const unsigned char deployment[16], const unsigned char organization[16], cmeContextWitness **witness)
 {
-    return(cmeWitnessOpen(directory,0,1,key,deployment,organization,NULL,NULL,witness));
+    return(cmeWitnessOpen(directory,1,key,deployment,organization,NULL,witness));
+}
+
+static int cmeWitnessFetchRecord(cmeContextWitness *witness, cmeWitnessRecord *record)
+{
+    int result=1;
+    pthread_mutex_lock(&witness->mutex);
+    if (sqlite3_exec(witness->db,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK || cmeWitnessLoad(witness,record) ||
+        sqlite3_exec(witness->db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) goto done;
+    result=0;
+done:
+    if (!sqlite3_get_autocommit(witness->db)) sqlite3_exec(witness->db,"ROLLBACK",NULL,NULL,NULL);
+    pthread_mutex_unlock(&witness->mutex); return(result);
 }
 
 int cmeContextWitnessFetch(cmeContextWitness *witness, cmeContextWitnessState *state)
 {
     cmeWitnessRecord record={0};
-    int result=1;
     if (state) memset(state,0,sizeof(*state));
-    if (!witness || !state) return(1);
-    pthread_mutex_lock(&witness->mutex);
-    if (sqlite3_exec(witness->db,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK || cmeWitnessLoad(witness,&record) ||
-        sqlite3_exec(witness->db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) goto done;
-    *state=record.state; result=0;
-done:
-    if (!sqlite3_get_autocommit(witness->db)) sqlite3_exec(witness->db,"ROLLBACK",NULL,NULL,NULL);
-    pthread_mutex_unlock(&witness->mutex); return(result);
+    if (!witness || !state || cmeWitnessFetchRecord(witness,&record)) return(1);
+    *state=record.state;
+    return(0);
 }
 
 int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
@@ -317,6 +329,114 @@ int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeCon
     if (!HMAC(EVP_sha256(),witness->key,32,body,sizeof(body),candidate.digest,&written) || written!=32) return(1);
     *preview=candidate;
     return(0);
+}
+
+static int cmeWitnessStagedContents(int directory)
+{
+    struct dirent *entry;
+    DIR *files;
+    int fd=openat(directory,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),result=1;
+    if (fd<0) return(1);
+    files=fdopendir(fd);
+    if (!files) { close(fd); return(1); }
+    do
+    {
+        errno=0;
+        entry=readdir(files);
+        if (!entry) { result=errno!=0; break; }
+    } while (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,"..") ||
+             !strcmp(entry->d_name,"witness.sqlite") || !strcmp(entry->d_name,"witness.initialized"));
+    closedir(files);
+    return(result);
+}
+
+static int cmeWitnessVerifyStage(const char *directory, const struct stat *identity, cmeContextWitness *source,
+    const unsigned char key[32], const cmeContextWitnessAnchor *retained)
+{
+    cmeContextWitness *copy=NULL;
+    cmeContextWitnessState state={0};
+    cmeOfflineArtifact file={.file=-1,.directory=-1};
+    char path[PATH_MAX];
+    int result=1;
+
+    if (snprintf(path,sizeof(path),"%s/witness.sqlite",directory)>=(int)sizeof(path) ||
+        cmeOfflineOpenReadOnly(path,cmeOfflineMaxBytes,&file) ||
+        file.parent.st_dev!=identity->st_dev || file.parent.st_ino!=identity->st_ino ||
+        cmeContextWitnessOpenReadOnly(directory,key,source->deployment,source->organization,&copy) ||
+        cmeContextWitnessFetch(copy,&state)) goto done;
+    if (retained->revision!=state.anchor.revision || CRYPTO_memcmp(retained->digest,state.anchor.digest,32))
+    { result=2; goto done; }
+    if (cmeWitnessStagedContents(file.directory) || cmeOfflineVerifyParent(path,&file) || cmeOfflineVerify(&file) ||
+        fsync(file.file) || fsync(file.directory)) goto done;
+    result=0;
+done:
+    cmeContextWitnessClose(&copy);
+    cmeOfflineClose(&file);
+    return(result);
+}
+
+int cmeContextWitnessStageKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
+    const unsigned char newKey[32], const unsigned char approvedDigest[32], const char *destination)
+{
+    cmeContextWitnessKeyRotation preview={0};
+    cmeWitnessRecord record={0};
+    cmeContextWitness *copy=NULL;
+    cmeOfflineArtifact parent={.file=-1,.directory=-1};
+    struct stat temp,entry;
+    char directory[PATH_MAX];
+    const char *slash,*name=NULL;
+    int result=1,fd=-1,length,published=0;
+
+    if (!approvedDigest || !destination) return(1);
+    result=cmeContextWitnessPreviewKeyRotation(witness,retained,newKey,&preview);
+    if (result) return(result);
+    if (CRYPTO_memcmp(approvedDigest,preview.digest,sizeof(preview.digest))) return(2);
+    if (cmeWitnessFetchRecord(witness,&record)) return(1);
+    if (retained->revision!=record.state.anchor.revision ||
+        CRYPTO_memcmp(retained->digest,record.state.anchor.digest,32)) return(2);
+    result=1;
+    if (cmeOfflineOpen(destination,0,&parent) || flock(parent.directory,LOCK_EX|LOCK_NB) ||
+        cmeOfflineVerifyParent(destination,&parent)) goto done;
+    if (!fstatat(parent.directory,parent.name,&entry,AT_SYMLINK_NOFOLLOW))
+    {
+        if (!S_ISDIR(entry.st_mode)) goto done;
+        result=cmeWitnessVerifyStage(destination,&entry,witness,newKey,retained);
+        if (!result) result=(cmeOfflineVerifyParent(destination,&parent) || fsync(parent.directory));
+        goto done;
+    }
+    if (errno!=ENOENT) goto done;
+    slash=strrchr(destination,'/');
+    length=snprintf(directory,sizeof(directory),"%.*s/.cdse-witness-XXXXXX",(int)(slash-destination),destination);
+    if (length<0 || (size_t)length+sizeof("/witness.sqlite")>sizeof(directory) || !mkdtemp(directory)) goto done;
+    name=strrchr(directory,'/')+1;
+    fd=openat(parent.directory,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0 || fstat(fd,&temp) || fchmod(fd,0700) ||
+        cmeWitnessOpen(directory,0,newKey,witness->deployment,witness->organization,&record,&copy)) goto done;
+    cmeContextWitnessClose(&copy);
+    result=cmeWitnessVerifyStage(directory,&temp,witness,newKey,retained);
+    if (result) goto done;
+    result=1;
+    if (cmeOfflineVerifyParent(destination,&parent) || fstatat(parent.directory,name,&entry,AT_SYMLINK_NOFOLLOW) ||
+        entry.st_dev!=temp.st_dev || entry.st_ino!=temp.st_ino ||
+        cmeOfflineRenameNoReplace(parent.directory,name,parent.directory,parent.name)) goto done;
+    published=1;
+    result=(fsync(parent.directory)!=0);
+done:
+    cmeContextWitnessClose(&copy);
+    if (fd>=0)
+    {
+        if (!published)
+        {
+            unlinkat(fd,"witness.sqlite-journal",0);
+            unlinkat(fd,"witness.sqlite",0);
+            unlinkat(fd,"witness.initialized",0);
+            if (!fstat(fd,&temp) && !fstatat(parent.directory,name,&entry,AT_SYMLINK_NOFOLLOW) &&
+                entry.st_dev==temp.st_dev && entry.st_ino==temp.st_ino) unlinkat(parent.directory,name,AT_REMOVEDIR);
+        }
+        close(fd);
+    }
+    cmeOfflineClose(&parent);
+    return(result);
 }
 
 int cmeContextWitnessCheck(cmeContextWitness *witness, const cmeContextAnchor *registry,

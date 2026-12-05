@@ -26,10 +26,12 @@ PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fix
 
 
 def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained, *,
-                    transition=None, new_witness_key=None):
+                    transition=None, new_witness_key=None, stage=None):
     command = 'context-checkpoint-retain' if transition else 'context-checkpoint-verify'
     if new_witness_key is not None:
         command = 'context-witness-key-preview'
+    if stage is not None:
+        command = 'context-witness-key-stage'
     args = [ADMIN, command, '--registry-directory', str(registry),
             '--witness-directory', str(witness), '--deployment', deployment, '--organization', organization,
             '--registry-key-file', str(registry_key), '--witness-key-file', str(witness_key),
@@ -38,6 +40,8 @@ def checkpoint_args(registry, witness, deployment, organization, registry_key, w
         args += ['--previous-witness-token', transition[0], '--approved-witness-token', transition[1]]
     if new_witness_key is not None:
         args += ['--new-witness-key-file', str(new_witness_key)]
+    if stage is not None:
+        args += ['--staging-directory', str(stage[0]), '--approved-rotation-digest', stage[1]]
     return args
 
 
@@ -277,6 +281,94 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         self.assertNotEqual(prior.splitlines()[-1], updated.splitlines()[-1])
         self.assertEqual(updated, witness_key_preview_output(self.current(), self.map_current(), latest,
                                                            b'w' * 32, b'n' * 32))
+
+    def test_witness_key_stage_preserves_history_and_recovers_after_lost_output(self):
+        usage = subprocess.check_output([ADMIN, '--help'], timeout=30)
+        self.assertIn(b'context-witness-key-stage --help', usage)
+        usage = subprocess.check_output([ADMIN, 'context-witness-key-stage', '--help'], timeout=30)
+        self.assertIn(b'--approved-rotation-digest', usage)
+
+        previous = self.retained.read_text().strip()
+        latest = self.advance(previous)
+        self.verify(transition=(previous, latest))
+        candidate = self.private('next-witness.key', (b'n' * 32).hex().encode() + b'\n')
+        preview = self.verify(new_witness_key=candidate).stdout
+        digest = preview.decode().splitlines()[-1].removeprefix('rotation-digest=')
+        destination = self.root / 'rotated'
+        options = dict(new_witness_key=candidate, stage=(destination, digest))
+        source = self.witness / 'witness.sqlite'
+        paths = (self.authority / 'registry.sqlite', source, self.witness / 'witness.initialized',
+                 self.retained, self.registry_key, self.witness_key, candidate)
+        before = [(path.stat().st_ino, path.read_bytes()) for path in paths]
+
+        fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.verify(1, **options)
+            self.assertFalse(destination.exists())
+        finally:
+            os.close(fd)
+
+        expected = preview.replace(b'state=witness-key-rotation-preview', b'state=witness-key-rotation-staged', 1)
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = subprocess.run(self.checkpoint_command(**options), stdout=sink, stderr=subprocess.PIPE, timeout=30)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        else:
+            self.assertEqual(self.verify(**options).stdout, expected)
+        self.assertEqual({path.name for path in destination.iterdir()}, {'witness.sqlite', 'witness.initialized'})
+        self.assertEqual(destination.stat().st_mode & 0o7777, 0o700)
+        copied = destination / source.name
+        staged = [(path.stat().st_ino, path.read_bytes()) for path in sorted(destination.iterdir())]
+        for _ in range(2):
+            self.assertEqual(self.verify(**options).stdout, expected)
+            self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in sorted(destination.iterdir())], staged)
+        with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(copied)) as rotated:
+            row = original.execute('SELECT * FROM witness_current').fetchone()
+            successor = rotated.execute('SELECT * FROM witness_current').fetchone()
+        self.assertEqual(row[:-1], successor[:-1])
+        self.assertEqual(row[-2].hex(), previous)
+        self.assertNotEqual(row[-1], successor[-1])
+        self.assertEqual(self.verify(witness=destination, witness_key=candidate).stdout, self.verify().stdout)
+        self.verify(1, witness=destination)
+        self.verify(1, witness_key=candidate)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in paths], before)
+        self.assertFalse(list(self.root.glob('.cdse-witness-*')))
+
+    def test_witness_key_stage_refuses_unapproved_or_occupied_destinations(self):
+        candidate = self.private('next-witness.key', (b'n' * 32).hex().encode())
+        alternate = self.private('alternate-witness.key', (b'a' * 32).hex().encode())
+        digest = self.verify(new_witness_key=candidate).stdout.decode().splitlines()[-1].split('=')[1]
+        destination = self.root / 'rotated'
+        self.verify(2, new_witness_key=candidate, stage=(destination, '00' * 32))
+        self.verify(2, new_witness_key=alternate, stage=(destination, digest))
+        self.verify(1, stage=(destination, digest))
+        self.assertFalse(destination.exists())
+        self.verify(1, new_witness_key=candidate, stage=(self.witness / 'inside', digest))
+        self.assertFalse((self.witness / 'inside').exists())
+        occupied = self.root / 'occupied'
+        occupied.mkdir(mode=0o700)
+        alias = self.root / 'alias'
+        alias.symlink_to(occupied, target_is_directory=True)
+        for path in (occupied, alias):
+            self.verify(1, new_witness_key=candidate, stage=(path, digest))
+            self.assertEqual(list(occupied.iterdir()), [])
+
+        self.verify(new_witness_key=candidate, stage=(destination, digest))
+        extra = self.private('rotated/unrelated', b'preserve')
+        self.verify(1, new_witness_key=candidate, stage=(destination, digest))
+        self.assertEqual(extra.read_bytes(), b'preserve')
+        extra.unlink()
+        copied = destination / 'witness.sqlite'
+        before = (copied.stat().st_ino, copied.read_bytes())
+        previous = self.retained.read_text().strip()
+        latest = self.advance(previous)
+        self.verify(2, new_witness_key=candidate, stage=(destination, digest))
+        self.verify(transition=(previous, latest))
+        current = self.verify(new_witness_key=candidate).stdout.decode().splitlines()[-1].split('=')[1]
+        self.verify(2, new_witness_key=candidate, stage=(destination, current))
+        self.assertEqual((copied.stat().st_ino, copied.read_bytes()), before)
+        self.assertFalse(list(self.root.glob('.cdse-witness-*')))
 
 
 for _name in vars(manager_tests.ManagerTests):
