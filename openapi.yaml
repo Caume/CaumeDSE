@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.74.0
+  version: 2.75.0
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -936,7 +936,7 @@ paths:
     get:
       tags: [Document content]
       summary: Return reconstructed document content.
-      description: An opt-in HTTPS archive can serve an authorized single-part file.raw document under its configured storage scope.
+      description: An opt-in HTTPS archive reconstructs authorized file.raw documents of up to 256 parts within their configured storage scope.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
@@ -949,11 +949,11 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "503":
-          description: The configured archive or its authenticated part is unavailable.
+          description: The archive is unavailable or the complete protected document could not be verified within its limits.
     head:
       tags: [Document content]
       summary: Check whether reconstructed document content is available.
-      description: HTTPS archive storage checks the protected part before reporting availability.
+      description: HTTPS archive storage checks every protected part before reporting availability without creating a plaintext file.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
@@ -962,7 +962,7 @@ paths:
         "200":
           $ref: "#/components/responses/HeaderOnly"
         "503":
-          description: The configured archive or its authenticated part is unavailable.
+          description: The archive is unavailable or the complete protected document could not be verified within its limits.
     options:
       tags: [Document content]
       summary: Return supported methods for content.
