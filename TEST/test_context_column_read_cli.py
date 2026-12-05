@@ -1052,9 +1052,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         old_witness = self.private('pre-revocation-witness/witness.sqlite', previous_pair[1])
         self.private('pre-revocation-witness/witness.initialized', b'')
 
-        def checkpoint(registry_directory, witness_directory, **options):
+        def checkpoint(registry_directory, witness_directory, *, witness_key=None, **options):
             return self.invoke(checkpoint_args(registry_directory, witness_directory, self.anchor.deployment,
-                                               self.anchor.organization, self.registry_key, self.witness_key, retained,
+                                               self.anchor.organization, self.registry_key, witness_key or self.witness_key, retained,
                                                **options))
 
         stale = checkpoint(self.authority, self.witness)
@@ -1072,6 +1072,13 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         preview = checkpoint(self.authority, self.witness, new_witness_key=new_key)
         expected = witness_key_preview_output(registry, catalog, acknowledged, b'w' * 32, b'n' * 32)
         self.assertEqual((preview.returncode, preview.stdout, preview.stderr), (0, expected, b''))
+        destination = self.root / 'post-revocation-rotated-witness'
+        digest = expected.splitlines()[-1].decode().removeprefix('rotation-digest=')
+        staged = checkpoint(self.authority, self.witness, new_witness_key=new_key, stage=(destination, digest))
+        expected = expected.replace(b'state=witness-key-rotation-preview', b'state=witness-key-rotation-staged', 1)
+        self.assertEqual((staged.returncode, staged.stdout, staged.stderr), (0, expected, b''))
+        rotated = checkpoint(self.authority, destination, witness_key=new_key)
+        self.assertEqual((rotated.returncode, rotated.stdout, rotated.stderr), (0, current.stdout, b''))
         refused = checkpoint(restored_registry, restored_witness, new_witness_key=new_key)
         self.assertEqual((refused.returncode, refused.stdout), (2, b''), refused.stderr)
         denied = checkpoint(restored_registry, restored_witness)

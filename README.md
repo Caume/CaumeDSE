@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.70.0
+# Caume Data Security Engine (CaumeDSE) version 2.71.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -2979,6 +2979,8 @@ Use [checkpoint retention](HERRADURAKEX_AT_REST_PLAN.md#retain-an-approved-witne
 to save an approved witness advance atomically in the retained token file.
 Use the [witness key preview](HERRADURAKEX_AT_REST_PLAN.md#preview-a-witness-key-rotation-147-phase-70)
 to review a proposed key against the current checkpoint before rotation.
+Use [witness key staging](HERRADURAKEX_AT_REST_PLAN.md#stage-an-approved-witness-key-rotation-147-phase-71)
+to prepare a separately verifiable witness under the approved key.
 Its optional [schema-2 candidate check](HERRADURAKEX_AT_REST_PLAN.md#legacy-copy-candidate-preflight-147-phase-19)
 verifies complete selected ColumnFile cell coverage and a distinct byte-exact
 legacy candidate under current plan/witness approval. It publishes nothing and

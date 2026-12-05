@@ -28,6 +28,7 @@ int cmeOfflineReplace(const char *path, cmeOfflineArtifact *active, const void *
 /* Linux atomic no-replace install into an approved absent sibling name. */
 int cmeOfflineCreate(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
 int cmeOfflineAbsent(const cmeOfflineArtifact *artifact);
+int cmeOfflineRenameNoReplace(int source, const char *name, int destination, const char *next);
 int cmeOfflineVerify(const cmeOfflineArtifact *artifact);
 int cmeOfflineVerifyParent(const char *path, const cmeOfflineArtifact *artifact);
 /* Check the main file while SQLite may hold its own rollback journal. */

@@ -3459,19 +3459,30 @@ static int cmeOwnerCheckpointSame(const cmeContextWitnessAnchor *left, const cme
 
 typedef enum
 {
-    cmeCheckpointVerify,
-    cmeCheckpointRetain,
-    cmeCheckpointKeyPreview
+    cmeCheckpointVerify=1,
+    cmeCheckpointRetain=2,
+    cmeCheckpointKeyPreview=4,
+    cmeCheckpointKeyStage=8,
+    cmeCheckpointAll=15
 } cmeOwnerCheckpointAction;
 
 static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction action)
 {
     enum { registryDir,witnessDir,deploymentId,organizationId,registryKey,witnessKey,tokenFile,
-        previousToken,approvedToken,newWitnessKey,optionCount };
-    static const char *const names[optionCount]={
-        "--registry-directory","--witness-directory","--deployment","--organization",
-        "--registry-key-file","--witness-key-file","--retained-witness-token-file",
-        "--previous-witness-token","--approved-witness-token","--new-witness-key-file"
+        previousToken,approvedToken,newWitnessKey,rotationDigest,stagingDir,optionCount };
+    static const struct { const char *name; unsigned int actions; } options[optionCount]={
+        [registryDir]={"--registry-directory",cmeCheckpointAll},
+        [witnessDir]={"--witness-directory",cmeCheckpointAll},
+        [deploymentId]={"--deployment",cmeCheckpointAll},
+        [organizationId]={"--organization",cmeCheckpointAll},
+        [registryKey]={"--registry-key-file",cmeCheckpointAll},
+        [witnessKey]={"--witness-key-file",cmeCheckpointAll},
+        [tokenFile]={"--retained-witness-token-file",cmeCheckpointAll},
+        [previousToken]={"--previous-witness-token",cmeCheckpointRetain},
+        [approvedToken]={"--approved-witness-token",cmeCheckpointRetain},
+        [newWitnessKey]={"--new-witness-key-file",cmeCheckpointKeyPreview|cmeCheckpointKeyStage},
+        [rotationDigest]={"--approved-rotation-digest",cmeCheckpointKeyStage},
+        [stagingDir]={"--staging-directory",cmeCheckpointKeyStage}
     };
     static const char *const databases[]={"registry.sqlite","witness.sqlite"};
     const char *values[optionCount]={0};
@@ -3479,7 +3490,7 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     cmeOfflineArtifact custody={.file=-1,.directory=-1},token={.file=-1,.directory=-1};
     char paths[2][PATH_MAX];
     unsigned char keys[2][32]={{0}},deployment[16],organization[16],registry[73];
-    unsigned char candidateKey[32]={0},recheckedKey[32]={0};
+    unsigned char candidateKey[32]={0},recheckedKey[32]={0},approvedRotation[32];
     cmeContextManager *manager=NULL;
     cmeContextWitness *witness=NULL;
     cmeContextWitnessState state={0};
@@ -3487,7 +3498,8 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     cmeContextWitnessAnchor expected={0},current={0},previous={0},approved={0};
     cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
     size_t i,j;
-    int retain=action==cmeCheckpointRetain,keyPreview=action==cmeCheckpointKeyPreview;
+    int retain=action==cmeCheckpointRetain,keyStage=action==cmeCheckpointKeyStage;
+    int keyRotation=(action&(cmeCheckpointKeyPreview|cmeCheckpointKeyStage))!=0;
     int result=1;
 
     if (argc==3 && !strcmp(argv[2],"--help"))
@@ -3498,7 +3510,10 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
         if (retain)
             puts("  --previous-witness-token HEX80 --approved-witness-token HEX80\n"
                  "Retain one independently approved witness advance. Stop readers and authority writers first.");
-        else if (keyPreview)
+        else if (keyStage)
+            puts("  --new-witness-key-file FILE --approved-rotation-digest HEX64 --staging-directory DIRECTORY\n"
+                 "Stage the reviewed witness key transition in a separate directory. Stop authority writers first.");
+        else if (keyRotation)
             puts("  --new-witness-key-file FILE\n"
                  "Preview an exact current witness key transition read-only. Stop authority writers first.");
         else
@@ -3510,23 +3525,27 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     }
     for (i=2;i<(size_t)argc;i++)
     {
-        for (j=0;j<optionCount;j++) if (!strcmp(argv[i],names[j])) break;
-        if (j==optionCount || (j>=previousToken && (j==newWitnessKey ? !keyPreview : !retain)) ||
+        for (j=0;j<optionCount;j++) if (!strcmp(argv[i],options[j].name)) break;
+        if (j==optionCount || !(options[j].actions&action) ||
             values[j] || ++i>=(size_t)argc || !*argv[i]) goto done;
         values[j]=argv[i];
     }
-    for (j=0;j<previousToken;j++) if (!values[j]) goto done;
-    if ((retain && (!values[previousToken] || !values[approvedToken])) || (keyPreview && !values[newWitnessKey])) goto done;
+    for (j=0;j<optionCount;j++) if ((options[j].actions&action) && !values[j]) goto done;
     if (!cmeOwnerOutside(values[registryDir],values[witnessDir]) ||
         !cmeOwnerOutside(values[witnessDir],values[registryDir]) ||
         cmeOfflineDecodeHex(values[deploymentId],deployment,sizeof(deployment)) ||
         cmeOfflineDecodeHex(values[organizationId],organization,sizeof(organization)) ||
         cmeOfflineReadKey(values[registryKey],keys[0]) || cmeOfflineReadKey(values[witnessKey],keys[1]) ||
         !CRYPTO_memcmp(keys[0],keys[1],32) || signal(SIGPIPE,SIG_IGN)==SIG_ERR) goto done;
-    if (keyPreview && (!cmeOwnerOutside(values[registryDir],values[newWitnessKey]) ||
+    if (keyRotation && (!cmeOwnerOutside(values[registryDir],values[newWitnessKey]) ||
         !cmeOwnerOutside(values[witnessDir],values[newWitnessKey]) ||
         cmeOfflineReadKey(values[newWitnessKey],candidateKey) || !CRYPTO_memcmp(keys[0],candidateKey,32) ||
         !CRYPTO_memcmp(keys[1],candidateKey,32))) goto done;
+    if (keyStage && (cmeOfflineDecodeHex(values[rotationDigest],approvedRotation,sizeof(approvedRotation)) ||
+        !cmeOwnerOutside(values[registryDir],values[stagingDir]) || !cmeOwnerOutside(values[stagingDir],values[registryDir]) ||
+        !cmeOwnerOutside(values[witnessDir],values[stagingDir]) || !cmeOwnerOutside(values[stagingDir],values[witnessDir]) ||
+        !cmeOwnerOutside(values[stagingDir],values[tokenFile]) || !cmeOwnerOutside(values[stagingDir],values[newWitnessKey]) ||
+        !cmeOwnerOutside(values[stagingDir],values[registryKey]) || !cmeOwnerOutside(values[stagingDir],values[witnessKey]))) goto done;
     if (retain && (cmeContextWitnessDecodeToken(values[previousToken],&previous) ||
         cmeContextWitnessDecodeToken(values[approvedToken],&approved))) goto done;
     if (retain && (previous.revision==UINT64_MAX || approved.revision!=previous.revision+1))
@@ -3551,7 +3570,7 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     if (result) goto done;
     if (recovery!=(retain ? cmeWitnessRecoveryAlreadyAdvanced : cmeWitnessRecoveryCurrent) ||
         !cmeOwnerCheckpointSame(&approved,&current)) { result=2; goto done; }
-    if (keyPreview)
+    if (keyRotation)
     {
         result=cmeContextWitnessPreviewKeyRotation(witness,&approved,candidateKey,&rotation);
         if (result) goto done;
@@ -3561,10 +3580,15 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
         if (cmeOfflineVerifyParent(paths[j],&files[j]) || cmeOfflineVerify(&files[j])) goto done;
     if (cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&current)) goto done;
     if (!cmeOwnerCheckpointSame(&expected,&current)) { result=2; goto done; }
-    if (keyPreview)
+    if (keyRotation)
     {
         if (cmeOfflineReadKey(values[newWitnessKey],recheckedKey)) goto done;
         if (CRYPTO_memcmp(candidateKey,recheckedKey,32)) { result=2; goto done; }
+    }
+    if (keyStage)
+    {
+        result=cmeContextWitnessStageKeyRotation(witness,&approved,candidateKey,approvedRotation,values[stagingDir]);
+        if (result) goto done;
     }
     if (retain)
     {
@@ -3582,12 +3606,12 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     }
 
     cmeCopyOwnerRegistry(&state.registry,registry);
-    printf("state=%s\nregistry=",keyPreview ? "witness-key-rotation-preview" :
-        (retain ? "checkpoint-retained" : "checkpoint-verified"));
+    printf("state=%s\nregistry=",keyStage ? "witness-key-rotation-staged" :
+        (keyRotation ? "witness-key-rotation-preview" : (retain ? "checkpoint-retained" : "checkpoint-verified")));
     cmeOwnerPrint(registry,sizeof(registry)); putchar('\n');
     cmeColumnOwnerAnchor("catalog=",state.catalog.revision,state.catalog.digest);
     cmeColumnOwnerAnchor("witness-token=",approved.revision,approved.digest);
-    if (keyPreview)
+    if (keyRotation)
     {
         printf("current-key-id="); cmeOwnerPrint(rotation.currentKeyId,sizeof(rotation.currentKeyId)); putchar('\n');
         printf("new-key-id="); cmeOwnerPrint(rotation.newKeyId,sizeof(rotation.newKeyId)); putchar('\n');
@@ -3617,6 +3641,7 @@ int cmeContextOwnerMain(int argc, char **argv)
     if (argc>1 && !strcmp(argv[1],"context-checkpoint-verify")) return(cmeOwnerCheckpoint(argc,argv,cmeCheckpointVerify));
     if (argc>1 && !strcmp(argv[1],"context-checkpoint-retain")) return(cmeOwnerCheckpoint(argc,argv,cmeCheckpointRetain));
     if (argc>1 && !strcmp(argv[1],"context-witness-key-preview")) return(cmeOwnerCheckpoint(argc,argv,cmeCheckpointKeyPreview));
+    if (argc>1 && !strcmp(argv[1],"context-witness-key-stage")) return(cmeOwnerCheckpoint(argc,argv,cmeCheckpointKeyStage));
     cmeOwnerApproval approval={0};
     cmeContextManager *manager=NULL;
     cmeContextMap *source=NULL;
