@@ -777,12 +777,12 @@ local provider. The archive profile serves `GET` and `HEAD` for
 It requires the normal client certificate, organization key, and content
 permissions. Supply `userId`, `orgId`, and `orgKey` as for local reads.
 
-Register a dedicated local storage and upload the single-part raw documents
+Register a dedicated local storage and upload the RAW documents
 while it is local. Copy each encrypted part to the HTTPS origin under its
 existing hexadecimal filename. Retain the protected document registrations
 in the local ResourcesDB. After verifying the copy, change the storage type
 to `https-archive` and set `accessPath` to the exact HTTPS prefix, including
-its final `/`. The archive scope is read-only and supports one part per document.
+its final `/`. Archive storage is read-only.
 
 For a single archive scope, set the following environment variables.
 
@@ -816,12 +816,15 @@ after editing the file. An invalid manifest or mixed configuration disables
 archive reads. Each read uses only the scope matching the organization ID,
 storage ID, and the exact registered `accessPath`.
 
-The client verifies both the certificate chain and hostname, disables proxies
-and redirects, and bounds each read to 16 KiB and five seconds. The engine
-matches one protected registration in the requested scope and verifies the
-encrypted part's MAC before decrypting it. GET uses the private response
-directory and HEAD checks integrity without creating a plaintext file.
-An unavailable or invalid backend read returns `503` without content.
+The client verifies both the certificate chain and hostname and disables
+proxies and redirects. A document can contain up to 256 parts. Each part is
+limited to 16 KiB of ciphertext and five seconds, with a shared ten-second
+deadline for reconstruction. The engine validates the complete protected
+part inventory in the requested scope and verifies each part's MAC before
+decrypting it in order. GET stages at most 1,024,000 bytes in the private
+response directory and sends the file only after every part passes. HEAD
+checks every part without creating a plaintext file. Missing, duplicate,
+invalid, unavailable, or oversized parts cause `503` without document content.
 [libcurl TLS verification](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYHOST.html)
 
 Run the DEBUG archive regression from a build directory with

@@ -187,7 +187,13 @@ const cmeHTTPSStorageScope *cmeHTTPSStorageResolve(const char *organization, con
     return(NULL);
 }
 
-int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity, int *length)
+int cmeHTTPSStoragePartNameValid(const char *name)
+{
+    return(name && *name && strlen(name)<=128 && strspn(name,"0123456789abcdefABCDEF")==strlen(name));
+}
+
+int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity,
+                          long remainingMs, int *length)
 {
     *length=0;
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
@@ -195,10 +201,10 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
     char url[2304];
     CURL *request=NULL;
     long status=0;
+    long timeoutMs=remainingMs<5000L ? remainingMs : 5000L;
     int result=1;
 
-    if (!cmeHTTPSStorageReady || !scope || !name ||
-        !*name || strlen(name)>128 || strspn(name,"0123456789abcdefABCDEF")!=strlen(name) ||
+    if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name) ||
         !capacity || capacity>INT_MAX ||
         snprintf(url,sizeof(url),"%s%s",scope->base,name)>=(int)sizeof(url)) return(1);
     request=curl_easy_init();
@@ -210,7 +216,7 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
         curl_easy_setopt(request,CURLOPT_PROXY,"")!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_NOSIGNAL,1L)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_CONNECTTIMEOUT_MS,2000L)!=CURLE_OK ||
-        curl_easy_setopt(request,CURLOPT_TIMEOUT_MS,5000L)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_TIMEOUT_MS,timeoutMs)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_SSL_VERIFYPEER,1L)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_SSL_VERIFYHOST,2L)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)capacity)!=CURLE_OK ||
@@ -227,7 +233,7 @@ done:
     curl_easy_cleanup(request);
     return(result);
 #else
-    (void)scope; (void)name; (void)bytes; (void)capacity;
+    (void)scope; (void)name; (void)bytes; (void)capacity; (void)remainingMs;
     return(1);
 #endif
 }
@@ -1646,7 +1652,7 @@ int cmeRAWFileToSecureFile (const char *rawFileName, const char *userId,const ch
         cmeStrConstrAppend(&currentFilePartPath,"%s%s",storagePath,filePartNames[cont]);
         pFilePartStart=&(tmpMemDataBuffer[cont*cmeMaxRAWDataInPart]); //Point to beginning of file part.
 
-        if ((cont+1)==numParts) //If this is the last part.
+        if ((cont+1)==numParts && lastPartSize) //A short final part exists only when there is a remainder.
         {
             bufferLen=lastPartSize;
         }

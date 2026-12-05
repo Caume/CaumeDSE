@@ -49,6 +49,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/resource.h>
@@ -2650,17 +2651,79 @@ static int cmeWebServiceEnsureLogsTransactionsTable(sqlite3 *pDB)
     return(0);
 }
 
+enum { cmeHTTPSArchiveMaxParts=256, cmeHTTPSArchiveMaxPartBytes=16*1024, cmeHTTPSArchiveTimeoutMs=10000 };
+
+static int64_t cmeWebServiceHTTPSArchiveClockMs(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC,&now)) return(-1);
+    return((int64_t)now.tv_sec*1000+now.tv_nsec/1000000);
+}
+
+static int cmeWebServiceHTTPSArchiveInventory(char **rows, int ncols, int nrows, char ***parts)
+{
+    char expectedCount[12];
+    int i,j;
+
+    if (nrows<1 || nrows>cmeHTTPSArchiveMaxParts || ncols!=cmeIDDResourcesDBDocumentsNumCols) return(1);
+    snprintf(expectedCount,sizeof(expectedCount),"%d",nrows);
+    for (i=1;i<=nrows;i++)
+    {
+        char **row=rows+i*ncols;
+        const char *name=row[cmeIDDResourcesDBDocuments_columnFile],*salt=row[cmeIDDanydb_salt];
+        const char *tag=row[cmeIDDResourcesDBDocuments_partMAC],*id=row[cmeIDDResourcesDBDocuments_partId];
+        const char *total=row[cmeIDDResourcesDBDocuments_totalParts],*column=row[cmeIDDResourcesDBDocuments_columnId];
+        char *end;
+        long number;
+
+        if (!total || strcmp(total,expectedCount) || !column || strcmp(column,"1") ||
+            !salt || strlen(salt)!=cmeDefaultValueSaltCharLen || !cmeIsHexString(salt) ||
+            !tag || strlen(tag)!=64 || !cmeIsHexString(tag) || !cmeHTTPSStoragePartNameValid(name) ||
+            !id || *id<'1' || *id>'9') return(1);
+        number=strtol(id,&end,10);
+        if (*end || number<1 || number>nrows || parts[number-1]) return(1);
+        for (j=0;j<nrows;j++)
+            if (parts[j] && !strcmp(parts[j][cmeIDDResourcesDBDocuments_columnFile],name)) return(1);
+        parts[number-1]=row;
+    }
+    return(0);
+}
+
+static int cmeWebServiceHTTPSArchivePart(const cmeHTTPSStorageScope *scope, char **row, const char *orgKey,
+                                        long remainingMs, int last, FILE *output)
+{
+    char ciphertext[cmeHTTPSArchiveMaxPartBytes+1],*plaintext=NULL,*salt=row[cmeIDDanydb_salt];
+    unsigned char *mac=NULL;
+    int result=1,length,plainLength=0,macLength;
+
+    if (cmeHTTPSStorageReadPart(scope,row[cmeIDDResourcesDBDocuments_columnFile],ciphertext,sizeof(ciphertext)-1,
+                               remainingMs,&length) ||
+        cmeHMACByteString((const unsigned char *)ciphertext,&mac,length,&macLength,cmeDefaultHshAlg,&salt,orgKey) ||
+        !mac || macLength!=64 || CRYPTO_memcmp(mac,row[cmeIDDResourcesDBDocuments_partMAC],64)) goto done;
+    ciphertext[length]=0;
+    if (cmeUnprotectByteString(ciphertext,&plaintext,cmeDefaultEncAlg,&salt,orgKey,&plainLength,length) ||
+        !plaintext || plainLength<1 || plainLength>cmeMaxRAWDataInPart ||
+        (!last && plainLength!=cmeMaxRAWDataInPart)) goto done;
+    if (output && fwrite(plaintext,1,(size_t)plainLength,output)!=(size_t)plainLength) goto done;
+    result=0;
+done:
+    if (plaintext && plainLength>0) OPENSSL_cleanse(plaintext,(size_t)plainLength);
+    cmeFree(plaintext);
+    cmeFree(mac);
+    return(result);
+}
+
 static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHeaders, const char **elements,
     int count, const char **arguments, const char *method, const char *storagePath, const char *orgKey)
 {
     const cmeHTTPSStorageScope *scope;
     const char *columns[]={"orgResourceId","storageId","type","documentId"};
     const char *values[]={elements[1],elements[3],"file.raw",NULL};
-    char ciphertext[16385],dbPath[PATH_MAX],*plaintext=NULL,**rows=NULL,**row,*salt;
-    unsigned char *mac=NULL;
+    char dbPath[PATH_MAX],*staged=NULL,**rows=NULL,**parts[cmeHTTPSArchiveMaxParts]={0};
     sqlite3 *db=NULL;
     FILE *output=NULL;
-    int status=503,ncols=0,nrows=0,length,plainLength=0,macLength,i,used;
+    int64_t now,deadline;
+    int status=503,ncols=0,nrows=0,i,used;
 
     cmeWebServiceSetResponseHeader(responseHeaders,"Cache-Control","no-store");
     if (count!=9 || strcmp(elements[0],"organizations") || strcmp(elements[4],"documentTypes") || strcmp(elements[5],"file.raw") ||
@@ -2673,6 +2736,9 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
     if (cmeWebServiceV2Query(arguments)) return(400);
     scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
     if (!scope) return(503);
+    now=cmeWebServiceHTTPSArchiveClockMs();
+    if (now<0) return(503);
+    deadline=now+cmeHTTPSArchiveTimeoutMs;
     values[3]=elements[7];
     used=snprintf(dbPath,sizeof(dbPath),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
     if (used<0 || (size_t)used>=sizeof(dbPath) || cmeDBOpen(dbPath,&db)) goto done;
@@ -2683,41 +2749,38 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
         goto done;
     }
     if (!nrows) { status=404; goto done; }
-    if (nrows!=1 || ncols!=cmeIDDResourcesDBDocumentsNumCols) goto done;
-    row=rows+ncols;
-    salt=row[cmeIDDanydb_salt];
-    if (!salt || strlen(salt)!=cmeDefaultValueSaltCharLen || strspn(salt,"0123456789abcdefABCDEF")!=strlen(salt) ||
-        !row[cmeIDDResourcesDBDocuments_totalParts] || strcmp(row[cmeIDDResourcesDBDocuments_totalParts],"1") ||
-        !row[cmeIDDResourcesDBDocuments_partId] || strcmp(row[cmeIDDResourcesDBDocuments_partId],"1") ||
-        !row[cmeIDDResourcesDBDocuments_columnId] || strcmp(row[cmeIDDResourcesDBDocuments_columnId],"1") ||
-        !row[cmeIDDResourcesDBDocuments_partMAC] || strlen(row[cmeIDDResourcesDBDocuments_partMAC])!=64 ||
-        cmeHTTPSStorageReadPart(scope,row[cmeIDDResourcesDBDocuments_columnFile],ciphertext,sizeof(ciphertext)-1,&length) ||
-        cmeHMACByteString((const unsigned char *)ciphertext,&mac,length,&macLength,cmeDefaultHshAlg,&salt,orgKey) ||
-        !mac || macLength!=64 || CRYPTO_memcmp(mac,row[cmeIDDResourcesDBDocuments_partMAC],64)) goto done;
-    ciphertext[length]=0;
-    if (cmeUnprotectByteString(ciphertext,&plaintext,cmeDefaultEncAlg,&salt,orgKey,&plainLength,length) ||
-        plainLength<1 || plainLength>cmeMaxRAWDataInPart) goto done;
-    if (!strcmp(method,"GET"))
+    if (cmeWebServiceHTTPSArchiveInventory(rows,ncols,nrows,parts)) goto done;
+    if (!strcmp(method,"GET") && cmeCreateSecureTmpFileInDir(&staged,&output,cmeDefaultSecureTmpFilePath,"raw")) goto done;
+    for (i=0;i<nrows;i++)
     {
-        size_t written;
-        if (cmeCreateSecureTmpFileInDir(responseFilePath,&output,cmeDefaultSecureTmpFilePath,"raw")) goto done;
-        written=fwrite(plaintext,1,(size_t)plainLength,output);
+        now=cmeWebServiceHTTPSArchiveClockMs();
+        if (now<0 || now>=deadline ||
+            cmeWebServiceHTTPSArchivePart(scope,parts[i],orgKey,(long)(deadline-now),i==nrows-1,output)) goto done;
+    }
+    if (output)
+    {
         i=cmeStorageFileClose(output);
-        if (i || written!=(size_t)plainLength) goto done;
+        output=NULL;
+        if (i) goto done;
+    }
+    now=cmeWebServiceHTTPSArchiveClockMs();
+    if (now<0 || now>=deadline) goto done;
+    if (staged)
+    {
+        *responseFilePath=staged;
+        staged=NULL;
         cmeWebServiceSetResponseHeader(responseHeaders,"Content-Disposition","attachment");
     }
     cmeWebServiceSetResponseHeader(responseHeaders,"Content-Type","application/octet-stream");
     cmeWebServiceSetResponseHeader(responseHeaders,"Engine-results","1");
     status=200;
 done:
-    if (status!=200 && *responseFilePath)
+    if (output) cmeStorageFileClose(output);
+    if (staged)
     {
-        if (cmeFileOverwriteAndDelete(*responseFilePath)) unlink(*responseFilePath);
-        cmeFree(*responseFilePath);
+        if (cmeFileOverwriteAndDelete(staged)) unlink(staged);
+        cmeFree(staged);
     }
-    if (plaintext && plainLength>0) OPENSSL_cleanse(plaintext,(size_t)plainLength);
-    cmeFree(plaintext);
-    cmeFree(mac);
     if (rows)
     {
         for (i=0;i<ncols*(nrows+1);i++) cmeFree(rows[i]);

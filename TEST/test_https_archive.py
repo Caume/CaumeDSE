@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Exercise the optional archive through the DEBUG engine and a local TLS origin."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -35,6 +36,11 @@ class ArchiveOrigin(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
         self.server.client_certificates.append(self.connection.getpeercert(binary_form=True))
+        if self.server.observe:
+            self.server.observe()
+        delay = self.server.delays.get(self.path)
+        if delay:
+            time.sleep(delay)
         status, body, headers = self.server.responses.get(self.path, (404, b'', {}))
         self.send_response(status)
         for name, value in headers.items():
@@ -90,6 +96,8 @@ class HTTPSArchiveTests(unittest.TestCase):
             server.responses = {}
             server.requests = []
             server.client_certificates = []
+            server.observe = None
+            server.delays = {}
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -252,6 +260,113 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'GET', path)[0], 503)
             self.assertEqual(origin.requests, [])
 
+    def test_multipart_archive_reads_and_refusal(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        short_tail = b'A\0\x80\xff' * 1000 + b'B\x00\x96\xff' * 1000 + b'short\0\xfe'
+        exact_size = b'C\0\x81\xff' * 1000 + b'D\x00\x97\xff' * 1000
+        path = DOCUMENTS + '/multipart/content'
+        exact_path = DOCUMENTS + '/exact/content'
+        scratch = self.data / 'secureTmp'
+        with self.origin() as (origin, base), self.engine(base) as port:
+            self.storage(port, 'POST', 'local', self.local)
+            for document, plaintext in (('/multipart', short_tail), ('/exact', exact_size)):
+                status, _, _ = self.request(port, 'POST', DOCUMENTS + document,
+                                            {'*resourceInfo': 'archive fixture'}, file=plaintext)
+                self.assertEqual(status, 201, 'raw document registration failed')
+                self.assertEqual(self.request(port, 'GET', DOCUMENTS + document + '/content')[::2], (200, plaintext))
+                if document == '/multipart':
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                        (lookup,), = db.execute('SELECT DISTINCT documentIdLookup FROM documents').fetchall()
+            self.assertEqual(len(list(self.local.iterdir())), 5)
+            for payload in self.local.iterdir():
+                origin.responses['/objects/' + payload.name] = (200, payload.read_bytes(), {})
+            self.storage(port, 'PUT', 'https-archive', base)
+
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                # Reverse the catalog order without changing the protected part numbers.
+                with db:
+                    db.execute('UPDATE documents SET id=-id')
+                rows = db.execute('SELECT * FROM documents ORDER BY id DESC').fetchall()
+                self.assertEqual(len(rows), 5)
+                if not enabled:
+                    self.assertEqual(self.request(port, 'GET', path)[0], 503)
+                    self.assertEqual(self.request(port, 'HEAD', path)[0], 503)
+                    self.assertEqual(origin.requests, [])
+                    self.assertEqual(list(scratch.glob('raw.*')), [])
+                    return
+
+                self.assertEqual(self.request(port, 'GET', exact_path)[::2], (200, exact_size))
+                origin.requests.clear()
+                self.assertEqual(self.request(port, 'GET', path)[::2], (200, short_tail))
+                requested = origin.requests[:]
+                self.assertEqual(len(requested), 3)
+                self.assertEqual(len(set(requested)), 3)
+                origin.requests.clear()
+                cleanup_deadline = time.monotonic() + 2
+                while list(scratch.glob('raw.*')) and time.monotonic() < cleanup_deadline:
+                    time.sleep(0.01)
+                self.assertEqual(list(scratch.glob('raw.*')), [])
+                head_files = []
+                origin.observe = lambda: head_files.extend(scratch.glob('raw.*'))
+                self.assertEqual(self.request(port, 'HEAD', path)[::2], (200, b''))
+                self.assertEqual(origin.requests, requested)
+                self.assertEqual(head_files, [])
+                origin.observe = None
+
+                last = requested[-1]
+                valid = origin.responses[last]
+                for response in ((404, b'', {}), (200, b'bad final part', {})):
+                    origin.responses[last] = response
+                    for method in ('GET', 'HEAD'):
+                        with self.subTest(method=method, origin_status=response[0]):
+                            origin.requests.clear()
+                            status, _, body = self.request(port, method, path)
+                            self.assertEqual(status, 503)
+                            self.assertNotIn(short_tail[:4000], body)
+                            self.assertEqual(origin.requests, requested)
+                            self.assertEqual(list(scratch.glob('raw.*')), [])
+                origin.responses[last] = valid
+
+                # Each response fits the five-second part limit, but together they exceed ten seconds.
+                origin.delays = dict.fromkeys(requested, 3.8)
+                origin.requests.clear()
+                status, _, body = self.request(port, 'GET', path)
+                self.assertEqual(status, 503)
+                self.assertNotIn(short_tail[:4000], body)
+                self.assertEqual(origin.requests, requested)
+                self.assertEqual(list(scratch.glob('raw.*')), [])
+                origin.delays.clear()
+
+                part_rows = db.execute('SELECT * FROM documents WHERE documentIdLookup=?', (lookup,)).fetchall()
+                self.assertEqual(len(part_rows), 3)
+                target, removed = part_rows[0][0], part_rows[2][0]
+                replace_last = 'DELETE FROM documents WHERE id=?'
+                mutations = (
+                    ('missing part', replace_last, removed),
+                    ('invalid part number', 'UPDATE documents SET partId=resourceInfo WHERE id=?', target),
+                    ('out-of-range part number', 'UPDATE documents SET partId=lastModified WHERE id=?', target),
+                    ('inconsistent total', 'UPDATE documents SET totalParts=columnId WHERE id=?', target),
+                    ('duplicate part', replace_last, removed),
+                )
+                insert = 'INSERT INTO documents VALUES (' + ','.join('?' for _ in rows[0]) + ')'
+                duplicate = (1, *part_rows[0][1:])
+                for case, statement, target_id in mutations:
+                    with self.subTest(inventory=case):
+                        with db:
+                            db.execute(statement, (target_id,))
+                            if case == 'duplicate part':
+                                db.execute(insert, duplicate)
+                        try:
+                            origin.requests.clear()
+                            self.assertEqual(self.request(port, 'GET', path)[0], 503)
+                            self.assertEqual(origin.requests, [])
+                            self.assertEqual(list(scratch.glob('raw.*')), [])
+                        finally:
+                            with db:
+                                db.execute('DELETE FROM documents')
+                                db.executemany(insert, rows)
+                self.assertEqual(self.request(port, 'GET', path)[::2], (200, short_tail))
+
     def test_archive_read_and_refusal(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
         path = DOCUMENTS + '/archived/content'
@@ -265,11 +380,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                 sealed = payload.read_bytes()
                 key = '/objects/' + payload.name
                 self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
-                status, _, _ = self.request(port, 'POST', DOCUMENTS + '/multipart',
-                                            {'*resourceInfo': 'archive fixture'}, file=b'x' * 4501)
-                self.assertEqual(status, 201, 'multipart fixture registration failed')
                 self.storage(port, 'PUT', 'https-archive', base)
-                self.assertEqual(self.request(port, 'GET', DOCUMENTS + '/multipart/content')[0], 503)
                 self.assertEqual(self.request(port, 'GET', DOCUMENTS + '/absent/content')[0], 404)
                 self.assertEqual(self.request(port, 'DELETE', DOCUMENTS + '/archived')[0], 404)
                 self.assertEqual(self.request(port, 'DELETE', path)[0], 405)
