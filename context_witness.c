@@ -399,7 +399,7 @@ done:
 }
 
 int cmeContextWitnessStageKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
-    const unsigned char newKey[32], const unsigned char approvedDigest[32], const char *destination)
+    const unsigned char newKey[32], const unsigned char approvedDigest[32], const char *destination, int verifyOnly)
 {
     cmeContextWitnessKeyRotation preview={0};
     cmeWitnessRecord record={0};
@@ -418,7 +418,7 @@ int cmeContextWitnessStageKeyRotation(cmeContextWitness *witness, const cmeConte
     if (retained->revision!=record.state.anchor.revision ||
         CRYPTO_memcmp(retained->digest,record.state.anchor.digest,32)) return(2);
     result=1;
-    if (cmeOfflineOpen(destination,0,&parent) || flock(parent.directory,LOCK_EX|LOCK_NB) ||
+    if (cmeOfflineOpen(destination,0,&parent) || (!verifyOnly && flock(parent.directory,LOCK_EX|LOCK_NB)) ||
         cmeOfflineVerifyParent(destination,&parent)) goto done;
     if (!fstatat(parent.directory,parent.name,&entry,AT_SYMLINK_NOFOLLOW))
     {
@@ -427,7 +427,7 @@ int cmeContextWitnessStageKeyRotation(cmeContextWitness *witness, const cmeConte
         if (!result) result=(cmeOfflineVerifyParent(destination,&parent) || fsync(parent.directory));
         goto done;
     }
-    if (errno!=ENOENT) goto done;
+    if (verifyOnly || errno!=ENOENT) goto done;
     slash=strrchr(destination,'/');
     length=snprintf(directory,sizeof(directory),"%.*s/.cdse-witness-XXXXXX",(int)(slash-destination),destination);
     if (length<0 || (size_t)length+sizeof("/witness.sqlite")>sizeof(directory) || !mkdtemp(directory)) goto done;
