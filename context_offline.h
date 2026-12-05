@@ -23,6 +23,8 @@ int cmeOfflineOpenPayload(const char *path, cmeOfflineArtifact *artifact);
 void cmeOfflineClose(cmeOfflineArtifact *artifact);
 int cmeOfflineSync(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
 int cmeOfflineInstall(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
+/* Caller holds the private parent directory lock. Failure after rename can be retried. */
+int cmeOfflineReplace(const char *path, cmeOfflineArtifact *active, const void *bytes, size_t length);
 /* Linux atomic no-replace install into an approved absent sibling name. */
 int cmeOfflineCreate(cmeOfflineArtifact *active, cmeOfflineArtifact *staged);
 int cmeOfflineAbsent(const cmeOfflineArtifact *artifact);

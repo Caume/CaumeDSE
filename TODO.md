@@ -1551,6 +1551,9 @@
   - Phase 68 lets the witnessed HTTPS reader load the separately retained token file used by the restore check. Require exactly one token source, refuse files inside either authority directory, and reread the token before returning cell bytes. Exercise the private-file option through HTTPS and the floor-2 lifecycle. Advance to 2.68.0. Independent monotonic token custody, key rotation and wider migration acceptance remain open.
   - Phase 68 validation passed nine live-reader tests and three checkpoint tests in the current-provider DEBUG build. Five focused ASAN/UBSAN tests passed with leak detection. The version, OpenAPI and workflow validators passed.
 
+  - Phase 69 adds `context-checkpoint-retain` to save one reviewed witness advance to the private retained token file. Authenticate the exact predecessor and successor, check the registry/catalog, and replace the file atomically under a custody directory lock. Retry the same transition after a lost acknowledgement. Advance to 2.69.0. Independently protected production custody, key rotation and wider migration acceptance remain open.
+  - Phase 69 validation passed 25 checkpoint and copy tests plus the HTTPS floor-2 lifecycle in the current-provider DEBUG build. Six ASAN/UBSAN tests passed with leak detection, including the offline floor-2 lifecycle. The version, OpenAPI and workflow validators passed.
+
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.

@@ -7,6 +7,7 @@
 #include "context_witness.h"
 #include <dirent.h>
 #include <signal.h>
+#include <sys/file.h>
 
 typedef struct
 {
@@ -3451,80 +3452,118 @@ static void cmeOwnerRegisteredOutput(FILE *output, const char *action, const cme
     cmeOwnerWriteHex(output,catalog->digest,32); fputc('\n',output);
 }
 
-static int cmeOwnerCheckpointVerify(int argc, char **argv)
+static int cmeOwnerCheckpointSame(const cmeContextWitnessAnchor *left, const cmeContextWitnessAnchor *right)
 {
-    enum { registryDir,witnessDir,deploymentId,organizationId,registryKey,witnessKey,tokenFile,optionCount };
+    return(left->revision==right->revision && !CRYPTO_memcmp(left->digest,right->digest,sizeof(left->digest)));
+}
+
+static int cmeOwnerCheckpoint(int argc, char **argv, int retain)
+{
+    enum { registryDir,witnessDir,deploymentId,organizationId,registryKey,witnessKey,tokenFile,
+        previousToken,approvedToken,optionCount };
     static const char *const names[optionCount]={
         "--registry-directory","--witness-directory","--deployment","--organization",
-        "--registry-key-file","--witness-key-file","--retained-witness-token-file"
+        "--registry-key-file","--witness-key-file","--retained-witness-token-file",
+        "--previous-witness-token","--approved-witness-token"
     };
     static const char *const databases[]={"registry.sqlite","witness.sqlite"};
     const char *values[optionCount]={0};
     cmeOfflineArtifact files[2]={{.file=-1,.directory=-1},{.file=-1,.directory=-1}};
+    cmeOfflineArtifact custody={.file=-1,.directory=-1},token={.file=-1,.directory=-1};
     char paths[2][PATH_MAX];
     unsigned char keys[2][32]={{0}},deployment[16],organization[16],registry[73];
     cmeContextManager *manager=NULL;
     cmeContextWitness *witness=NULL;
     cmeContextWitnessState state={0};
-    cmeContextWitnessAnchor expected={0},current={0};
+    cmeContextWitnessAnchor expected={0},current={0},previous={0},approved={0};
     cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
-    size_t i,j;
+    size_t i,j,required=retain ? optionCount : previousToken;
     int result=1;
 
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
-        puts("Usage: caumedse-admin context-checkpoint-verify --registry-directory DIRECTORY --witness-directory DIRECTORY\n"
-             "  --deployment HEX32 --organization HEX32 --registry-key-file FILE --witness-key-file FILE\n"
-             "  --retained-witness-token-file FILE\n"
-             "Stop authority writers. Use private canonical paths and retain the latest witness token outside both backups.\n"
-             "Verify the existing registry/catalog and witness pair read-only. Success prints the verified tokens.\n"
+        printf("Usage: caumedse-admin %s --registry-directory DIRECTORY --witness-directory DIRECTORY\n"
+               "  --deployment HEX32 --organization HEX32 --registry-key-file FILE --witness-key-file FILE\n"
+               "  --retained-witness-token-file FILE\n",argv[1]);
+        if (retain)
+            puts("  --previous-witness-token HEX80 --approved-witness-token HEX80\n"
+                 "Retain one independently approved witness advance. Stop readers and authority writers first.");
+        else
+            puts("Verify the existing registry/catalog and witness pair read-only. Success prints the verified tokens.\n"
+                 "Stop authority writers before verification.");
+        puts("Use private canonical paths and retain the latest witness token outside both backups.\n"
              "Exit 2 indicates a checkpoint mismatch. Exit 1 indicates invalid or unavailable inputs.");
         return(0);
     }
     for (i=2;i<(size_t)argc;i++)
     {
-        for (j=0;j<optionCount;j++) if (!strcmp(argv[i],names[j])) break;
-        if (j==optionCount || values[j] || ++i>=(size_t)argc || !*argv[i]) goto done;
+        for (j=0;j<required;j++) if (!strcmp(argv[i],names[j])) break;
+        if (j==required || values[j] || ++i>=(size_t)argc || !*argv[i]) goto done;
         values[j]=argv[i];
     }
-    for (j=0;j<optionCount;j++) if (!values[j]) goto done;
+    for (j=0;j<required;j++) if (!values[j]) goto done;
     if (!cmeOwnerOutside(values[registryDir],values[witnessDir]) ||
         !cmeOwnerOutside(values[witnessDir],values[registryDir]) ||
         cmeOfflineDecodeHex(values[deploymentId],deployment,sizeof(deployment)) ||
         cmeOfflineDecodeHex(values[organizationId],organization,sizeof(organization)) ||
-        cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&expected) ||
         cmeOfflineReadKey(values[registryKey],keys[0]) || cmeOfflineReadKey(values[witnessKey],keys[1]) ||
         !CRYPTO_memcmp(keys[0],keys[1],32) || signal(SIGPIPE,SIG_IGN)==SIG_ERR) goto done;
+    if (retain && (cmeContextWitnessDecodeToken(values[previousToken],&previous) ||
+        cmeContextWitnessDecodeToken(values[approvedToken],&approved))) goto done;
+    if (retain && (previous.revision==UINT64_MAX || approved.revision!=previous.revision+1))
+    { result=2; goto done; }
+    if (retain && (cmeOfflineOpen(values[tokenFile],0,&custody) || flock(custody.directory,LOCK_EX|LOCK_NB) ||
+        cmeOfflineOpenPayload(values[tokenFile],&token) || custody.parent.st_dev!=token.parent.st_dev ||
+        custody.parent.st_ino!=token.parent.st_ino)) goto done;
+    if (cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&expected)) goto done;
+    if (retain && !cmeOwnerCheckpointSame(&expected,&previous) && !cmeOwnerCheckpointSame(&expected,&approved))
+    { result=2; goto done; }
+    if (!retain) previous=approved=expected;
     for (j=0;j<2;j++)
         if (snprintf(paths[j],sizeof(paths[j]),"%s/%s",values[j],databases[j])>=(int)sizeof(paths[j]) ||
             cmeOfflineOpenReadOnly(paths[j],cmeOfflineMaxBytes,&files[j])) goto done;
     if (cmeContextManagerOpenReadOnly(values[registryDir],keys[0],deployment,organization,&manager) ||
         cmeContextWitnessOpenReadOnly(values[witnessDir],keys[1],deployment,organization,&witness) ||
         cmeContextWitnessFetch(witness,&state)) goto done;
-    if (expected.revision!=state.anchor.revision || CRYPTO_memcmp(expected.digest,state.anchor.digest,32))
-    { result=2; goto done; }
+    if (!cmeOwnerCheckpointSame(&approved,&state.anchor)) { result=2; goto done; }
     result=cmeContextManagerCheckAnchors(manager,&state.registry,&state.catalog);
     if (result) goto done;
-    result=cmeContextWitnessReconcile(witness,&expected,&state.registry,&state.catalog,&recovery,&current);
+    result=cmeContextWitnessReconcile(witness,&previous,&state.registry,&state.catalog,&recovery,&current);
     if (result) goto done;
-    if (recovery!=cmeWitnessRecoveryCurrent) { result=2; goto done; }
+    if (recovery!=(retain ? cmeWitnessRecoveryAlreadyAdvanced : cmeWitnessRecoveryCurrent) ||
+        !cmeOwnerCheckpointSame(&approved,&current)) { result=2; goto done; }
     result=1;
     for (j=0;j<2;j++)
         if (cmeOfflineVerifyParent(paths[j],&files[j]) || cmeOfflineVerify(&files[j])) goto done;
     if (cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&current)) goto done;
-    if (expected.revision!=current.revision || CRYPTO_memcmp(expected.digest,current.digest,32))
-    { result=2; goto done; }
+    if (!cmeOwnerCheckpointSame(&expected,&current)) { result=2; goto done; }
+    if (retain)
+    {
+        if (cmeOfflineVerifyParent(values[tokenFile],&token) || cmeOfflineVerify(&token)) goto done;
+        if (cmeOwnerCheckpointSame(&expected,&approved))
+        {
+            if (fsync(token.file) || fsync(token.directory)) goto done;
+        }
+        else
+        {
+            char text[81];
+            memcpy(text,values[approvedToken],80); text[80]='\n';
+            if (cmeOfflineReplace(values[tokenFile],&token,text,sizeof(text))) goto done;
+        }
+    }
 
     cmeCopyOwnerRegistry(&state.registry,registry);
-    printf("state=checkpoint-verified\nregistry="); cmeOwnerPrint(registry,sizeof(registry)); putchar('\n');
+    printf("state=checkpoint-%s\nregistry=",retain ? "retained" : "verified");
+    cmeOwnerPrint(registry,sizeof(registry)); putchar('\n');
     cmeColumnOwnerAnchor("catalog=",state.catalog.revision,state.catalog.digest);
-    cmeColumnOwnerAnchor("witness-token=",expected.revision,expected.digest);
+    cmeColumnOwnerAnchor("witness-token=",approved.revision,approved.digest);
     result=(fflush(stdout) || ferror(stdout));
 done:
-    if (result) fprintf(stderr,"context-checkpoint-verify: %s\n",
+    if (result) fprintf(stderr,"%s: %s\n",argv[1],
         result==2 ? "checkpoint does not match the independently retained state" : "invalid or unavailable checkpoint inputs");
     cmeContextWitnessClose(&witness); cmeContextManagerClose(&manager);
     for (j=0;j<2;j++) cmeOfflineClose(&files[j]);
+    cmeOfflineClose(&token); cmeOfflineClose(&custody);
     OPENSSL_cleanse(keys,sizeof(keys));
     return(result);
 }
@@ -3537,7 +3576,8 @@ int cmeContextOwnerMain(int argc, char **argv)
         !strcmp(argv[1],"context-column-admission") || !strcmp(argv[1],"context-column-publication")))
         return(cmeColumnOwnerMain(argc,argv));
     if (argc>1 && !strcmp(argv[1],"context-copy-plan")) return(cmeCopyOwnerMain(argc,argv));
-    if (argc>1 && !strcmp(argv[1],"context-checkpoint-verify")) return(cmeOwnerCheckpointVerify(argc,argv));
+    if (argc>1 && !strcmp(argv[1],"context-checkpoint-verify")) return(cmeOwnerCheckpoint(argc,argv,0));
+    if (argc>1 && !strcmp(argv[1],"context-checkpoint-retain")) return(cmeOwnerCheckpoint(argc,argv,1));
     cmeOwnerApproval approval={0};
     cmeContextManager *manager=NULL;
     cmeContextMap *source=NULL;

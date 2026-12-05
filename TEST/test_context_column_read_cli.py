@@ -1040,10 +1040,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(self.current(), registry_token)
         self.assertEqual(self.map_read(name=approval['map']).stdout, source_map)
         self.assertEqual(tuple((path.read_bytes(), path.stat().st_ino) for path in retained), preserved)
-        self.check_restored_floor_two_checkpoint(authority, registry_token, successor, acknowledged)
+        self.check_restored_floor_two_checkpoint(authority, registry_token, successor, token, acknowledged)
 
-    def check_restored_floor_two_checkpoint(self, previous_pair, registry, catalog, acknowledged):
-        retained = self.private('post-revocation.token', acknowledged.encode() + b'\n')
+    def check_restored_floor_two_checkpoint(self, previous_pair, registry, catalog, previous_token, acknowledged):
+        retained = self.private('post-revocation.token', previous_token.encode() + b'\n')
         restored_registry = self.root / 'pre-revocation-registry'
         restored_witness = self.root / 'pre-revocation-witness'
         for directory in (restored_registry, restored_witness):
@@ -1052,15 +1052,23 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         old_witness = self.private('pre-revocation-witness/witness.sqlite', previous_pair[1])
         self.private('pre-revocation-witness/witness.initialized', b'')
 
-        def verify(registry_directory, witness_directory):
+        def checkpoint(registry_directory, witness_directory, *, transition=None):
             return self.invoke(checkpoint_args(registry_directory, witness_directory, self.anchor.deployment,
-                                               self.anchor.organization, self.registry_key, self.witness_key, retained))
+                                               self.anchor.organization, self.registry_key, self.witness_key, retained,
+                                               transition=transition))
 
-        current = verify(self.authority, self.witness)
+        stale = checkpoint(self.authority, self.witness)
+        self.assertEqual((stale.returncode, stale.stdout), (2, b''), stale.stderr)
+        stored = checkpoint(self.authority, self.witness, transition=(previous_token, acknowledged))
+        expected = (f'state=checkpoint-retained\nregistry={registry}\ncatalog={catalog}\n'
+                    f'witness-token={acknowledged}\n').encode()
+        self.assertEqual((stored.returncode, stored.stdout, stored.stderr), (0, expected, b''))
+        self.assertEqual(retained.read_bytes(), acknowledged.encode() + b'\n')
+        current = checkpoint(self.authority, self.witness)
         expected = (f'state=checkpoint-verified\nregistry={registry}\ncatalog={catalog}\n'
                     f'witness-token={acknowledged}\n').encode()
         self.assertEqual((current.returncode, current.stdout, current.stderr), (0, expected, b''))
-        denied = verify(restored_registry, restored_witness)
+        denied = checkpoint(restored_registry, restored_witness)
         self.assertEqual((denied.returncode, denied.stdout), (2, b''), denied.stderr)
         self.assertEqual((old_registry.read_bytes(), old_witness.read_bytes()), previous_pair)
 

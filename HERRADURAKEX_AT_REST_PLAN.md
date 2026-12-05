@@ -5211,3 +5211,42 @@ The HTTPS reader opens the file for each request and rechecks its token
 before releasing the cell. Conflicting, missing, invalid, stale, or
 changed token inputs yield `503` without returning cell bytes. Custody
 and advancement of the token remain operator responsibilities.
+
+## Retain an approved witness advance (#147 phase 69)
+
+Use `context-checkpoint-retain` after the approved authority operation and
+its witness advance have completed. Keep readers, authority writers, and
+other tools that edit the custody directory stopped. Use the same authority
+and private token file arguments as `context-checkpoint-verify`.
+
+```bash
+caumedse-admin context-checkpoint-retain \
+    --registry-directory "$registry_directory" --witness-directory "$witness_directory" \
+    --deployment "$deployment" --organization "$organization" \
+    --registry-key-file "$registry_key_file" --witness-key-file "$witness_key_file" \
+    --retained-witness-token-file "$retained_token_file" \
+    --previous-witness-token "$previous_token" \
+    --approved-witness-token "$approved_successor_token"
+```
+
+Supply the predecessor from independent custody and the successor from the
+reviewed operation's `witness-token` output. The successor must advance by
+one revision and match both the authenticated witness and the current
+registry/catalog. The witness must record the exact predecessor. The retained
+file must already exist and contain either the predecessor or the approved
+successor. Keep this file on independently protected storage outside both
+authority backup sets.
+
+The command locks the private custody directory, synchronizes a new private
+file, atomically replaces the retained token, and synchronizes the directory.
+The registry and witness databases are opened read-only. Exit 0 reports
+`state=checkpoint-retained` and the three verified tokens. Exit 2 reports a
+conflict. Exit 1 covers invalid input, contention, or an I/O error.
+
+If the command stops or reports an I/O error, retry with the same inputs.
+When the exact successor is already retained, the command synchronizes it
+and reports the same result without replacing the file again. An interrupted
+write can leave a `.cdse-token-*` staging file. Once custody writers are
+stopped, check the retained token and remove any abandoned staging file.
+Protection against restoring an older copy of the custody directory itself
+still depends on the independent storage and recovery policy.
