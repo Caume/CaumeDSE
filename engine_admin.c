@@ -1180,6 +1180,7 @@ int cmeWebServiceSetup (unsigned short port, int useSSL, const char *sslKeyFile,
             cmeFree(ca_pem); \
         } //Local free() macro.
 
+    cmeHTTPSStorageInit();
     if (useSSL) //HTTPS
     {
         result=cmeLoadRequiredWebServiceFile(&key_pem,sslKeyFile,"HTTPS private key");

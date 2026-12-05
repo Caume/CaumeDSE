@@ -2650,6 +2650,85 @@ static int cmeWebServiceEnsureLogsTransactionsTable(sqlite3 *pDB)
     return(0);
 }
 
+static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHeaders, const char **elements,
+    int count, const char **arguments, const char *method, const char *storagePath, const char *orgKey)
+{
+    const char *base=getenv("CDSE_HTTPS_STORAGE_BASE_URL");
+    const char *organization=getenv("CDSE_HTTPS_STORAGE_ORG");
+    const char *storage=getenv("CDSE_HTTPS_STORAGE_ID");
+    const char *columns[]={"orgResourceId","storageId","type","documentId"};
+    const char *values[]={elements[1],elements[3],"file.raw",NULL};
+    char ciphertext[16385],dbPath[PATH_MAX],*plaintext=NULL,**rows=NULL,**row,*salt;
+    unsigned char *mac=NULL;
+    sqlite3 *db=NULL;
+    FILE *output=NULL;
+    int status=503,ncols=0,nrows=0,length,plainLength=0,macLength,i,used;
+
+    cmeWebServiceSetResponseHeader(responseHeaders,"Cache-Control","no-store");
+    if (count!=9 || strcmp(elements[0],"organizations") || strcmp(elements[4],"documentTypes") || strcmp(elements[5],"file.raw") ||
+        strcmp(elements[6],"documents") || strcmp(elements[8],"content")) return(404);
+    if (strcmp(method,"GET") && strcmp(method,"HEAD"))
+    {
+        cmeWebServiceSetResponseHeader(responseHeaders,"Allow","GET, HEAD");
+        return(405);
+    }
+    if (cmeWebServiceV2Query(arguments)) return(400);
+    if (!base || !organization || !storage || strcmp(organization,elements[1]) ||
+        strcmp(storage,elements[3]) || strcmp(base,storagePath)) return(503);
+    values[3]=elements[7];
+    used=snprintf(dbPath,sizeof(dbPath),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
+    if (used<0 || (size_t)used>=sizeof(dbPath) || cmeDBOpen(dbPath,&db)) goto done;
+    i=cmeGetUnprotectDBRegisters(db,"documents",columns,values,4,&rows,&ncols,&nrows,orgKey);
+    if (i)
+    {
+        if (i==2) nrows--; // The failed growth did not allocate the additional row.
+        goto done;
+    }
+    if (!nrows) { status=404; goto done; }
+    if (nrows!=1 || ncols!=cmeIDDResourcesDBDocumentsNumCols) goto done;
+    row=rows+ncols;
+    salt=row[cmeIDDanydb_salt];
+    if (!salt || strlen(salt)!=cmeDefaultValueSaltCharLen || strspn(salt,"0123456789abcdefABCDEF")!=strlen(salt) ||
+        !row[cmeIDDResourcesDBDocuments_totalParts] || strcmp(row[cmeIDDResourcesDBDocuments_totalParts],"1") ||
+        !row[cmeIDDResourcesDBDocuments_partId] || strcmp(row[cmeIDDResourcesDBDocuments_partId],"1") ||
+        !row[cmeIDDResourcesDBDocuments_columnId] || strcmp(row[cmeIDDResourcesDBDocuments_columnId],"1") ||
+        !row[cmeIDDResourcesDBDocuments_partMAC] || strlen(row[cmeIDDResourcesDBDocuments_partMAC])!=64 ||
+        cmeHTTPSStorageReadPart(base,row[cmeIDDResourcesDBDocuments_columnFile],ciphertext,sizeof(ciphertext)-1,&length) ||
+        cmeHMACByteString((const unsigned char *)ciphertext,&mac,length,&macLength,cmeDefaultHshAlg,&salt,orgKey) ||
+        !mac || macLength!=64 || CRYPTO_memcmp(mac,row[cmeIDDResourcesDBDocuments_partMAC],64)) goto done;
+    ciphertext[length]=0;
+    if (cmeUnprotectByteString(ciphertext,&plaintext,cmeDefaultEncAlg,&salt,orgKey,&plainLength,length) ||
+        plainLength<1 || plainLength>cmeMaxRAWDataInPart) goto done;
+    if (!strcmp(method,"GET"))
+    {
+        size_t written;
+        if (cmeCreateSecureTmpFileInDir(responseFilePath,&output,cmeDefaultSecureTmpFilePath,"raw")) goto done;
+        written=fwrite(plaintext,1,(size_t)plainLength,output);
+        i=cmeStorageFileClose(output);
+        if (i || written!=(size_t)plainLength) goto done;
+        cmeWebServiceSetResponseHeader(responseHeaders,"Content-Disposition","attachment");
+    }
+    cmeWebServiceSetResponseHeader(responseHeaders,"Content-Type","application/octet-stream");
+    cmeWebServiceSetResponseHeader(responseHeaders,"Engine-results","1");
+    status=200;
+done:
+    if (status!=200 && *responseFilePath)
+    {
+        if (cmeFileOverwriteAndDelete(*responseFilePath)) unlink(*responseFilePath);
+        cmeFree(*responseFilePath);
+    }
+    if (plaintext && plainLength>0) OPENSSL_cleanse(plaintext,(size_t)plainLength);
+    cmeFree(plaintext);
+    cmeFree(mac);
+    if (rows)
+    {
+        for (i=0;i<ncols*(nrows+1);i++) cmeFree(rows[i]);
+        cmeFree(rows);
+    }
+    if (db) cmeDBClose(db);
+    return(status);
+}
+
 int cmeWebServiceProcessRequest (char **responseText, char **responseFilePath, char ***responseHeaders, int *responseCode,
                                  const char *url, const char **urlElements, int numUrlElements,
                                  const char **headerElements,const char **argumentElements, const char *method,
@@ -3109,6 +3188,19 @@ int cmeWebServiceProcessRequest (char **responseText, char **responseFilePath, c
             cmeWebServiceProcessRequestFree();
             *responseCode=404;
             return(12);
+        }
+        else if (result==3) // Opt-in HTTPS archive. Keep its URL out of local storage handlers.
+        {
+            if (!(authentication&2) || strcmp(orgId,urlElements[1])
+#ifdef DEBUG
+                || debugSkipAuthz
+#endif
+               ) *responseCode=403;
+            else if (!powerStatus) *responseCode=503;
+            else *responseCode=cmeWebServiceHTTPSArchive(responseFilePath,responseHeaders,urlElements,numUrlElements,
+                argumentElements,method,storagePath,orgKey);
+            cmeWebServiceProcessRequestFree();
+            return(*responseCode==200 ? 0 : 1);
         }
     }
     if ((numUrlElements>4)&&(strcmp(urlElements[2],"users")==0))// We have a users resource in the URL. Check it is valid.
@@ -7766,7 +7858,7 @@ int cmeWebServiceProcessStorageResource (char **responseText, char **responseFil
                     {
                         if (resultRegisterCols) //Free resultRegisterCols data obtained by cmeGetUnprotectDBRegisters() call above to check if results were available.
                         {
-                            for (cont=0; cont<numResultRegisterCols;cont++)
+                            for (cont=0; cont<numResultRegisterCols*(numResultRegisters+1);cont++)
                             {
                                cmeFree(resultRegisterCols[cont]);
                             }
@@ -11467,13 +11559,30 @@ int cmeWebServiceGetStoragePath (char **storagePath, const char *storageId, cons
         cmeWebServiceGetStoragePathFree();
         return(2);
     }
-    cmeStrConstrAppend(storagePath,"%s",resultRegisterCols[numColumns*numResultRegisters+cmeIDDResourcesDBStorage_accessPath]); //Get Storage access path.
-    if ((char)(*storagePath)[strlen(*storagePath)-1] != '/') //If path does not end with /, append it to the path.
+    if (numResultRegisterCols!=numColumns)
+    {
+        cmeWebServiceGetStoragePathFree();
+        return(1);
+    }
+    result=0;
+    for (cont=1;cont<=numResultRegisters;cont++)
+    {
+        const char *type=resultRegisterCols[numColumns*cont+cmeIDDResourcesDBStorage_type];
+        if (type && !strcmp(type,"https-archive")) result=3;
+    }
+    const char *path=resultRegisterCols[numColumns*numResultRegisters+cmeIDDResourcesDBStorage_accessPath];
+    if (!path || !*path || (result==3 && numResultRegisters!=1) || (!result && !strncmp(path,"https://",8)))
+    {
+        cmeWebServiceGetStoragePathFree();
+        return(1);
+    }
+    cmeStrConstrAppend(storagePath,"%s",path);
+    if (!result && path[strlen(path)-1]!='/') // Local paths retain the trailing slash convention.
     {
         cmeStrConstrAppend(storagePath,"/");
     }
     cmeWebServiceGetStoragePathFree();
-    return(0);
+    return(result);
 }
 
 int cmeWebServiceConfirmOrgId (const char *orgResourceId, const char *orgKey)

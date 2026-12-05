@@ -2,7 +2,7 @@
 # Process this file with autoconf to produce a configure script.
 
 AC_PREREQ([2.68])
-AC_INIT([CaumeDSE], [2.73.0], [0h3rr3r4@gmail.com])
+AC_INIT([CaumeDSE], [2.74.0], [0h3rr3r4@gmail.com])
 AM_INIT_AUTOMAKE([dist-bzip2 color-tests readme-alpha])
 AC_CONFIG_SRCDIR([function_tests.c])
 AC_CONFIG_HEADERS([config.h])
@@ -52,6 +52,20 @@ AC_CHECK_LIB([util], [openpty], [], AC_MSG_ERROR([Library libutil not found!]))
 AC_CHECK_LIB([gnutls], [gnutls_global_init], [], AC_MSG_ERROR([Library gnutls not found!]))
 AC_CHECK_LIB([sqlite3], [sqlite3_open], [], AC_MSG_ERROR([Library sqlite3 not found!]))
 AC_CHECK_FUNCS([sqlite3_serialize sqlite3_deserialize])
+
+AC_ARG_ENABLE([HTTPS-STORAGE],
+    [AS_HELP_STRING([--enable-HTTPS-STORAGE], [enable the read-only HTTPS archive provider (libcurl 7.85+)])],
+    [], [enable_HTTPS_STORAGE=no])
+AS_CASE([$enable_HTTPS_STORAGE], [yes], [
+    LIBS="-lcurl $LIBS"
+    AC_MSG_CHECKING([for libcurl 7.85 or newer])
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <curl/curl.h>
+        #if LIBCURL_VERSION_NUM < 0x075500
+        #error libcurl 7.85 required
+        #endif]], [[curl_easy_cleanup(curl_easy_init());]])],
+        [AC_MSG_RESULT([yes])], [AC_MSG_FAILURE([HTTPS storage requires libcurl 7.85 or newer development files])])
+    AC_DEFINE([CDSE_ENABLE_HTTPS_STORAGE], [1], [Enable the read-only HTTPS archive provider])
+], [no], [], [AC_MSG_ERROR([unsupported --enable-HTTPS-STORAGE value: $enable_HTTPS_STORAGE])])
 
 
 # Checks for header files.

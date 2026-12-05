@@ -1569,7 +1569,9 @@
 - [ ] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.
-  - Plan: select a concrete backend and threat model, define provider capabilities and credential handling, preserve local provider behavior, and test remote failures/cleanup/integrity. Deferred; do not imply support before implementation.
+  - Phase 1 selects an opt-in, read-only HTTPS archive via libcurl for registered single-part RAW content. The server binds one organization and storage to one trusted HTTPS prefix. Use server-managed TLS credentials and verify the registered part MAC before decryption. Local storage retains its filesystem provider. Advance to 2.74.0.
+  - Phase 1 validation passed the live archive scenario in enabled, default, and leak-enabled ASAN/UBSAN builds. It covered local reads, mutual TLS, corrupt and incomplete parts, oversized responses, redirects, and refusal when the configured scope or trust does not match. All 21 local migration and re-protection tests passed. Version, OpenAPI, and workflow validators passed.
+  - Remaining work includes safe remote writes and deletion, broader document and multipart support, and multiple independently configured archive scopes.
 
 - [ ] #149 Decide the future of the unimplemented HTTP Basic authentication field.
   - Source: `README.md` `basicAuthPwdHash`, `engine_admin.c`, `webservice_interface.c`.
