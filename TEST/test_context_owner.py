@@ -26,7 +26,7 @@ PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fix
 
 
 def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained, *,
-                    transition=None, new_witness_key=None, stage=None):
+                    transition=None, new_witness_key=None, stage=None, witness_key_id_file=None):
     command = 'context-checkpoint-retain' if transition else 'context-checkpoint-verify'
     if new_witness_key is not None:
         command = 'context-witness-key-preview'
@@ -42,13 +42,18 @@ def checkpoint_args(registry, witness, deployment, organization, registry_key, w
         args += ['--new-witness-key-file', str(new_witness_key)]
     if stage is not None:
         args += ['--staging-directory', str(stage[0]), '--approved-rotation-digest', stage[1]]
+    if witness_key_id_file is not None:
+        args += ['--retained-witness-key-id-file', str(witness_key_id_file)]
     return args
 
 
+def witness_key_id(key):
+    return hmac.digest(key, b'CDSE-HKX-WITNESS-KEY-ID-v1\0', 'sha256')
+
+
 def witness_key_preview_output(registry, catalog, retained, current_key, new_key):
-    key_domain = b'CDSE-HKX-WITNESS-KEY-ID-v1\0'
-    current_id = hmac.digest(current_key, key_domain, 'sha256')
-    new_id = hmac.digest(new_key, key_domain, 'sha256')
+    current_id = witness_key_id(current_key)
+    new_id = witness_key_id(new_key)
     transition = (b'CDSE-HKX-WITNESS-KEY-ROTATION-v1\0' + bytes.fromhex(registry[:64] + retained)
                   + current_id + new_id)
     digest = hmac.digest(current_key, transition, 'sha256').hex()
@@ -369,6 +374,47 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         self.verify(2, new_witness_key=candidate, stage=(destination, current))
         self.assertEqual((copied.stat().st_ino, copied.read_bytes()), before)
         self.assertFalse(list(self.root.glob('.cdse-witness-*')))
+
+    def test_checkpoint_key_id_pin_selects_the_witness_key_after_cutover(self):
+        original_id = witness_key_id(b'w' * 32).hex().encode()
+        next_id = witness_key_id(b'n' * 32).hex().encode()
+        pin = self.private('retained-key-id', original_id + b'\n')
+        options = dict(witness_key_id_file=pin)
+        current = self.verify(**options).stdout
+        candidate = self.private('next-witness.key', (b'n' * 32).hex().encode())
+        preview = self.verify(new_witness_key=candidate, **options).stdout
+        digest = preview.decode().splitlines()[-1].removeprefix('rotation-digest=')
+        destination = self.root / 'rotated'
+        self.verify(new_witness_key=candidate, stage=(destination, digest), **options)
+        rotated = dict(witness=destination, witness_key=candidate)
+        self.verify(2, **rotated, **options)
+
+        replacement = self.private('next-key-id', next_id)
+        os.replace(replacement, pin)
+        self.assertEqual(self.verify(**rotated, **options).stdout, current)
+        self.verify(2, **options)
+        self.verify(2, new_witness_key=candidate, **options)
+        self.assertEqual(self.verify(**rotated).stdout, current)
+
+    def test_checkpoint_key_id_pin_refuses_unsafe_or_invalid_files(self):
+        contents = witness_key_id(b'w' * 32).hex().encode()
+        pin = self.private('retained-key-id', contents)
+        alias = self.root / 'key-id-alias'
+        alias.symlink_to(pin)
+        embedded_registry = self.private('authority/key-id', contents)
+        embedded_witness = self.private('witness/key-id', contents)
+        wrong = self.private('wrong-key-id', b'0' * 64)
+        self.verify(2, witness_key_id_file=wrong)
+        for path in (alias, embedded_registry, embedded_witness, self.root / 'missing-key-id'):
+            self.verify(1, witness_key_id_file=path)
+        for invalid in (contents + b'\r\n', contents + b'\0', contents[:-1], b'A' * 64):
+            pin.write_bytes(invalid)
+            self.verify(1, witness_key_id_file=pin)
+        pin.write_bytes(contents)
+        pin.chmod(0o644)
+        self.verify(1, witness_key_id_file=pin)
+        pin.chmod(0o600)
+        self.verify(witness_key_id_file=pin)
 
 
 for _name in vars(manager_tests.ManagerTests):

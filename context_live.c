@@ -118,6 +118,7 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     const char *witnessDirectory=getenv("CDSE_V2_READ_WITNESS_DIRECTORY");
     const char *witnessToken=getenv("CDSE_V2_READ_WITNESS_TOKEN");
     const char *witnessTokenFile=getenv("CDSE_V2_READ_WITNESS_TOKEN_FILE");
+    const char *witnessKeyIdFile=getenv("CDSE_V2_READ_WITNESS_KEY_ID_FILE");
     cmeOfflineArtifact source={.file=-1,.directory=-1};
     cmeOfflineArtifact published={.file=-1,.directory=-1};
     cmeContextColumnCustodyRoot roots[2];
@@ -156,6 +157,7 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
         cmeOfflineReadKey(getenv("CDSE_V2_READ_REGISTRY_KEY_FILE"),registryKey) ||
         cmeOfflineReadKey(getenv("CDSE_V2_READ_WITNESS_KEY_FILE"),witnessKey) ||
         !CRYPTO_memcmp(registryKey,witnessKey,sizeof(registryKey)) ||
+        (witnessKeyIdFile && cmeContextWitnessCheckKeyId(witnessKeyIdFile,registryDirectory,witnessDirectory,witnessKey)) ||
         cmeOfflineReadPrivate(getenv("CDSE_V2_READ_PASSWORD_FILE"),256,&password,&passwordLength,cmeOfflineBinaryFile)) goto done;
     if (floorTwo)
     {
@@ -180,9 +182,10 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     else
         result=cmeContextColumnRead(release,"data",row,"value",(const unsigned char *)password,passwordLength,value);
 outcome:
-    if (!result && witnessTokenFile &&
+    if (!result && ((witnessTokenFile &&
         (cmeContextWitnessReadToken(witnessTokenFile,registryDirectory,witnessDirectory,&retained) ||
-         retained.revision!=acknowledged.revision || CRYPTO_memcmp(retained.digest,acknowledged.digest,sizeof(retained.digest))))
+         retained.revision!=acknowledged.revision || CRYPTO_memcmp(retained.digest,acknowledged.digest,sizeof(retained.digest)))) ||
+        (witnessKeyIdFile && cmeContextWitnessCheckKeyId(witnessKeyIdFile,registryDirectory,witnessDirectory,witnessKey))))
     {
         cmeContextV2BufferFree(value);
         goto done;

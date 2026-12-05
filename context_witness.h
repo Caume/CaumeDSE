@@ -21,6 +21,10 @@ typedef struct
 int cmeContextWitnessDecodeToken(const char *text, cmeContextWitnessAnchor *token);
 int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
     const char *witnessDirectory, cmeContextWitnessAnchor *token);
+/* Compare a private, separately retained key ID with the configured witness key.
+   Return 0 exact match, 2 mismatch, or 1 invalid/unavailable. */
+int cmeContextWitnessCheckKeyId(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, const unsigned char key[32]);
 
 /* Independently protected local checkpoint, outside manager/export backups.
    Separate random key and private canonical uid-owned 0700 directory required.

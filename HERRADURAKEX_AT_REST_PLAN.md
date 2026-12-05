@@ -4425,6 +4425,7 @@ quiesce their writers while the route is enabled.
 | `CDSE_V2_READ_RELEASE_ENVELOPE`, `CDSE_V2_READ_RELEASE_DIGEST` | Original phase-42 envelope path and independently retained SHA-256 digest, 64 lowercase hexadecimal digits. |
 | `CDSE_V2_READ_WITNESS_TOKEN` or `CDSE_V2_READ_WITNESS_TOKEN_FILE` | Choose one source for the independently retained W2 token printed on completing the release. See [witness token files](#supply-the-https-witness-token-from-a-private-file-147-phase-68). |
 | `CDSE_V2_READ_REGISTRY_KEY_FILE`, `CDSE_V2_READ_WITNESS_KEY_FILE` | Paths to files with distinct keys, each 64 lowercase hexadecimal digits with an optional trailing newline. |
+| `CDSE_V2_READ_WITNESS_KEY_ID_FILE` | Optional path to the independently retained current witness key ID. Configure it for [witness key cutover](#pin-the-current-witness-key-at-cutover-147-phase-72). |
 | `CDSE_V2_READ_PASSWORD_FILE` | Path to the exact 1–256 target password bytes, including any newline present in the password. |
 
 Use absolute canonical paths, owned mode-`0700` directories, and owned
@@ -5327,3 +5328,48 @@ after stopping staging writers, then remove the abandoned directory.
 Keep readers configured with the active witness directory and key. This step
 prepares a verified candidate for a later cutover that independently retains
 the current key ID and protects recovery from old-key replay.
+
+## Pin the current witness key at cutover (#147 phase 72)
+
+Keep readers and authority writers stopped during the cutover. Retain the
+current key ID in the same independent recovery domain as the retained
+witness token. To provision the first key-ID file, obtain `current-key-id`
+from a phase-70 preview verified against the retained token. Supply this
+key-ID file to subsequent previews and to the phase-71
+staging commands with `--retained-witness-key-id-file`. Review the preview
+digest and both key IDs. Verify the staged witness with the proposed key and
+a private file containing the reviewed `new-key-id` before changing custody.
+
+Record the approved `new-key-id` as current in independent custody. Make the
+current ID available to the verifier and HTTPS reader as exactly 64 lowercase
+hexadecimal digits with an optional trailing newline. The file must be a
+canonical, single-link mode-`0600` file under a canonical mode-`0700` parent,
+both owned by the service account and outside both authority directories.
+Publish replacements atomically from the operator's custody process.
+
+Verify the cutover configuration before starting readers.
+
+```bash
+caumedse-admin context-checkpoint-verify \
+    --registry-directory "$registry_directory" --witness-directory "$staging_directory" \
+    --deployment "$deployment" --organization "$organization" \
+    --registry-key-file "$registry_key_file" --witness-key-file "$new_witness_key_file" \
+    --retained-witness-token-file "$retained_token_file" \
+    --retained-witness-key-id-file "$retained_key_id_file"
+```
+
+Set `CDSE_V2_READ_WITNESS_DIRECTORY` to the verified directory,
+`CDSE_V2_READ_WITNESS_KEY_FILE` to the proposed key file, and
+`CDSE_V2_READ_WITNESS_KEY_ID_FILE` to the retained current key-ID file.
+Keep using the retained witness token and the release evidence for that
+checkpoint. The reader checks the key ID before opening the authorities
+and rechecks it before returning cell bytes. A missing, invalid, or
+mismatched configured file returns HTTP `503`. The checkpoint commands
+return 2 for a key-ID mismatch and 1 for an invalid or unavailable file.
+
+Existing deployments can omit the key-ID option. Configure it continuously
+for a rotated deployment, including during backup recovery. An older witness
+and its key are refused while the independently retained ID identifies the
+new key. Protection against rolling back the ID file itself depends on the
+independent custody and recovery process. The operator controls when the
+current key ID advances and when to restart the readers.

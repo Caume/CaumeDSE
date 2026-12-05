@@ -48,15 +48,11 @@ int cmeContextWitnessDecodeToken(const char *text, cmeContextWitnessAnchor *toke
     return(0);
 }
 
-int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
-    const char *witnessDirectory, cmeContextWitnessAnchor *token)
+static int cmeWitnessRetainedPath(const char *path, const char *registryDirectory, const char *witnessDirectory)
 {
     const char *directories[]={registryDirectory,witnessDirectory};
-    char *text=NULL;
     size_t i,length;
-    int result;
 
-    *token=(cmeContextWitnessAnchor){0};
     if (!path || *path!='/') return(1);
     for (i=0;i<sizeof(directories)/sizeof(*directories);i++)
     {
@@ -64,11 +60,40 @@ int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
         length=strlen(directories[i]);
         if (!strncmp(path,directories[i],length) && (!path[length] || path[length]=='/')) return(1);
     }
-    if (cmeOfflineReadPrivate(path,81,&text,&length,cmeOfflineTextFile)) return(1);
+    return(0);
+}
+
+int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, cmeContextWitnessAnchor *token)
+{
+    char *text=NULL;
+    size_t length;
+    int result;
+
+    *token=(cmeContextWitnessAnchor){0};
+    if (cmeWitnessRetainedPath(path,registryDirectory,witnessDirectory) ||
+        cmeOfflineReadPrivate(path,81,&text,&length,cmeOfflineTextFile)) return(1);
     if (length==81 && text[80]=='\n') text[80]=0;
     result=cmeContextWitnessDecodeToken(text,token);
     free(text);
     return(result);
+}
+
+static int cmeWitnessKeyId(const unsigned char key[32], unsigned char id[32])
+{
+    static const unsigned char domain[]="CDSE-HKX-WITNESS-KEY-ID-v1";
+    unsigned int written;
+    return(!HMAC(EVP_sha256(),key,32,domain,sizeof(domain),id,&written) || written!=32);
+}
+
+int cmeContextWitnessCheckKeyId(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, const unsigned char key[32])
+{
+    unsigned char expected[32],actual[32];
+
+    if (!key || cmeWitnessRetainedPath(path,registryDirectory,witnessDirectory) ||
+        cmeOfflineReadKey(path,expected) || cmeWitnessKeyId(key,actual)) return(1);
+    return(CRYPTO_memcmp(expected,actual,sizeof(expected)) ? 2 : 0);
 }
 
 static int cmeWitnessPair(cmeContextWitness *witness, const cmeContextAnchor *registry,
@@ -304,7 +329,6 @@ int cmeContextWitnessFetch(cmeContextWitness *witness, cmeContextWitnessState *s
 int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeContextWitnessAnchor *retained,
     const unsigned char newKey[32], cmeContextWitnessKeyRotation *preview)
 {
-    static const unsigned char keyIdDomain[]="CDSE-HKX-WITNESS-KEY-ID-v1";
     static const unsigned char rotationDomain[]="CDSE-HKX-WITNESS-KEY-ROTATION-v1";
     cmeContextWitnessState state={0};
     cmeContextWitnessKeyRotation candidate={0};
@@ -317,8 +341,7 @@ int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeCon
     if (!witness || !retained || !retained->revision || !newKey || !CRYPTO_memcmp(witness->key,newKey,32) ||
         cmeContextWitnessFetch(witness,&state)) return(1);
     if (retained->revision!=state.anchor.revision || CRYPTO_memcmp(retained->digest,state.anchor.digest,32)) return(2);
-    if (!HMAC(EVP_sha256(),witness->key,32,keyIdDomain,sizeof(keyIdDomain),candidate.currentKeyId,&written) || written!=32 ||
-        !HMAC(EVP_sha256(),newKey,32,keyIdDomain,sizeof(keyIdDomain),candidate.newKeyId,&written) || written!=32) return(1);
+    if (cmeWitnessKeyId(witness->key,candidate.currentKeyId) || cmeWitnessKeyId(newKey,candidate.newKeyId)) return(1);
     memcpy(body,rotationDomain,offset);
     memcpy(body+offset,witness->deployment,16); offset+=16;
     memcpy(body+offset,witness->organization,16); offset+=16;
