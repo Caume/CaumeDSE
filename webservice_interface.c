@@ -2653,9 +2653,7 @@ static int cmeWebServiceEnsureLogsTransactionsTable(sqlite3 *pDB)
 static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHeaders, const char **elements,
     int count, const char **arguments, const char *method, const char *storagePath, const char *orgKey)
 {
-    const char *base=getenv("CDSE_HTTPS_STORAGE_BASE_URL");
-    const char *organization=getenv("CDSE_HTTPS_STORAGE_ORG");
-    const char *storage=getenv("CDSE_HTTPS_STORAGE_ID");
+    const cmeHTTPSStorageScope *scope;
     const char *columns[]={"orgResourceId","storageId","type","documentId"};
     const char *values[]={elements[1],elements[3],"file.raw",NULL};
     char ciphertext[16385],dbPath[PATH_MAX],*plaintext=NULL,**rows=NULL,**row,*salt;
@@ -2673,8 +2671,8 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
         return(405);
     }
     if (cmeWebServiceV2Query(arguments)) return(400);
-    if (!base || !organization || !storage || strcmp(organization,elements[1]) ||
-        strcmp(storage,elements[3]) || strcmp(base,storagePath)) return(503);
+    scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
+    if (!scope) return(503);
     values[3]=elements[7];
     used=snprintf(dbPath,sizeof(dbPath),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
     if (used<0 || (size_t)used>=sizeof(dbPath) || cmeDBOpen(dbPath,&db)) goto done;
@@ -2693,7 +2691,7 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
         !row[cmeIDDResourcesDBDocuments_partId] || strcmp(row[cmeIDDResourcesDBDocuments_partId],"1") ||
         !row[cmeIDDResourcesDBDocuments_columnId] || strcmp(row[cmeIDDResourcesDBDocuments_columnId],"1") ||
         !row[cmeIDDResourcesDBDocuments_partMAC] || strlen(row[cmeIDDResourcesDBDocuments_partMAC])!=64 ||
-        cmeHTTPSStorageReadPart(base,row[cmeIDDResourcesDBDocuments_columnFile],ciphertext,sizeof(ciphertext)-1,&length) ||
+        cmeHTTPSStorageReadPart(scope,row[cmeIDDResourcesDBDocuments_columnFile],ciphertext,sizeof(ciphertext)-1,&length) ||
         cmeHMACByteString((const unsigned char *)ciphertext,&mac,length,&macLength,cmeDefaultHshAlg,&salt,orgKey) ||
         !mac || macLength!=64 || CRYPTO_memcmp(mac,row[cmeIDDResourcesDBDocuments_partMAC],64)) goto done;
     ciphertext[length]=0;

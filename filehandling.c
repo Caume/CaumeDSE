@@ -46,9 +46,73 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 #define _GNU_SOURCE
 #endif
 #include "common.h"
+#include "context_offline.h"
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
 #include <curl/curl.h>
 #include <signal.h>
+#endif
+
+struct cmeHTTPSStorageScope
+{
+    const char *organization,*storage,*base,*ca,*certificate,*key;
+};
+
+enum { cmeHTTPSStorageMaxScopes=64, cmeHTTPSStorageMaxConfigBytes=128*1024 };
+static cmeHTTPSStorageScope cmeHTTPSStorageScopes[cmeHTTPSStorageMaxScopes];
+static size_t cmeHTTPSStorageScopeCount;
+static pthread_once_t cmeHTTPSStorageOnce=PTHREAD_ONCE_INIT;
+
+static int cmeHTTPSStorageScopeValid(const cmeHTTPSStorageScope *scope)
+{
+    const char *base=scope->base;
+    return(scope->organization && *scope->organization && scope->storage && *scope->storage &&
+        base && !strncmp(base,"https://",8) && base[8] && base[8]!='/' && strlen(base)<=2048 &&
+        base[strlen(base)-1]=='/' && !strpbrk(base,"@?#\\ \t\r\n") &&
+        (!scope->ca || *scope->ca) &&
+        ((scope->certificate && *scope->certificate && scope->key && *scope->key) ||
+         (!scope->certificate && !scope->key)));
+}
+
+static int cmeHTTPSStorageLoadScopes(const char *path)
+{
+    cmeHTTPSStorageScope scopes[cmeHTTPSStorageMaxScopes];
+    char *body=NULL,*cursor,*line,*fields[6];
+    size_t count=0,i;
+
+    if (cmeOfflineReadPrivate(path,cmeHTTPSStorageMaxConfigBytes,&body,NULL,cmeOfflineTextFile)) return(1);
+    cursor=body;
+    while (cursor && *cursor)
+    {
+        line=strsep(&cursor,"\n");
+        if (count==cmeHTTPSStorageMaxScopes || strchr(line,'\r')) goto invalid;
+        for (i=0;i<6;i++)
+        {
+            fields[i]=strsep(&line,"\t");
+            if (!fields[i]) goto invalid;
+        }
+        if (line || strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
+        for (i=3;i<6;i++)
+        {
+            if (!*fields[i]) fields[i]=NULL;
+            else if (*fields[i]!='/') goto invalid;
+        }
+        scopes[count]=(cmeHTTPSStorageScope){fields[0],fields[1],fields[2],fields[3],fields[4],fields[5]};
+        if (!cmeHTTPSStorageScopeValid(&scopes[count])) goto invalid;
+        for (i=0;i<count;i++)
+            if (!strcmp(scopes[i].organization,fields[0]) && !strcmp(scopes[i].storage,fields[1])) goto invalid;
+        count++;
+    }
+    if (!count) goto invalid;
+    /* Scope strings point into the retained manifest buffer for the process lifetime. */
+    memcpy(cmeHTTPSStorageScopes,scopes,count*sizeof(*scopes));
+    cmeHTTPSStorageScopeCount=count;
+    return(0);
+invalid:
+    free(body);
+    return(1);
+}
+
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
 
 typedef struct
 {
@@ -56,10 +120,9 @@ typedef struct
     size_t capacity,used;
 } cmeHTTPSStorageBuffer;
 
-static pthread_once_t cmeHTTPSStorageOnce=PTHREAD_ONCE_INIT;
 static int cmeHTTPSStorageReady;
 
-static void cmeHTTPSStorageSetup(void)
+static void cmeHTTPSStorageSetupCurl(void)
 {
     const curl_version_info_data *version;
     /* Keep TLS peer disconnects as transfer errors in the server process. */
@@ -79,32 +142,65 @@ static size_t cmeHTTPSStorageReceive(char *bytes, size_t size, size_t count, voi
 }
 #endif
 
-void cmeHTTPSStorageInit(void)
+static void cmeHTTPSStorageSetup(void)
 {
+    const char *manifest=getenv("CDSE_HTTPS_STORAGE_SCOPES_FILE");
+    cmeHTTPSStorageScope legacy={getenv("CDSE_HTTPS_STORAGE_ORG"),getenv("CDSE_HTTPS_STORAGE_ID"),
+        getenv("CDSE_HTTPS_STORAGE_BASE_URL"),getenv("CDSE_HTTPS_STORAGE_CA_FILE"),
+        getenv("CDSE_HTTPS_STORAGE_CLIENT_CERT"),getenv("CDSE_HTTPS_STORAGE_CLIENT_KEY")};
+    int legacyConfigured=legacy.organization || legacy.storage || legacy.base || legacy.ca || legacy.certificate || legacy.key;
+
+    if (manifest)
+    {
+        if (legacyConfigured || cmeHTTPSStorageLoadScopes(manifest)) goto invalid;
+    }
+    else if (legacyConfigured)
+    {
+        if (!cmeHTTPSStorageScopeValid(&legacy)) goto invalid;
+        cmeHTTPSStorageScopes[0]=legacy;
+        cmeHTTPSStorageScopeCount=1;
+    }
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-    if (getenv("CDSE_HTTPS_STORAGE_BASE_URL")) pthread_once(&cmeHTTPSStorageOnce,cmeHTTPSStorageSetup);
+    if (cmeHTTPSStorageScopeCount) cmeHTTPSStorageSetupCurl();
 #endif
+    return;
+invalid:
+    fprintf(stderr,"CaumeDSE Error: invalid HTTPS archive configuration. Archive scopes are disabled.\n");
 }
 
-int cmeHTTPSStorageReadPart(const char *base, const char *name, char *bytes, size_t capacity, int *length)
+void cmeHTTPSStorageInit(void)
+{
+    pthread_once(&cmeHTTPSStorageOnce,cmeHTTPSStorageSetup);
+}
+
+const cmeHTTPSStorageScope *cmeHTTPSStorageResolve(const char *organization, const char *storage, const char *path)
+{
+    size_t i;
+
+    if (!organization || !storage || !path) return(NULL);
+    for (i=0;i<cmeHTTPSStorageScopeCount;i++)
+    {
+        const cmeHTTPSStorageScope *scope=&cmeHTTPSStorageScopes[i];
+        if (!strcmp(scope->organization,organization) && !strcmp(scope->storage,storage) &&
+            !strcmp(scope->base,path)) return(scope);
+    }
+    return(NULL);
+}
+
+int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity, int *length)
 {
     *length=0;
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-    const char *ca=getenv("CDSE_HTTPS_STORAGE_CA_FILE");
-    const char *certificate=getenv("CDSE_HTTPS_STORAGE_CLIENT_CERT");
-    const char *key=getenv("CDSE_HTTPS_STORAGE_CLIENT_KEY");
     cmeHTTPSStorageBuffer buffer={bytes,capacity,0};
     char url[2304];
     CURL *request=NULL;
     long status=0;
     int result=1;
 
-    if (!cmeHTTPSStorageReady || !base || strncmp(base,"https://",8) || !base[8] || base[8]=='/' || strlen(base)>2048 ||
-        base[strlen(base)-1]!='/' || strpbrk(base,"@?#\\ \t\r\n") || !name ||
+    if (!cmeHTTPSStorageReady || !scope || !name ||
         !*name || strlen(name)>128 || strspn(name,"0123456789abcdefABCDEF")!=strlen(name) ||
-        !capacity || capacity>INT_MAX || (ca && !*ca) || ((certificate!=NULL)!=(key!=NULL)) ||
-        (certificate && (!*certificate || !*key)) ||
-        snprintf(url,sizeof(url),"%s%s",base,name)>=(int)sizeof(url)) return(1);
+        !capacity || capacity>INT_MAX ||
+        snprintf(url,sizeof(url),"%s%s",scope->base,name)>=(int)sizeof(url)) return(1);
     request=curl_easy_init();
     if (!request) return(1);
     if (curl_easy_setopt(request,CURLOPT_URL,url)!=CURLE_OK ||
@@ -120,9 +216,9 @@ int cmeHTTPSStorageReadPart(const char *base, const char *name, char *bytes, siz
         curl_easy_setopt(request,CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)capacity)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_WRITEFUNCTION,cmeHTTPSStorageReceive)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_WRITEDATA,&buffer)!=CURLE_OK ||
-        (ca && curl_easy_setopt(request,CURLOPT_CAINFO,ca)!=CURLE_OK) ||
-        (certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,certificate)!=CURLE_OK ||
-                         curl_easy_setopt(request,CURLOPT_SSLKEY,key)!=CURLE_OK)) ||
+        (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
+        (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
+                                curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK)) ||
         curl_easy_perform(request)!=CURLE_OK ||
         curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK || status!=200 || !buffer.used) goto done;
     *length=(int)buffer.used;
@@ -131,7 +227,7 @@ done:
     curl_easy_cleanup(request);
     return(result);
 #else
-    (void)base; (void)name; (void)bytes; (void)capacity;
+    (void)scope; (void)name; (void)bytes; (void)capacity;
     return(1);
 #endif
 }

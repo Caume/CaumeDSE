@@ -1330,6 +1330,11 @@ int cmePutProtectDBRegisters (sqlite3 *pDB, const char *tableName, const char **
             }
         }
     }
+    // The final scratch row can still hold values from an unmatched register.
+    for (cont=0;cont<numColumns;cont++)
+    {
+        cmeFree((*resultRegisterCols)[(*numResultRegisters)*numColumns+cont]);
+    }
     cmePutProtectDBRegisterFree();
     (*numResultRegisters)--; //Adjust number of results by eliminating the last row which is a placeholder for the next "potential" match.
     return(0);
