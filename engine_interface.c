@@ -56,6 +56,43 @@ static int cmeIsValidProtectedDBSalt (const char *salt)
     return(salt && strlen(salt)==(evpSaltBufferSize*2) && cmeIsHexString(salt));
 }
 
+typedef struct
+{
+    int column;
+    int index;
+} cmeSecureDBColumnOrder;
+
+static int cmeSecureDBReadColumnNumber(const char *field, int macLen, char **salt, const char *orgKey, int *column)
+{
+    unsigned char *mac=NULL;
+    char *value=NULL,*end;
+    long number;
+    int length,result=1;
+
+    if (!field || strlen(field)<=(size_t)macLen ||
+        cmeHMACByteString((const unsigned char *)field+macLen,&mac,strlen(field+macLen),
+                          &length,cmeDefaultMACAlg,salt,orgKey) ||
+        !mac || length!=macLen || !cmeMemSafeEq(mac,field,macLen) ||
+        cmeUnprotectDBSaltedValue(field+macLen,&value,cmeDefaultEncAlg,salt,orgKey,&length) ||
+        !value || *value<'1' || *value>'9') goto done;
+    errno=0;
+    number=strtol(value,&end,10);
+    if (errno==ERANGE || *end || number<1 || number>INT_MAX) goto done;
+    *column=(int)number;
+    result=0;
+done:
+    cmeFree(mac);
+    cmeSecureFreeStr(value);
+    return(result);
+}
+
+static int cmeSecureDBCompareColumnOrder(const void *left, const void *right)
+{
+    const cmeSecureDBColumnOrder *first=left,*second=right;
+    if (first->column!=second->column) return(first->column-second->column);
+    return(first->index-second->index);
+}
+
 int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *documentId,
                         const char *orgKey, const char *storagePath)
 {   //IDD v.1.0.21
@@ -84,6 +121,7 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
     char *sqlTableName="data"; //default table name for memory databases
     unsigned char *decodedEncryptedString=NULL;
     sqlite3 **memDBcol=NULL;
+    cmeSecureDBColumnOrder *columnOrder=NULL;
     //MEMORY CLEANUP MACRO for local function.
     #define cmeSecureDBToMemDBFree() \
         do { \
@@ -94,6 +132,7 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
             cmeFree (bkpFName); \
             cmeFree(query); \
             cmeFree (decodedEncryptedString); \
+            cmeFree(columnOrder); \
             if (memDBcol) \
             { \
                 for(cont=0;cont<dbNumCols;cont++) \
@@ -177,6 +216,12 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
         cmeSecureDBToMemDBFree(); //CLEANUP.
         return(2);
     }
+    if (numRows && (numCols<=cmeIDDResourcesDBDocuments_columnId ||
+        !(columnOrder=calloc((size_t)numRows,sizeof(*columnOrder)))))
+    {
+        cmeSecureDBToMemDBFree();
+        return(2);
+    }
     //We reserve memory for the first file part (and will increment memory as needed):
     colSQLDBfNames=(char **)malloc(sizeof(char *));     //We reserve memory for the estimated max. number of column parts to handle.
     colSQLDBfSalts=(char **)malloc(sizeof(char *));     //We reserve memory for the estimated max. number of column parts to handle.
@@ -224,6 +269,14 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
         //Check if register is part of the requested file. If so continue processing it:
         if (cmeStrSafeEq(currentDocumentId,documentId)) //This column is part of the table!
         {
+            char **row=queryResult+cont*numCols;
+            if (cmeSecureDBReadColumnNumber(row[cmeIDDResourcesDBDocuments_columnId],MACLen,
+                    &row[cmeIDDanydb_salt],orgKey,&columnOrder[dbNumCols].column))
+            {
+                cmeSecureDBToMemDBFree();
+                return(4);
+            }
+            columnOrder[dbNumCols].index=dbNumCols;
             //Unprotect columnFile:
             cmeFree(protectedValueMAC);
             cmeHMACByteString((const unsigned char*)queryResult[(cont*numCols)+cmeIDDResourcesDBDocuments_columnFile]+MACLen,
@@ -297,9 +350,12 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
         }
         cmeSecureFreeStr(currentDocumentId);
     }
+    // Catalog rows are shuffled. Load the fragments in the registered column order.
+    if (dbNumCols>1) qsort(columnOrder,(size_t)dbNumCols,sizeof(*columnOrder),cmeSecureDBCompareColumnOrder);
     for (cont=0;cont<dbNumCols;cont++) //Load protected columns
     {
-        cmeStrConstrAppend(&bkpFName,"%s%s",storagePath,colSQLDBfNames[cont]);
+        int source=columnOrder[cont].index;
+        cmeStrConstrAppend(&bkpFName,"%s%s",storagePath,colSQLDBfNames[source]);
         //Verify MAC of raw column before unprotecting file:
         cmeFree(protectedValueMAC);
         cmeFree(currentRawFileContent);
@@ -313,8 +369,8 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
             cmeSecureDBToMemDBFree();
             return(6);
         }
-        result=cmeHMACByteString((const unsigned char *)currentRawFileContent,(unsigned char **)&protectedValueMAC,readBytes,&written,cmeDefaultMACAlg,&(colSQLDBfSalts[cont]),orgKey);
-        if (strcmp(protectedValueMAC,memFilePartsMACs[cont])) //Error!, MAC mismatch
+        result=cmeHMACByteString((const unsigned char *)currentRawFileContent,(unsigned char **)&protectedValueMAC,readBytes,&written,cmeDefaultMACAlg,&(colSQLDBfSalts[source]),orgKey);
+        if (strcmp(protectedValueMAC,memFilePartsMACs[source])) //Error!, MAC mismatch
         {
             partMACmismatch++; //Flag MAC mismatch for file part.
         }
