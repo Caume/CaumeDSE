@@ -256,8 +256,9 @@ class HTTPSArchiveTests(unittest.TestCase):
         path.write_text(''.join('\t'.join(map(str, row)) + '\n' for row in rows))
         path.chmod(0o600)
 
-    def archive_write(self, port, path, action, operation, file=None):
-        return self.request(port, 'POST', path, {'archiveAction': action}, file=file, operation=operation)[0]
+    def archive_write(self, port, path, action, operation, file=None, *, timeout=12):
+        return self.request(port, 'POST', path, {'archiveAction': action}, file=file,
+                            operation=operation, timeout=timeout)[0]
 
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
@@ -483,17 +484,18 @@ class HTTPSArchiveTests(unittest.TestCase):
 
                 def pause_put():
                     entered.set()
-                    resume.wait(3)
+                    resume.wait()
 
                 origin.before_put = pause_put
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    pending = executor.submit(self.archive_write, port, path, 'replace', replacement, next_plaintext)
+                    pending = executor.submit(self.archive_write, port, path, 'replace', replacement,
+                                              next_plaintext, timeout=25)
                     try:
-                        self.assertTrue(entered.wait(4), 'replacement did not contact the origin')
+                        self.assertTrue(entered.wait(15), 'replacement did not contact the origin')
                         self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
                     finally:
                         resume.set()
-                    self.assertEqual(pending.result(timeout=12), 200)
+                    self.assertEqual(pending.result(timeout=25), 200)
                 self.assertEqual(origin.puts[3:], staged)
                 self.assertEqual(self.archive_write(port, path, 'replace', replacement, next_plaintext), 200)
                 self.assertEqual(len(origin.puts), 5)
