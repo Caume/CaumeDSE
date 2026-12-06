@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.75.0
+# Caume Data Security Engine (CaumeDSE) version 2.76.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -739,7 +739,7 @@ partId
     Prefixes: match (_) and update (*).
 
     Use `local` for regular filesystem storage. The opt-in
-    `https-archive` type enables [read-only HTTPS archives](#read-only-https-archive-storage).
+    `https-archive` type enables [HTTPS archive storage](#https-archive-storage).
 
 #### `accessPath`
 
@@ -768,7 +768,7 @@ partId
     This field stores metadata. Keep upstream credentials in the
     server's TLS configuration.
 
-#### Read-only HTTPS archive storage
+#### HTTPS archive storage
 
 Build with `./configure --enable-HTTPS-STORAGE` and libcurl 7.85 or newer
 with TLS and asynchronous DNS support. The default build uses the existing
@@ -782,7 +782,7 @@ while it is local. Copy each encrypted part to the HTTPS origin under its
 existing hexadecimal filename. Retain the protected document registrations
 in the local ResourcesDB. After verifying the copy, change the storage type
 to `https-archive` and set `accessPath` to the exact HTTPS prefix, including
-its final `/`. Archive storage is read-only.
+its final `/`. Archive scopes are read-only by default.
 
 For a single archive scope, set the following environment variables.
 
@@ -793,6 +793,7 @@ For a single archive scope, set the following environment variables.
 | `CDSE_HTTPS_STORAGE_BASE_URL` | Trusted HTTPS prefix for the encrypted parts |
 | `CDSE_HTTPS_STORAGE_CA_FILE` | Optional PEM CA bundle for the origin. The system trust store is used by default. |
 | `CDSE_HTTPS_STORAGE_CLIENT_CERT`, `CDSE_HTTPS_STORAGE_CLIENT_KEY` | Optional paired PEM paths for origin mutual TLS. Keep the key private. |
+| `CDSE_HTTPS_STORAGE_WRITE` | Set to `1` to allow RAW writes for this scope on a compatible origin. |
 
 For multiple scopes, set `CDSE_HTTPS_STORAGE_SCOPES_FILE` to the absolute,
 canonical path of a service-owned `0600` regular file in a service-owned
@@ -801,7 +802,8 @@ variables above unset. Each tab-separated row contains the organization ID,
 storage ID, HTTPS prefix ending in `/`, CA bundle path, client certificate
 path, and client key path. Leave the CA field empty for system trust. Leave
 both client credential fields empty when the origin does not require mutual
-TLS. Use absolute paths for TLS files.
+TLS. Use absolute paths for TLS files. Add the literal seventh field `write`
+to enable RAW writes for that row.
 
 ```bash
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -826,6 +828,54 @@ response directory and sends the file only after every part passes. HEAD
 checks every part without creating a plaintext file. Missing, duplicate,
 invalid, unavailable, or oversized parts cause `503` without document content.
 [libcurl TLS verification](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYHOST.html)
+
+##### RAW archive writes
+
+A write-enabled HTTPS archive uses `POST` on the same `file.raw` content
+route. Supply `userId`, `orgId`, `orgKey`, and `archiveAction` in the query,
+and a fresh `Idempotency-Key` header with 32 random lowercase hexadecimal
+characters. Use one multipart field named `file` for create and replace.
+The file must contain between 1 and 1,024,000 bytes.
+
+| Action | Result |
+|---|---|
+| `create` | Publishes a new RAW document and returns `201`. An existing document returns `409`. |
+| `replace` | Requires both POST and PUT permission. Returns `200` after the complete replacement is verified and published. A missing document returns `404`. |
+| `cancel` | Uses the original key and no body. Cleans an unpublished attempt and returns `204`. A published attempt returns `409`. |
+
+Use an origin that implements all of the following operations under the
+configured prefix. CaumeDSE generates the hexadecimal object names and sends
+only ciphertext over the verified TLS connection.
+
+- `PUT` with `If-None-Match: *` creates an immutable object atomically and
+  durably. Return `201` or `204` on creation and `412` if the name already
+  exists or was reserved by cancellation. Never overwrite an object through
+  this route.
+- `GET` returns the exact stored bytes with `200` after a successful PUT.
+  CaumeDSE compares every returned object with the staged ciphertext before
+  publishing any part of the registration.
+- `DELETE` with `If-Match` uses a strong ETag consisting of the lowercase
+  SHA-256 digest of the ciphertext in double quotes. Remove a matching object
+  and durably reserve its name against future PUTs in one atomic operation.
+  For a missing name, reserve it with the supplied digest. Repeat the same
+  operation for a reserved name as a no-op. Return `204` in those cases and
+  `412` if the existing object or reservation has a different digest. The
+  reservation prevents a delayed PUT from recreating an object after cleanup.
+
+ResourcesDB keeps the sealed parts and their names until it commits the new
+registration or confirms cancellation. Keep ResourcesDB in the engine's
+durable backup and recovery scope. Each attempt at the origin has a shared
+20-second deadline. The engine accepts up to 32 unfinished archive operations
+across the deployment and one per document. If an upload returns `503` or the
+response is lost, retry with the same authenticated user, action, key, and file.
+A recorded success returns the original success status. Changing the file or
+action under the same key returns `409`. A cancellation can also return `503`
+while cleanup remains pending. Retry it with the same key and user.
+
+Readers continue to see the previous registration while a replacement is
+pending. Publication switches all parts in one catalog transaction. The
+origin retains previously published objects for in-flight readers. The
+cancellation action applies only to unpublished objects.
 
 Run the DEBUG archive regression from a build directory with
 `python3 /path/to/source/TEST/test_https_archive.py`. Set

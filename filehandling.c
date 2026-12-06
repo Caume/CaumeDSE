@@ -47,6 +47,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 #endif
 #include "common.h"
 #include "context_offline.h"
+#include <time.h>
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
 #include <curl/curl.h>
 #include <signal.h>
@@ -55,6 +56,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 struct cmeHTTPSStorageScope
 {
     const char *organization,*storage,*base,*ca,*certificate,*key;
+    int write;
 };
 
 enum { cmeHTTPSStorageMaxScopes=64, cmeHTTPSStorageMaxConfigBytes=128*1024 };
@@ -90,13 +92,13 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             fields[i]=strsep(&line,"\t");
             if (!fields[i]) goto invalid;
         }
-        if (line || strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
+        if ((line && strcmp(line,"write")) || strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
         for (i=3;i<6;i++)
         {
             if (!*fields[i]) fields[i]=NULL;
             else if (*fields[i]!='/') goto invalid;
         }
-        scopes[count]=(cmeHTTPSStorageScope){fields[0],fields[1],fields[2],fields[3],fields[4],fields[5]};
+        scopes[count]=(cmeHTTPSStorageScope){fields[0],fields[1],fields[2],fields[3],fields[4],fields[5],line!=NULL};
         if (!cmeHTTPSStorageScopeValid(&scopes[count])) goto invalid;
         for (i=0;i<count;i++)
             if (!strcmp(scopes[i].organization,fields[0]) && !strcmp(scopes[i].storage,fields[1])) goto invalid;
@@ -145,10 +147,11 @@ static size_t cmeHTTPSStorageReceive(char *bytes, size_t size, size_t count, voi
 static void cmeHTTPSStorageSetup(void)
 {
     const char *manifest=getenv("CDSE_HTTPS_STORAGE_SCOPES_FILE");
+    const char *write=getenv("CDSE_HTTPS_STORAGE_WRITE");
     cmeHTTPSStorageScope legacy={getenv("CDSE_HTTPS_STORAGE_ORG"),getenv("CDSE_HTTPS_STORAGE_ID"),
         getenv("CDSE_HTTPS_STORAGE_BASE_URL"),getenv("CDSE_HTTPS_STORAGE_CA_FILE"),
-        getenv("CDSE_HTTPS_STORAGE_CLIENT_CERT"),getenv("CDSE_HTTPS_STORAGE_CLIENT_KEY")};
-    int legacyConfigured=legacy.organization || legacy.storage || legacy.base || legacy.ca || legacy.certificate || legacy.key;
+        getenv("CDSE_HTTPS_STORAGE_CLIENT_CERT"),getenv("CDSE_HTTPS_STORAGE_CLIENT_KEY"),write!=NULL};
+    int legacyConfigured=legacy.organization || legacy.storage || legacy.base || legacy.ca || legacy.certificate || legacy.key || write;
 
     if (manifest)
     {
@@ -156,7 +159,7 @@ static void cmeHTTPSStorageSetup(void)
     }
     else if (legacyConfigured)
     {
-        if (!cmeHTTPSStorageScopeValid(&legacy)) goto invalid;
+        if ((write && strcmp(write,"1")) || !cmeHTTPSStorageScopeValid(&legacy)) goto invalid;
         cmeHTTPSStorageScopes[0]=legacy;
         cmeHTTPSStorageScopeCount=1;
     }
@@ -192,23 +195,32 @@ int cmeHTTPSStoragePartNameValid(const char *name)
     return(name && *name && strlen(name)<=128 && strspn(name,"0123456789abcdefABCDEF")==strlen(name));
 }
 
-int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity,
-                          long remainingMs, int *length)
+int cmeHTTPSStorageAllowsWrite(const cmeHTTPSStorageScope *scope)
 {
-    *length=0;
+    return(scope && scope->write);
+}
+
+int64_t cmeHTTPSStorageClockMs(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC,&now)) return(-1);
+    return((int64_t)now.tv_sec*1000+now.tv_nsec/1000000);
+}
+
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-    cmeHTTPSStorageBuffer buffer={bytes,capacity,0};
+static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char *name, cmeHTTPSStorageBuffer *buffer,
+                                   long remainingMs, const char *upload, int uploadLength, const char *condition)
+{
     char url[2304];
     CURL *request=NULL;
+    struct curl_slist *headers=NULL,*next;
     long status=0;
     long timeoutMs=remainingMs<5000L ? remainingMs : 5000L;
-    int result=1;
 
     if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name) ||
-        !capacity || capacity>INT_MAX ||
-        snprintf(url,sizeof(url),"%s%s",scope->base,name)>=(int)sizeof(url)) return(1);
+        snprintf(url,sizeof(url),"%s%s",scope->base,name)>=(int)sizeof(url)) return(0);
     request=curl_easy_init();
-    if (!request) return(1);
+    if (!request) return(0);
     if (curl_easy_setopt(request,CURLOPT_URL,url)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_PROTOCOLS_STR,"https")!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_DISALLOW_USERNAME_IN_URL,1L)!=CURLE_OK ||
@@ -219,22 +231,484 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
         curl_easy_setopt(request,CURLOPT_TIMEOUT_MS,timeoutMs)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_SSL_VERIFYPEER,1L)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_SSL_VERIFYHOST,2L)!=CURLE_OK ||
-        curl_easy_setopt(request,CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)capacity)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)buffer->capacity)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_WRITEFUNCTION,cmeHTTPSStorageReceive)!=CURLE_OK ||
-        curl_easy_setopt(request,CURLOPT_WRITEDATA,&buffer)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_WRITEDATA,buffer)!=CURLE_OK ||
         (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
         (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
-                                curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK)) ||
-        curl_easy_perform(request)!=CURLE_OK ||
-        curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK || status!=200 || !buffer.used) goto done;
-    *length=(int)buffer.used;
-    result=0;
+                                curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK))) goto done;
+    if (condition)
+    {
+        if (!(headers=curl_slist_append(NULL,condition))) goto done;
+        if (upload)
+        {
+            if (!(next=curl_slist_append(headers,"Content-Type: application/octet-stream"))) goto done;
+            headers=next;
+            if (curl_easy_setopt(request,CURLOPT_POSTFIELDS,upload)!=CURLE_OK ||
+                curl_easy_setopt(request,CURLOPT_POSTFIELDSIZE,(long)uploadLength)!=CURLE_OK) goto done;
+        }
+        if (curl_easy_setopt(request,CURLOPT_HTTPHEADER,headers)!=CURLE_OK ||
+            curl_easy_setopt(request,CURLOPT_CUSTOMREQUEST,upload ? "PUT" : "DELETE")!=CURLE_OK) goto done;
+    }
+    if (curl_easy_perform(request)!=CURLE_OK || curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK) status=0;
 done:
     curl_easy_cleanup(request);
-    return(result);
+    curl_slist_free_all(headers);
+    return((int)status);
+}
+#endif
+
+int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity,
+                          long remainingMs, int *length)
+{
+    *length=0;
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+    cmeHTTPSStorageBuffer buffer={bytes,capacity,0};
+    if (!capacity || capacity>INT_MAX ||
+        cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL)!=200 || !buffer.used) return(1);
+    *length=(int)buffer.used;
+    return(0);
 #else
     (void)scope; (void)name; (void)bytes; (void)capacity; (void)remainingMs;
     return(1);
+#endif
+}
+
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+
+enum { cmeArchivePending, cmeArchivePublished, cmeArchiveCancelling, cmeArchiveCancelled };
+enum { cmeArchiveWriteTimeoutMs=20000 };
+
+typedef struct
+{
+    const cmeHTTPSStorageScope *scope;
+    const char *document,*user,*key,*operation;
+    cmeHTTPSArchiveAction action;
+    char *slot,*owner,*fingerprint;
+    unsigned char *data;
+    int length;
+} cmeArchiveWrite;
+
+typedef struct
+{
+    char **data;
+    int columns,count;
+} cmeArchiveRows;
+
+static void cmeArchiveRowsFree(cmeArchiveRows *rows)
+{
+    int i;
+    if (!rows->data) return;
+    for (i=0;i<rows->columns*(rows->count+1);i++) cmeFree(rows->data[i]);
+    cmeFree(rows->data);
+}
+
+static int cmeArchiveLookup(sqlite3 *db, const char *table, const char **columns, const char **values,
+                           int count, const char *key, cmeArchiveRows *rows)
+{
+    int result=cmeGetUnprotectDBRegisters(db,table,columns,values,count,&rows->data,&rows->columns,&rows->count,key);
+    if (result==2) rows->count--; // Growth failed before allocating the next scratch row.
+    return(result);
+}
+
+static int cmeArchiveStorageMatches(sqlite3 *db, const cmeArchiveWrite *write)
+{
+    const char *columns[]={"orgResourceId","storageId"};
+    const char *values[]={write->scope->organization,write->scope->storage};
+    cmeArchiveRows rows={0};
+    char **row;
+    int matches=0;
+
+    if (!cmeArchiveLookup(db,"storage",columns,values,2,write->key,&rows) &&
+        rows.count==1 && rows.columns==cmeIDDResourcesDBStorageNumCols)
+    {
+        row=rows.data+rows.columns;
+        matches=row[cmeIDDResourcesDBStorage_type] && row[cmeIDDResourcesDBStorage_accessPath] &&
+            !strcmp(row[cmeIDDResourcesDBStorage_type],"https-archive") &&
+            !strcmp(row[cmeIDDResourcesDBStorage_accessPath],write->scope->base);
+    }
+    cmeArchiveRowsFree(&rows);
+    return(matches);
+}
+
+static int cmeArchiveCompareNames(const void *left, const void *right)
+{
+    return(strcmp(*(const char *const *)left,*(const char *const *)right));
+}
+
+static int cmeArchiveCurrent(sqlite3 *db, const cmeArchiveWrite *write, cmeArchiveRows *rows, char **revision)
+{
+    const char *columns[]={"orgResourceId","storageId","type","documentId"};
+    const char *values[]={write->scope->organization,write->scope->storage,"file.raw",write->document};
+    const char *names[cmeHTTPSArchiveMaxParts];
+    char *serialized=NULL;
+    int i,result=1;
+
+    if (cmeArchiveLookup(db,"documents",columns,values,4,write->key,rows) ||
+        rows->count>cmeHTTPSArchiveMaxParts ||
+        (rows->count && rows->columns<=cmeIDDResourcesDBDocuments_columnId)) return(1);
+    for (i=0;i<rows->count;i++)
+    {
+        names[i]=rows->data[(i+1)*rows->columns+cmeIDDResourcesDBDocuments_columnFile];
+        if (!cmeHTTPSStoragePartNameValid(names[i])) return(1);
+    }
+    qsort(names,(size_t)rows->count,sizeof(*names),cmeArchiveCompareNames);
+    if (cmeStrConstrAppend(&serialized,"%d",rows->count)) goto done;
+    for (i=0;i<rows->count;i++)
+        if (cmeStrConstrAppend(&serialized,":%zu:%s",strlen(names[i]),names[i])) goto done;
+    result=cmeGetProtectDBLookupValue("archiveRevision",serialized,write->key,revision);
+done:
+    cmeFree(serialized);
+    return(result);
+}
+
+static int cmeArchivePrepareRequest(cmeArchiveWrite *write, const char *file)
+{
+    char *input=NULL;
+    const char *org=write->scope->organization,*storage=write->scope->storage,*base=write->scope->base;
+    unsigned char *digest=NULL;
+    struct stat status;
+    FILE *stream=NULL;
+    int fd=-1,length,result=503;
+
+    if (cmeStrConstrAppend(&input,"%zu:%s%zu:%s%zu:%s",
+            strlen(org),org,strlen(storage),storage,strlen(write->document),write->document) ||
+        cmeGetProtectDBLookupValue("archiveSlot",input,write->key,&write->slot)) goto done;
+    cmeFree(input);
+    if (cmeStrConstrAppend(&input,"%zu:%s%zu:%s",strlen(base),base,strlen(write->user),write->user) ||
+        cmeGetProtectDBLookupValue("archiveOwner",input,write->key,&write->owner)) goto done;
+    if (write->action==cmeHTTPSArchiveCancel)
+    {
+        result=0;
+        goto done;
+    }
+    fd=open(file,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0 || fstat(fd,&status) || !S_ISREG(status.st_mode) || status.st_uid!=geteuid() ||
+        (status.st_mode&07777)!=0600 || status.st_nlink!=1) goto done;
+    if (status.st_size>cmeHTTPSArchiveMaxBytes) { result=413; goto done; }
+    if (status.st_size<=0) { result=400; goto done; }
+    write->length=(int)status.st_size;
+    if (!(write->data=malloc((size_t)write->length)) || !(stream=fdopen(fd,"rb"))) goto done;
+    fd=-1;
+    if (fread(write->data,1,(size_t)write->length,stream)!=(size_t)write->length ||
+        fgetc(stream)!=EOF || ferror(stream) ||
+        cmeDigestByteString(write->data,&digest,write->length,&length,"sha256") || length!=64) goto done;
+    cmeFree(input);
+    if (cmeStrConstrAppend(&input,"%d:%s:%s",write->action,cmeDefaultEncAlg,digest) ||
+        cmeGetProtectDBLookupValue("archiveRequest",input,write->key,&write->fingerprint)) goto done;
+    result=0;
+done:
+    if (stream) fclose(stream);
+    if (fd>=0) close(fd);
+    cmeFree(input);
+    cmeFree(digest);
+    return(result);
+}
+
+static int cmeArchiveBindOperation(sqlite3_stmt *statement, const cmeArchiveWrite *write)
+{
+    return(sqlite3_bind_text(statement,1,write->slot,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(statement,2,write->operation,-1,SQLITE_STATIC)!=SQLITE_OK);
+}
+
+static int cmeArchiveFindOperation(sqlite3 *db, const cmeArchiveWrite *write, int *state, char **revision)
+{
+    sqlite3_stmt *statement=NULL;
+    const char *owner,*fingerprint,*previous;
+    int step,result=503;
+
+    *state=-1;
+    if (sqlite3_prepare_v2(db,"SELECT owner,fingerprint,state,previous FROM archive_writes WHERE slot=?1 AND operation=?2",
+            -1,&statement,NULL)!=SQLITE_OK || cmeArchiveBindOperation(statement,write)) goto done;
+    step=sqlite3_step(statement);
+    if (step==SQLITE_DONE) { result=0; goto done; }
+    if (step!=SQLITE_ROW) goto done;
+    owner=(const char *)sqlite3_column_text(statement,0);
+    fingerprint=(const char *)sqlite3_column_text(statement,1);
+    previous=(const char *)sqlite3_column_text(statement,3);
+    if (!owner || !fingerprint || !previous || strlen(owner)!=64 || strlen(fingerprint)!=64 || strlen(previous)!=64) goto done;
+    if (CRYPTO_memcmp(owner,write->owner,64) ||
+        (write->fingerprint && CRYPTO_memcmp(fingerprint,write->fingerprint,64))) { result=409; goto done; }
+    *state=sqlite3_column_int(statement,2);
+    if (*state<cmeArchivePending || *state>cmeArchiveCancelled) goto done;
+    if (revision && !(*revision=strdup(previous))) goto done;
+    result=0;
+done:
+    sqlite3_finalize(statement);
+    return(result);
+}
+
+static int cmeArchiveSeal(sqlite3 *db, const cmeArchiveWrite *write)
+{
+    sqlite3_stmt *insert=NULL;
+    unsigned char random[32+cmeDefaultValueSaltLen];
+    char *name=NULL,*salt=NULL,*sealed=NULL,*mac=NULL;
+    int offset,index=0,length,encryptedLength=0,macLength=0,result=1;
+
+    if (sqlite3_prepare_v2(db,"INSERT INTO archive_write_parts VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            -1,&insert,NULL)!=SQLITE_OK || cmeArchiveBindOperation(insert,write)) goto done;
+    for (offset=0;offset<write->length;offset+=length)
+    {
+        length=write->length-offset;
+        if (length>cmeMaxRAWDataInPart) length=cmeMaxRAWDataInPart;
+        if (RAND_bytes(random,sizeof(random))!=1 ||
+            cmeBytesToHexstr(random,(unsigned char **)&name,32) ||
+            cmeBytesToHexstr(random+32,(unsigned char **)&salt,cmeDefaultValueSaltLen) ||
+            !name || !salt || cmeProtectByteString((const char *)write->data+offset,&sealed,cmeDefaultEncAlg,
+                &salt,write->key,&encryptedLength,length) || !sealed ||
+            encryptedLength<1 || encryptedLength>cmeHTTPSArchiveMaxPartBytes ||
+            cmeHMACByteString((const unsigned char *)sealed,(unsigned char **)&mac,encryptedLength,
+                &macLength,cmeDefaultHshAlg,&salt,write->key) || !mac || macLength!=64 ||
+            sqlite3_bind_int(insert,3,++index)!=SQLITE_OK ||
+            sqlite3_bind_text(insert,4,name,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_bind_text(insert,5,salt,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_bind_text(insert,6,mac,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_bind_blob(insert,7,sealed,encryptedLength,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_step(insert)!=SQLITE_DONE || sqlite3_reset(insert)!=SQLITE_OK) goto done;
+        cmeFree(name); cmeFree(salt); cmeFree(mac); cmeFree(sealed);
+    }
+    result=0;
+done:
+    sqlite3_finalize(insert);
+    cmeFree(name); cmeFree(salt); cmeFree(mac); cmeFree(sealed);
+    return(result);
+}
+
+static int cmeArchiveChangeState(sqlite3 *db, const cmeArchiveWrite *write, int state, int clearParts)
+{
+    sqlite3_stmt *statement=NULL;
+    int result=1;
+    if (sqlite3_prepare_v2(db,"UPDATE archive_writes SET state=?3 WHERE slot=?1 AND operation=?2",
+            -1,&statement,NULL)!=SQLITE_OK || cmeArchiveBindOperation(statement,write) ||
+        sqlite3_bind_int(statement,3,state)!=SQLITE_OK || sqlite3_step(statement)!=SQLITE_DONE ||
+        sqlite3_changes(db)!=1) goto done;
+    if (clearParts)
+    {
+        sqlite3_finalize(statement); statement=NULL;
+        if (sqlite3_prepare_v2(db,"DELETE FROM archive_write_parts WHERE slot=?1 AND operation=?2",
+                -1,&statement,NULL)!=SQLITE_OK || cmeArchiveBindOperation(statement,write) ||
+            sqlite3_step(statement)!=SQLITE_DONE) goto done;
+    }
+    result=0;
+done:
+    sqlite3_finalize(statement);
+    return(result);
+}
+
+static int cmeArchiveStart(sqlite3 *db, const cmeArchiveWrite *write)
+{
+    sqlite3_stmt *statement=NULL;
+    cmeArchiveRows rows={0};
+    char *revision=NULL;
+    int state,step,result;
+
+    if (!cmeArchiveStorageMatches(db,write)) return(503);
+    result=cmeArchiveFindOperation(db,write,&state,NULL);
+    if (result) return(result);
+    if (write->action==cmeHTTPSArchiveCancel)
+    {
+        if (state<0) return(404);
+        if (state==cmeArchivePublished) return(409);
+        if (state==cmeArchiveCancelled) return(204);
+        return(cmeArchiveChangeState(db,write,cmeArchiveCancelling,0) ? 503 : 0);
+    }
+    if (state==cmeArchivePublished) return(write->action==cmeHTTPSArchiveCreate ? 201 : 200);
+    if (state==cmeArchivePending) return(0);
+    if (state>=0) return(409);
+
+    result=503;
+    if (cmeArchiveCurrent(db,write,&rows,&revision)) goto done;
+    if ((write->action==cmeHTTPSArchiveReplace)!=(rows.count>0))
+    {
+        result=rows.count ? 409 : 404;
+        goto done;
+    }
+    if (sqlite3_prepare_v2(db,"INSERT OR IGNORE INTO archive_writes "
+        "SELECT ?1,?2,?3,?4,?5,0 WHERE (SELECT count(*) FROM archive_writes WHERE state IN (0,2))<32",
+        -1,&statement,NULL)!=SQLITE_OK || cmeArchiveBindOperation(statement,write) ||
+        sqlite3_bind_text(statement,3,write->owner,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(statement,4,write->fingerprint,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(statement,5,revision,-1,SQLITE_STATIC)!=SQLITE_OK) goto done;
+    step=sqlite3_step(statement);
+    if (step!=SQLITE_DONE) goto done;
+    if (!sqlite3_changes(db)) { result=409; goto done; }
+    if (!cmeArchiveSeal(db,write)) result=0;
+done:
+    sqlite3_finalize(statement);
+    cmeArchiveRowsFree(&rows);
+    cmeFree(revision);
+    return(result);
+}
+
+static long cmeArchiveTimeLeft(int64_t deadline)
+{
+    int64_t now=cmeHTTPSStorageClockMs();
+    return(now<0 || now>=deadline ? 0 : (long)(deadline-now));
+}
+
+static int cmeArchiveTransferPart(const cmeArchiveWrite *write, const char *name, const char *sealed, int length,
+                                  int64_t deadline)
+{
+    char response[cmeHTTPSArchiveMaxPartBytes],match[96];
+    cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
+    unsigned char *digest=NULL;
+    int i,size,result,status;
+
+    if (write->action==cmeHTTPSArchiveCancel)
+    {
+        if (cmeDigestByteString((const unsigned char *)sealed,&digest,length,&size,"sha256") || size!=64)
+        {
+            cmeFree(digest);
+            return(1);
+        }
+        for (i=0;i<size;i++) digest[i]=(unsigned char)tolower(digest[i]);
+        snprintf(match,sizeof(match),"If-Match: \"%s\"",digest);
+        cmeFree(digest);
+        return(cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,match)!=204);
+    }
+
+    status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),sealed,length,"If-None-Match: *");
+    if (status && status!=201 && status!=204 && status!=412) return(1);
+    result=cmeHTTPSStorageReadPart(write->scope,name,response,sizeof(response),cmeArchiveTimeLeft(deadline),&size);
+    return(result || size!=length || CRYPTO_memcmp(response,sealed,(size_t)length));
+}
+
+static int cmeArchiveRemoveRegistration(sqlite3 *db, const cmeArchiveRows *rows)
+{
+    sqlite3_stmt *statement=NULL;
+    int i,result=1;
+    if (sqlite3_prepare_v2(db,"DELETE FROM documents WHERE id=?",-1,&statement,NULL)!=SQLITE_OK) goto done;
+    for (i=1;i<=rows->count;i++)
+        if (sqlite3_bind_text(statement,1,rows->data[i*rows->columns+cmeIDDanydb_id],-1,SQLITE_STATIC)!=SQLITE_OK ||
+            sqlite3_step(statement)!=SQLITE_DONE || sqlite3_changes(db)!=1 || sqlite3_reset(statement)!=SQLITE_OK) goto done;
+    result=0;
+done:
+    sqlite3_finalize(statement);
+    return(result);
+}
+
+static int cmeArchiveFinish(sqlite3 *db, const cmeArchiveWrite *write)
+{
+    struct { char name[65],salt[cmeDefaultValueSaltCharLen+1],mac[65]; } parts[cmeHTTPSArchiveMaxParts];
+    const char *names[cmeHTTPSArchiveMaxParts],*salts[cmeHTTPSArchiveMaxParts],*macs[cmeHTTPSArchiveMaxParts];
+    sqlite3_stmt *query=NULL;
+    cmeArchiveRows rows={0};
+    char *previous=NULL,*revision=NULL;
+    const char *name,*salt,*mac,*sealed;
+    int state,step,count=0,length,result,failed=0;
+    int cancel=write->action==cmeHTTPSArchiveCancel;
+    int64_t deadline=cmeHTTPSStorageClockMs();
+
+    if (deadline<0 || !cmeArchiveStorageMatches(db,write)) return(503);
+    deadline+=cmeArchiveWriteTimeoutMs;
+    result=cmeArchiveFindOperation(db,write,&state,&previous);
+    if (result) goto done;
+    if (state==cmeArchivePublished && !cancel) { result=write->action==cmeHTTPSArchiveCreate ? 201 : 200; goto done; }
+    if (state==cmeArchiveCancelled && cancel) { result=204; goto done; }
+    if (state!=(cancel ? cmeArchiveCancelling : cmeArchivePending)) { result=409; goto done; }
+
+    result=503;
+    if (!cancel)
+    {
+        if (cmeArchiveCurrent(db,write,&rows,&revision)) goto done;
+        if (strcmp(previous,revision)) { result=409; goto done; }
+    }
+    if (sqlite3_prepare_v2(db,"SELECT part,name,salt,mac,sealed FROM archive_write_parts "
+            "WHERE slot=?1 AND operation=?2 ORDER BY part",-1,&query,NULL)!=SQLITE_OK ||
+        cmeArchiveBindOperation(query,write)) goto done;
+    while ((step=sqlite3_step(query))==SQLITE_ROW)
+    {
+        name=(const char *)sqlite3_column_text(query,1);
+        salt=(const char *)sqlite3_column_text(query,2);
+        mac=(const char *)sqlite3_column_text(query,3);
+        sealed=sqlite3_column_blob(query,4);
+        length=sqlite3_column_bytes(query,4);
+        if (count==cmeHTTPSArchiveMaxParts || sqlite3_column_int(query,0)!=count+1 ||
+            !cmeHTTPSStoragePartNameValid(name) || strlen(name)!=64 ||
+            !salt || strlen(salt)!=cmeDefaultValueSaltCharLen || !cmeIsHexString(salt) ||
+            !mac || strlen(mac)!=64 || !cmeIsHexString(mac) || !sealed ||
+            length<1 || length>cmeHTTPSArchiveMaxPartBytes) goto done;
+        if (cmeArchiveTransferPart(write,name,sealed,length,deadline))
+        {
+            if (!cancel) goto done;
+            failed=1; // Attempt the remaining unpublished names even if one name conflicts.
+        }
+        memcpy(parts[count].name,name,sizeof(parts[count].name));
+        memcpy(parts[count].salt,salt,sizeof(parts[count].salt));
+        memcpy(parts[count].mac,mac,sizeof(parts[count].mac));
+        names[count]=parts[count].name; salts[count]=parts[count].salt; macs[count]=parts[count].mac;
+        count++;
+    }
+    if (step!=SQLITE_DONE || !count || failed || !cmeArchiveTimeLeft(deadline)) goto done;
+    sqlite3_finalize(query); query=NULL;
+    if (!cancel && (count!=(write->length+cmeMaxRAWDataInPart-1)/cmeMaxRAWDataInPart ||
+        cmeArchiveRemoveRegistration(db,&rows) ||
+        cmeRegisterSecureDBParts(db,names,count,salts,macs,count,write->key,write->user,write->scope->organization,
+            rows.count ? rows.data[rows.columns+cmeIDDResourcesDBDocuments_resourceInfo] : "",
+            "file.raw",write->document,write->scope->storage,write->scope->organization))) goto done;
+    if (cmeArchiveChangeState(db,write,cancel ? cmeArchiveCancelled : cmeArchivePublished,1)) goto done;
+    result=cancel ? 204 : (write->action==cmeHTTPSArchiveCreate ? 201 : 200);
+done:
+    sqlite3_finalize(query);
+    cmeArchiveRowsFree(&rows);
+    cmeFree(previous);
+    cmeFree(revision);
+    return(result);
+}
+#endif
+
+int cmeHTTPSStorageWrite(const cmeHTTPSStorageScope *scope, const char *document, const char *user, const char *orgKey,
+                         const char *operation, cmeHTTPSArchiveAction action, const char *filename)
+{
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+    static const char schema[]=
+        "CREATE TABLE IF NOT EXISTS archive_writes (slot TEXT NOT NULL,operation TEXT NOT NULL,owner TEXT NOT NULL,"
+        "fingerprint TEXT NOT NULL,previous TEXT NOT NULL,state INTEGER NOT NULL,PRIMARY KEY(slot,operation));"
+        "CREATE UNIQUE INDEX IF NOT EXISTS archive_active_write ON archive_writes(slot) WHERE state IN (0,2);"
+        "CREATE TABLE IF NOT EXISTS archive_write_parts (slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,"
+        "name TEXT NOT NULL UNIQUE,salt TEXT NOT NULL,mac TEXT NOT NULL,sealed BLOB NOT NULL,PRIMARY KEY(slot,operation,part));";
+    cmeArchiveWrite write={.scope=scope,.document=document,.user=user,.key=orgKey,.operation=operation,.action=action};
+    char path[PATH_MAX];
+    sqlite3 *db=NULL;
+    int length,result;
+
+    if (!scope || !cmeHTTPSStorageReady) return(503);
+    if (!scope->write) return(405);
+    result=cmeArchivePrepareRequest(&write,filename);
+    if (result) goto done;
+    result=503;
+    length=snprintf(path,sizeof(path),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
+    if (length<0 || (size_t)length>=sizeof(path) || cmeDBOpen(path,&db) ||
+        sqlite3_busy_timeout(db,500)!=SQLITE_OK ||
+        sqlite3_exec(db,"PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",NULL,NULL,NULL)!=SQLITE_OK ||
+        sqlite3_exec(db,schema,NULL,NULL,NULL)!=SQLITE_OK) goto done;
+
+    result=cmeArchiveStart(db,&write);
+    if (write.data) OPENSSL_cleanse(write.data,(size_t)write.length);
+    cmeFree(write.data);
+    if (result) goto done;
+    result=503;
+    /* Persist names and sealed bytes before contacting the origin. A writer lock serializes
+       publication and cancellation across workers while the old catalog stays readable. */
+    if (sqlite3_exec(db,"COMMIT; BEGIN IMMEDIATE;",NULL,NULL,NULL)!=SQLITE_OK) goto done;
+    result=cmeArchiveFinish(db,&write);
+    if (result<300 && sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) result=503;
+done:
+    if (db)
+    {
+        if (!sqlite3_get_autocommit(db)) sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
+        cmeDBClose(db);
+    }
+    if (write.data) OPENSSL_cleanse(write.data,(size_t)write.length);
+    cmeFree(write.data);
+    cmeFree(write.slot);
+    cmeFree(write.owner);
+    cmeFree(write.fingerprint);
+    return(result);
+#else
+    (void)scope; (void)document; (void)user; (void)orgKey; (void)operation;
+    (void)action; (void)filename;
+    return(503);
 #endif
 }
 

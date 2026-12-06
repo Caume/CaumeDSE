@@ -1065,6 +1065,8 @@ int cmeWebServiceAnswerConnection (void *cls, struct MHD_Connection *connection,
         con_info->filePointer=NULL;
         con_info->fileName=NULL;
         con_info->connectionType=0;
+        con_info->archiveUpload=!strcmp(method,"POST") && !strncmp(url,"/organizations/",15) &&
+            strstr(url,"/documentTypes/file.raw/documents/") && !strcmp(strrchr(url,'/'),"/content");
         con_info->connection=connection;
         con_info->postProcessor=NULL;
         con_info->postArglist=(char **)malloc((sizeof (char *))*cmeWSHTTPMaxHeaders*2); //*2 since Argument lists consist of argumentElements PAIRS.
@@ -1120,7 +1122,8 @@ int cmeWebServiceAnswerConnection (void *cls, struct MHD_Connection *connection,
     {
         if (*upload_data_size != 0) //If data is available, retrieve it and exit function for another iteration.
         {
-            if (MHD_NO == MHD_post_process (con_info->postProcessor, upload_data,*upload_data_size))
+            if ((con_info->archiveUpload && con_info->requestDataSize>cmeHTTPSArchiveMaxBytes+cmeWSPostBufferSize) ||
+                MHD_NO == MHD_post_process (con_info->postProcessor, upload_data,*upload_data_size))
             {
                 *upload_data_size = 0;
                 cmeWebServiceAbortPOST(con_info);
@@ -1131,8 +1134,13 @@ int cmeWebServiceAnswerConnection (void *cls, struct MHD_Connection *connection,
         }
         if (con_info->filePointer) //We need to close the file before cmeWebServiceRequestCompleted() is called, since cmeWebServiceProcessRequest() will use it.
         {
-            fclose (con_info->filePointer);
+            result=fclose (con_info->filePointer);
             con_info->filePointer=NULL;
+            if (result && con_info->archiveUpload)
+            {
+                cmeWebServiceAbortPOST(con_info);
+                return MHD_NO;
+            }
         }
         if (*upload_data_size == 0) //No more data is available; signal that POST parsing is done.
         {
@@ -1163,7 +1171,7 @@ int cmeWebServiceAnswerConnection (void *cls, struct MHD_Connection *connection,
     MHD_get_connection_values (connection, MHD_HEADER_KIND, (MHD_KeyValueIterator)&cmeWebServiceParseKeys, headerElements);   //Parse Arguments.
     result=cmeWebServiceProcessRequest (&responseText,&responseFilePath,&responseHeaders,&responseCode,
                                         url,(const char **)urlElements,numUrlElements,
-                                        (const char **)headerElements,(const char **)argumentElements,method,connection);
+                                        (const char **)headerElements,(const char **)argumentElements,method,connection,con_info->fileName);
     con_info->answerCode=responseCode;
     cmeWebServiceSetResponseHeader(&responseHeaders,"X-Request-Id",con_info->requestId?con_info->requestId:"");
     if (v2Route) cmeWebServiceSetResponseHeader(&responseHeaders,"Cache-Control","no-store");
@@ -2651,13 +2659,62 @@ static int cmeWebServiceEnsureLogsTransactionsTable(sqlite3 *pDB)
     return(0);
 }
 
-enum { cmeHTTPSArchiveMaxParts=256, cmeHTTPSArchiveMaxPartBytes=16*1024, cmeHTTPSArchiveTimeoutMs=10000 };
+enum { cmeHTTPSArchiveTimeoutMs=10000 };
 
-static int64_t cmeWebServiceHTTPSArchiveClockMs(void)
+static int cmeWebServiceHTTPSArchiveRoute(const char **elements, int count)
 {
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC,&now)) return(-1);
-    return((int64_t)now.tv_sec*1000+now.tv_nsec/1000000);
+    return(count==9 && !strcmp(elements[0],"organizations") && !strcmp(elements[2],"storage") &&
+        !strcmp(elements[4],"documentTypes") && !strcmp(elements[5],"file.raw") &&
+        !strcmp(elements[6],"documents") && !strcmp(elements[8],"content"));
+}
+
+static int cmeWebServiceHTTPSArchiveWrite(char **responseText, char ***responseHeaders, const char *url,
+    const char **elements, int count, const char **headers, const char **arguments, const char *storagePath,
+    const char *user, const char *orgKey, const char *uploadedFile)
+{
+    static const char *keys[]={"userId","orgId","orgKey","archiveAction","file"};
+    const cmeHTTPSStorageScope *scope;
+    const char *operation=NULL,*mode=NULL,*file=NULL;
+    cmeHTTPSArchiveAction action;
+    unsigned int seen=0;
+    int i,status;
+    size_t key;
+
+    if (!cmeWebServiceHTTPSArchiveRoute(elements,count)) return(404);
+    cmeWebServiceSetResponseHeader(responseHeaders,"Cache-Control","no-store");
+    scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
+    if (!scope) return(503);
+    if (!cmeHTTPSStorageAllowsWrite(scope))
+    {
+        cmeWebServiceSetResponseHeader(responseHeaders,"Allow","GET, HEAD");
+        return(405);
+    }
+    for (i=0;headers && i<cmeWSHTTPMaxHeaders*2 && headers[i];i+=2)
+    {
+        if (strcasecmp(headers[i],"Idempotency-Key")) continue;
+        if (operation || !headers[i+1]) return(400);
+        operation=headers[i+1];
+    }
+    if (!operation || strlen(operation)!=32 || strspn(operation,"0123456789abcdef")!=32) return(400);
+    for (i=0;i<cmeWSURIMaxArguments && arguments[i];i+=2)
+    {
+        for (key=0;key<sizeof(keys)/sizeof(keys[0]);key++) if (!strcmp(keys[key],arguments[i])) break;
+        if (key==sizeof(keys)/sizeof(keys[0]) || (seen&(1U<<key)) || !arguments[i+1] || !*arguments[i+1]) return(400);
+        if (key==3) mode=arguments[i+1];
+        if (key==4) file=arguments[i+1];
+        seen|=1U<<key;
+    }
+    if ((seen&15U)!=15U || strlen(elements[7])>512) return(400);
+    if (!strcmp(mode,"create")) action=cmeHTTPSArchiveCreate;
+    else if (!strcmp(mode,"replace")) action=cmeHTTPSArchiveReplace;
+    else if (!strcmp(mode,"cancel")) action=cmeHTTPSArchiveCancel;
+    else return(400);
+    if (action==cmeHTTPSArchiveCancel ? (file || uploadedFile) : (!file || !uploadedFile || strcmp(file,uploadedFile))) return(400);
+    if (action==cmeHTTPSArchiveReplace && cmeWebServiceCheckPermissions("PUT",url,elements,count,
+            responseText,&status,user,elements[1],orgKey)) return(status);
+    status=cmeHTTPSStorageWrite(scope,elements[7],user,orgKey,operation,action,uploadedFile);
+    if (status==200 || status==201) cmeWebServiceSetResponseHeader(responseHeaders,"Engine-results","1");
+    return(status);
 }
 
 static int cmeWebServiceHTTPSArchiveInventory(char **rows, int ncols, int nrows, char ***parts)
@@ -2726,17 +2783,17 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
     int status=503,ncols=0,nrows=0,i,used;
 
     cmeWebServiceSetResponseHeader(responseHeaders,"Cache-Control","no-store");
-    if (count!=9 || strcmp(elements[0],"organizations") || strcmp(elements[4],"documentTypes") || strcmp(elements[5],"file.raw") ||
-        strcmp(elements[6],"documents") || strcmp(elements[8],"content")) return(404);
+    if (!cmeWebServiceHTTPSArchiveRoute(elements,count)) return(404);
     if (strcmp(method,"GET") && strcmp(method,"HEAD"))
     {
-        cmeWebServiceSetResponseHeader(responseHeaders,"Allow","GET, HEAD");
+        scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
+        cmeWebServiceSetResponseHeader(responseHeaders,"Allow",cmeHTTPSStorageAllowsWrite(scope) ? "GET, HEAD, POST" : "GET, HEAD");
         return(405);
     }
     if (cmeWebServiceV2Query(arguments)) return(400);
     scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
     if (!scope) return(503);
-    now=cmeWebServiceHTTPSArchiveClockMs();
+    now=cmeHTTPSStorageClockMs();
     if (now<0) return(503);
     deadline=now+cmeHTTPSArchiveTimeoutMs;
     values[3]=elements[7];
@@ -2753,7 +2810,7 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
     if (!strcmp(method,"GET") && cmeCreateSecureTmpFileInDir(&staged,&output,cmeDefaultSecureTmpFilePath,"raw")) goto done;
     for (i=0;i<nrows;i++)
     {
-        now=cmeWebServiceHTTPSArchiveClockMs();
+        now=cmeHTTPSStorageClockMs();
         if (now<0 || now>=deadline ||
             cmeWebServiceHTTPSArchivePart(scope,parts[i],orgKey,(long)(deadline-now),i==nrows-1,output)) goto done;
     }
@@ -2763,7 +2820,7 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
         output=NULL;
         if (i) goto done;
     }
-    now=cmeWebServiceHTTPSArchiveClockMs();
+    now=cmeHTTPSStorageClockMs();
     if (now<0 || now>=deadline) goto done;
     if (staged)
     {
@@ -2793,7 +2850,7 @@ done:
 int cmeWebServiceProcessRequest (char **responseText, char **responseFilePath, char ***responseHeaders, int *responseCode,
                                  const char *url, const char **urlElements, int numUrlElements,
                                  const char **headerElements,const char **argumentElements, const char *method,
-                                 struct MHD_Connection *connection)
+                                 struct MHD_Connection *connection, const char *uploadedFile)
 {   //IDD 1.0.21
     int cont,result;
     int authentication=0;
@@ -3258,10 +3315,12 @@ int cmeWebServiceProcessRequest (char **responseText, char **responseFilePath, c
 #endif
                ) *responseCode=403;
             else if (!powerStatus) *responseCode=503;
+            else if (!strcmp(method,"POST")) *responseCode=cmeWebServiceHTTPSArchiveWrite(responseText,responseHeaders,url,
+                urlElements,numUrlElements,headerElements,argumentElements,storagePath,userId,orgKey,uploadedFile);
             else *responseCode=cmeWebServiceHTTPSArchive(responseFilePath,responseHeaders,urlElements,numUrlElements,
                 argumentElements,method,storagePath,orgKey);
             cmeWebServiceProcessRequestFree();
-            return(*responseCode==200 ? 0 : 1);
+            return(*responseCode<300 ? 0 : 1);
         }
     }
     if ((numUrlElements>4)&&(strcmp(urlElements[2],"users")==0))// We have a users resource in the URL. Check it is valid.
@@ -10025,6 +10084,8 @@ int cmeWebServicePOSTIteration (void *coninfo_cls, enum MHD_ValueKind kind, cons
     {
         return MHD_YES;
     }
+    if (con_info->archiveUpload && (strcmp(key,"file") || !filename || !*filename ||
+        off!=(uint64_t)(con_info->filePointer ? ftello(con_info->filePointer) : 0))) return MHD_NO;
     if (0 != strcmp (key, "file"))
     {
         //Since MHD_set_connection_value() just copies the pointers to strings, we need to ensure that key and data are persistent during POST iterations.
@@ -10063,29 +10124,37 @@ int cmeWebServicePOSTIteration (void *coninfo_cls, enum MHD_ValueKind kind, cons
     }
     if (!con_info->filePointer)
     {
-        cmeGetRndSalt(&tmpFilename); //Get random HexString for local temp. filename.
-       // cmeStrConstrAppend(&fileFullPath,"%s%s",cmeDefaultFilePath,tmpFilename);
-        cmeStrConstrAppend(&(con_info->fileName),"%s%s",cmeDefaultSecureTmpFilePath,tmpFilename);
-#ifdef DEBUG
-        fprintf(stderr,"CaumeDSE Debug: cmeWebServicePOSTIteration(), User POSTS file '%s'; temporary "
-                " file for processing POST request: '%s'.\n",filename,con_info->fileName);
-#endif
-        if (NULL != (filePointer = fopen (con_info->fileName, "rb")))
+        if (con_info->archiveUpload)
         {
-#ifdef DEBUG
-            fprintf(stderr,"CaumeDSE Debug: cmeWebServicePOSTIteration(), Warning, physical temporary file already exists."
-                    " Method: 'POST'. POST Iteration halted.\n");
-#endif
-            fclose (filePointer);
-            cmeFree(con_info->answerString); //Free before replace.
-            cmeStrConstrAppend(&(con_info->answerString),"<b>403 ERROR Forbidden request.</b><br><br>"
-                               "Physical temporary file already exists.<br>METHOD: 'POST' - message chunk iteration<br>");
-            con_info->answerCode = MHD_HTTP_FORBIDDEN;
-            cmeWebServiceAbortPOST(con_info);
-            cmeWebServicePOSTIterationFree();
-            return MHD_NO;
+            if (cmeCreateSecureTmpFileInDir(&con_info->fileName,&con_info->filePointer,
+                    cmeDefaultSecureTmpFilePath,"archive-upload")) return MHD_NO;
         }
-        con_info->filePointer = fopen (con_info->fileName, "ab");
+        else
+        {
+            cmeGetRndSalt(&tmpFilename); //Get random HexString for local temp. filename.
+           // cmeStrConstrAppend(&fileFullPath,"%s%s",cmeDefaultFilePath,tmpFilename);
+            cmeStrConstrAppend(&(con_info->fileName),"%s%s",cmeDefaultSecureTmpFilePath,tmpFilename);
+#ifdef DEBUG
+            fprintf(stderr,"CaumeDSE Debug: cmeWebServicePOSTIteration(), User POSTS file '%s'; temporary "
+                    " file for processing POST request: '%s'.\n",filename,con_info->fileName);
+#endif
+            if (NULL != (filePointer = fopen (con_info->fileName, "rb")))
+            {
+#ifdef DEBUG
+                fprintf(stderr,"CaumeDSE Debug: cmeWebServicePOSTIteration(), Warning, physical temporary file already exists."
+                        " Method: 'POST'. POST Iteration halted.\n");
+#endif
+                fclose (filePointer);
+                cmeFree(con_info->answerString); //Free before replace.
+                cmeStrConstrAppend(&(con_info->answerString),"<b>403 ERROR Forbidden request.</b><br><br>"
+                                   "Physical temporary file already exists.<br>METHOD: 'POST' - message chunk iteration<br>");
+                con_info->answerCode = MHD_HTTP_FORBIDDEN;
+                cmeWebServiceAbortPOST(con_info);
+                cmeWebServicePOSTIterationFree();
+                return MHD_NO;
+            }
+            con_info->filePointer = fopen (con_info->fileName, "ab");
+        }
         if (!con_info->filePointer)
         {
 #ifdef ERROR_LOG
@@ -10113,7 +10182,7 @@ int cmeWebServicePOSTIteration (void *coninfo_cls, enum MHD_ValueKind kind, cons
     }
     if (size > 0)
     {
-        if (!fwrite(data, size, sizeof (char), con_info->filePointer))
+        if (fwrite(data,1,size,con_info->filePointer)!=size)
         {
 #ifdef ERROR_LOG
             fprintf(stderr,"CaumeDSE Error: cmeWebServicePOSTIteration(), Error, can't fwrite() to file"

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.75.0
+  version: 2.76.0
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -963,6 +963,58 @@ paths:
           $ref: "#/components/responses/HeaderOnly"
         "503":
           description: The archive is unavailable or the complete protected document could not be verified within its limits.
+    post:
+      tags: [Document content]
+      summary: Create, replace, or cancel an unpublished RAW archive write.
+      description: Available for file.raw in a write-enabled HTTPS archive. Replacement requires both POST and PUT permission.
+      parameters:
+        - $ref: "#/components/parameters/userId"
+        - $ref: "#/components/parameters/orgId"
+        - $ref: "#/components/parameters/orgKey"
+        - in: query
+          name: archiveAction
+          required: true
+          schema:
+            type: string
+            enum: [create, replace, cancel]
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{32}$'
+      requestBody:
+        description: One RAW file of 1 to 1,024,000 bytes for create or replace. Cancel has no body.
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Replacement published or a successful replacement replayed.
+        "201":
+          description: Document created or a successful creation replayed.
+        "204":
+          description: Unpublished write cancelled.
+        "400":
+          description: Invalid action, operation key, or upload.
+        "403":
+          description: Access to the operation is denied.
+        "404":
+          description: Requested document or unpublished operation was not found.
+        "405":
+          description: The archive scope is read-only.
+        "409":
+          description: The operation conflicts with the request, document, or current archive state.
+        "413":
+          description: The RAW file exceeds the archive size limit.
+        "503":
+          description: Publication or cleanup could not complete. Retry the same operation key and inputs.
     options:
       tags: [Document content]
       summary: Return supported methods for content.

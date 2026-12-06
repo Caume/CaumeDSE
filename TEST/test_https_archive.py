@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the optional archive through the DEBUG engine and a local TLS origin."""
 from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -53,6 +55,48 @@ class ArchiveOrigin(BaseHTTPRequestHandler):
         except (OSError, ssl.SSLError):
             pass
 
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        with self.server.write_lock:
+            self.server.puts.append((self.path, body))
+            attempt = len(self.server.puts)
+        if self.server.before_put:
+            self.server.before_put()
+        with self.server.write_lock:
+            if self.headers.get('If-None-Match') != '*':
+                status = 428
+            elif attempt in self.server.fail_puts:
+                status = 503
+            elif self.path in self.server.responses or self.path in self.server.tombstones:
+                status = 412
+            else:
+                self.server.responses[self.path] = (200, body, {})
+                status = 201
+        if status == 201 and attempt in self.server.lost_receipts:
+            self.close_connection = True
+            return
+        self.send_response(status)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def do_DELETE(self):
+        with self.server.write_lock:
+            self.server.deletes.append(self.path)
+            existing = self.server.responses.get(self.path)
+            known_tag = self.server.tombstones.get(self.path)
+            if existing:
+                known_tag = '"' + hashlib.sha256(existing[1]).hexdigest() + '"'
+            condition = self.headers.get('If-Match')
+            if not condition or (known_tag and condition != known_tag):
+                status = 412
+            else:
+                self.server.responses.pop(self.path, None)
+                self.server.tombstones[self.path] = condition
+                status = 204
+        self.send_response(status)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def log_message(self, *_args):
         pass
 
@@ -98,6 +142,13 @@ class HTTPSArchiveTests(unittest.TestCase):
             server.client_certificates = []
             server.observe = None
             server.delays = {}
+            server.puts = []
+            server.deletes = []
+            server.tombstones = {}
+            server.fail_puts = set()
+            server.lost_receipts = set()
+            server.before_put = None
+            server.write_lock = threading.Lock()
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -145,20 +196,27 @@ class HTTPSArchiveTests(unittest.TestCase):
                         process.wait(timeout=5)
                 self.assertEqual(process.returncode, 0, 'engine did not shut down cleanly')
 
-    def request(self, port, method, path, fields=None, *, file=None, certificate=True):
+    def request(self, port, method, path, fields=None, *, file=None, certificate=True, operation=None):
         query = urlencode(dict(AUTH, **(fields or {})))
         headers = {}
+        archive_write = fields and 'archiveAction' in fields
+        if operation is not None:
+            headers['Idempotency-Key'] = operation
+        if archive_write:
+            path = f'{path}?{query}'
         if file is not None:
             boundary = b'caumedse-archive-fixture'
+            form = {} if archive_write else dict(AUTH, newOrgKey=AUTH['orgKey'], **(fields or {}))
             body = b''.join(b'--' + boundary + b'\r\nContent-Disposition: form-data; name="' + name.encode() +
                            b'"\r\n\r\n' + value.encode() + b'\r\n'
-                           for name, value in dict(AUTH, newOrgKey=AUTH['orgKey'], **(fields or {})).items())
+                           for name, value in form.items())
             body += (b'--' + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="fixture.raw"\r\n'
                      b'Content-Type: application/octet-stream\r\n\r\n' + file + b'\r\n--' + boundary + b'--\r\n')
             headers['Content-Type'] = 'multipart/form-data; boundary=' + boundary.decode()
         else:
             body = None
-            path = f'{path}?{query}'
+            if not archive_write:
+                path = f'{path}?{query}'
         client = http.client.HTTPSConnection('localhost', port, timeout=12, context=self.client if certificate else
                                              ssl.create_default_context(cafile=CERTS / 'ca.pem'))
         try:
@@ -187,6 +245,9 @@ class HTTPSArchiveTests(unittest.TestCase):
     def write_scopes(self, path, *rows):
         path.write_text(''.join('\t'.join(map(str, row)) + '\n' for row in rows))
         path.chmod(0o600)
+
+    def archive_write(self, port, path, action, operation, file=None):
+        return self.request(port, 'POST', path, {'archiveAction': action}, file=file, operation=operation)[0]
 
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
@@ -367,6 +428,106 @@ class HTTPSArchiveTests(unittest.TestCase):
                                 db.executemany(insert, rows)
                 self.assertEqual(self.request(port, 'GET', path)[::2], (200, short_tail))
 
+    def test_archive_writes_resume_and_publish_atomically(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        path = DOCUMENTS + '/writable/content'
+        created = '1' * 32
+        replacement = '2' * 32
+        next_plaintext = b'next\0\xfc\x80!' * 520
+        local_storage = STORAGE.rsplit('/', 1)[0] + '/LocalDuringArchiveWrite'
+        with self.origin() as (origin, base):
+            with self.engine(base, CDSE_HTTPS_STORAGE_WRITE='1') as port:
+                self.storage(port, 'POST', 'https-archive', base)
+                self.assertEqual(self.archive_write(port, path, 'create', None, PLAINTEXT), 400)
+                self.assertEqual(self.archive_write(port, path, 'create', created), 400)
+                status, _, _ = self.request(port, 'POST', path, {'archiveAction': 'create'}, file=PLAINTEXT,
+                                            operation=created, certificate=False)
+                self.assertIn(status, (401, 403))
+                self.assertEqual(origin.puts, [])
+                origin.lost_receipts.add(1)
+                expected = 201 if enabled else 503
+                self.assertEqual(self.archive_write(port, path, 'create', created, PLAINTEXT), expected)
+                if not enabled:
+                    self.assertEqual(origin.puts, [])
+                    return
+                self.assertEqual(len(origin.puts), 1)
+                self.assertNotIn(PLAINTEXT, origin.puts[0][1])
+                self.assertEqual(self.archive_write(port, path, 'create', created, PLAINTEXT), 201)
+                self.assertEqual(self.archive_write(port, path, 'create', created, b'changed'), 409)
+                self.assertEqual(self.archive_write(port, path, 'create', '3' * 32, PLAINTEXT), 409)
+                self.assertEqual(len(origin.puts), 1)
+                self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
+
+                origin.fail_puts.add(3)
+                self.assertEqual(self.archive_write(port, path, 'replace', replacement, next_plaintext), 503)
+                self.assertEqual(len(origin.puts), 3)
+                staged = origin.puts[1:]
+                self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
+                self.storage(port, 'POST', 'local', self.local, resource=local_storage)
+                local_doc = local_storage + '/documentTypes/file.raw/documents/local'
+                self.assertEqual(self.request(port, 'POST', local_doc, {'*resourceInfo': 'fixture'}, file=b'local')[0], 201)
+
+            with self.engine(base, CDSE_HTTPS_STORAGE_WRITE='1') as port:
+                self.assertEqual(self.archive_write(port, path, 'replace', replacement, b'changed'), 409)
+                entered, resume = threading.Event(), threading.Event()
+
+                def pause_put():
+                    entered.set()
+                    resume.wait(3)
+
+                origin.before_put = pause_put
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    pending = executor.submit(self.archive_write, port, path, 'replace', replacement, next_plaintext)
+                    try:
+                        self.assertTrue(entered.wait(4), 'replacement did not contact the origin')
+                        self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
+                    finally:
+                        resume.set()
+                    self.assertEqual(pending.result(timeout=12), 200)
+                self.assertEqual(origin.puts[3:], staged)
+                self.assertEqual(self.archive_write(port, path, 'replace', replacement, next_plaintext), 200)
+                self.assertEqual(len(origin.puts), 5)
+                self.assertEqual(self.request(port, 'GET', path)[::2], (200, next_plaintext))
+                self.assertEqual(self.request(port, 'HEAD', path)[::2], (200, b''))
+                self.assertEqual(self.request(port, 'GET', local_doc + '/content')[::2], (200, b'local'))
+                self.assertEqual(self.archive_write(port, path, 'cancel', replacement), 409)
+                self.assertEqual(origin.deletes, [])
+
+    def test_archive_cancellation_cleans_only_unpublished_objects(self):
+        if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') != 'enabled':
+            self.skipTest('conditional origin cleanup requires the HTTPS provider')
+        path = DOCUMENTS + '/abandoned/content'
+        operation = '4' * 32
+        plaintext = b'private\0\xfe' * 470
+        unrelated = '/objects/' + 'a' * 64
+        scopes = self.root / 'write-scopes.tsv'
+        with self.origin() as (origin, base):
+            origin.responses[unrelated] = (200, b'unrelated', {})
+            self.write_scopes(scopes, ('EngineOrg', 'ArchiveStorage', base, CERTS / 'ca.pem',
+                                       self.chain, CERTS / 'engineAdmin.key', 'write'))
+            with self.engine(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(scopes)) as port:
+                self.storage(port, 'POST', 'https-archive', base)
+                origin.fail_puts.add(2)
+                self.assertEqual(self.archive_write(port, path, 'create', operation, plaintext), 503)
+                self.assertEqual(self.request(port, 'GET', path)[0], 404)
+                first, second = (entry[0] for entry in origin.puts)
+                origin.responses[second] = (200, b'foreign', {})
+                self.assertEqual(self.archive_write(port, path, 'cancel', operation), 503)
+                self.assertNotIn(first, origin.responses)
+                self.assertEqual(origin.responses[second][1], b'foreign')
+                self.assertEqual(origin.responses[unrelated][1], b'unrelated')
+                self.assertEqual(self.archive_write(port, path, 'create', operation, plaintext), 409)
+                self.assertEqual(len(origin.puts), 2)
+
+            del origin.responses[second]
+            with self.engine(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(scopes)) as port:
+                self.assertEqual(self.archive_write(port, path, 'cancel', operation), 204)
+                self.assertEqual(set(origin.tombstones), {first, second})
+                self.assertEqual(self.archive_write(port, path, 'cancel', operation), 204)
+                self.assertEqual(origin.deletes, [first, second, first, second])
+                self.assertEqual(list(origin.responses), [unrelated])
+                self.assertEqual(self.request(port, 'GET', path)[0], 404)
+
     def test_archive_read_and_refusal(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
         path = DOCUMENTS + '/archived/content'
@@ -381,6 +542,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                 key = '/objects/' + payload.name
                 self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
                 self.storage(port, 'PUT', 'https-archive', base)
+                self.assertEqual(self.archive_write(port, path, 'create', '5' * 32, PLAINTEXT), 405)
+                self.assertEqual(origin.puts, [])
                 self.assertEqual(self.request(port, 'GET', DOCUMENTS + '/absent/content')[0], 404)
                 self.assertEqual(self.request(port, 'DELETE', DOCUMENTS + '/archived')[0], 404)
                 self.assertEqual(self.request(port, 'DELETE', path)[0], 405)
