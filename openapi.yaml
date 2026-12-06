@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.77.0
+  version: 2.78.0
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -936,7 +936,7 @@ paths:
     get:
       tags: [Document content]
       summary: Return reconstructed document content.
-      description: An opt-in HTTPS archive reconstructs authorized file.raw documents of up to 256 parts within their configured storage scope.
+      description: An opt-in HTTPS archive reconstructs authorized RAW-compatible files or legacy CSV ColumnFiles within their configured storage scope. Archived CSV returns text/csv.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
@@ -948,6 +948,8 @@ paths:
           $ref: "#/components/responses/FileContentResponse"
         "404":
           $ref: "#/components/responses/NotFound"
+        "415":
+          description: The document type is unsupported by the archive content route.
         "503":
           description: The archive is unavailable or the complete protected document could not be verified within its limits.
     head:
@@ -961,6 +963,8 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/HeaderOnly"
+        "415":
+          description: The document type is unsupported by the archive content route.
         "503":
           description: The archive is unavailable or the complete protected document could not be verified within its limits.
     post:

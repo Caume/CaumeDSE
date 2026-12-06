@@ -357,7 +357,7 @@ static int cmeWebServiceV2TypeRoute(const char **elements, int count)
         !strcmp(elements[4],"documentTypes") && !strcmp(elements[5],cmeContextColumnRegistrationType));
 }
 
-static int cmeWebServiceV2Query(const char **arguments)
+static int cmeWebServiceV2Query(const char **arguments, const char *format)
 {
     static const char *keys[]={"userId","orgId","orgKey","outputType"};
     unsigned int seen=0;
@@ -369,7 +369,7 @@ static int cmeWebServiceV2Query(const char **arguments)
             if (!strcmp(arguments[i],keys[index])) break;
         if (index==sizeof(keys)/sizeof(keys[0]) || (seen&(1U<<index)) ||
             !arguments[i+1] || !*arguments[i+1]) return(1);
-        if (index==3 && strcmp(arguments[i+1],"json")) return(1);
+        if (index==3 && strcmp(arguments[i+1],format)) return(1);
         seen|=1U<<index;
     }
     return((seen&7U)!=7U);
@@ -393,7 +393,7 @@ static int cmeWebServiceV2Read(char **responseText, char ***responseHeaders, con
         cmeWebServiceSetResponseHeader(responseHeaders,"Allow","GET");
         return(405);
     }
-    if (cmeWebServiceV2Query(arguments) || strspn(elements[9],"0123456789")!=strlen(elements[9])) return(400);
+    if (cmeWebServiceV2Query(arguments,"json") || strspn(elements[9],"0123456789")!=strlen(elements[9])) return(400);
     errno=0;
     row=strtoll(elements[9],NULL,10);
     if (errno || row<1 || row>INT64_MAX) return(400);
@@ -2664,7 +2664,7 @@ enum { cmeHTTPSArchiveTimeoutMs=10000 };
 static int cmeWebServiceHTTPSArchiveRoute(const char **elements, int count)
 {
     return(count==9 && !strcmp(elements[0],"organizations") && !strcmp(elements[2],"storage") &&
-        !strcmp(elements[4],"documentTypes") && !strcmp(elements[5],"file.raw") &&
+        !strcmp(elements[4],"documentTypes") &&
         !strcmp(elements[6],"documents") && !strcmp(elements[8],"content"));
 }
 
@@ -2689,6 +2689,11 @@ static int cmeWebServiceHTTPSArchiveWrite(char **responseText, char ***responseH
         cmeWebServiceSetResponseHeader(responseHeaders,"Allow","GET, HEAD");
         return(405);
     }
+    if (strcmp(elements[5],"file.raw"))
+    {
+        cmeWebServiceSetResponseHeader(responseHeaders,"Allow","GET, HEAD");
+        return(cmeWebServiceIsRawFileDocumentType(elements[5]) || !strcmp(elements[5],"file.csv") ? 405 : 415);
+    }
     for (i=0;headers && i<cmeWSHTTPMaxHeaders*2 && headers[i];i+=2)
     {
         if (strcasecmp(headers[i],"Idempotency-Key")) continue;
@@ -2698,7 +2703,7 @@ static int cmeWebServiceHTTPSArchiveWrite(char **responseText, char ***responseH
     if (!operation || strlen(operation)!=32 || strspn(operation,"0123456789abcdef")!=32) return(400);
     if (deleting)
     {
-        if (cmeWebServiceV2Query(arguments) || strlen(elements[7])>512) return(400);
+        if (cmeWebServiceV2Query(arguments,"json") || strlen(elements[7])>512) return(400);
         return(cmeHTTPSStorageWrite(scope,elements[7],user,orgKey,operation,cmeHTTPSArchiveDelete,NULL));
     }
     for (i=0;i<cmeWSURIMaxArguments && arguments[i];i+=2)
@@ -2746,32 +2751,145 @@ done:
     return(result);
 }
 
-static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHeaders, const char **elements,
+#if defined(HAVE_SQLITE3_DESERIALIZE)
+enum { cmeArchiveColumnBytes=2*1024*1024, cmeArchiveTableBytes=16*1024*1024 };
+
+static int cmeArchiveCheckColumnTable(sqlite3 *db, const char *query, const char **columns, int count, int rowLimit)
+{
+    sqlite3_stmt *stmt=NULL;
+    int i,step,rows=0,result=1;
+
+    if (sqlite3_prepare_v2(db,query,-1,&stmt,NULL)!=SQLITE_OK || sqlite3_column_count(stmt)!=count) goto done;
+    for (i=0;i<count;i++) if (strcmp(sqlite3_column_name(stmt,i),columns[i])) goto done;
+    while ((step=sqlite3_step(stmt))==SQLITE_ROW)
+        if (++rows>rowLimit) goto done;
+    result=step!=SQLITE_DONE;
+done:
+    sqlite3_finalize(stmt);
+    return(result);
+}
+
+static int cmeArchiveOpenColumn(sqlite3 **db, const char *bytes, int length)
+{
+    static const char *meta[]={"id","userId","orgId","salt","attribute","attributeData"};
+    static const char *data[]={"id","userId","orgId","salt","value","rowOrder","MAC","sign","MACProtected","signProtected",
+        cmeIDDColumnFileData_otphDKey_name};
+    unsigned char *image;
+    sqlite3_stmt *check=NULL;
+    int result=1;
+
+    if (length<100 || memcmp(bytes,"SQLite format 3",16) ||
+        (bytes[18]!=1 && bytes[18]!=2) || (bytes[19]!=1 && bytes[19]!=2) ||
+        cmeMemDBCreateOpen(db)) return(1);
+    image=sqlite3_malloc64((sqlite3_uint64)length);
+    if (!image) return(1);
+    memcpy(image,bytes,(size_t)length);
+    /* Archived ColumnFiles are closed and checkpointed. Use rollback-format headers in memory. */
+    image[18]=1; image[19]=1;
+    if (sqlite3_deserialize(*db,"main",image,length,length,SQLITE_DESERIALIZE_FREEONCLOSE|SQLITE_DESERIALIZE_RESIZEABLE)!=SQLITE_OK ||
+        sqlite3_exec(*db,"PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;",NULL,NULL,NULL)!=SQLITE_OK ||
+        sqlite3_prepare_v2(*db,"SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' "
+            "AND NOT (type IN ('table','index') AND tbl_name IN ('meta','data','schema_meta'))",-1,&check,NULL)!=SQLITE_OK ||
+        sqlite3_step(check)!=SQLITE_DONE || cmeCheckInternalDBSchema(*db,cmeInternalDBSchemaClassColumnFile,1) ||
+        cmeArchiveCheckColumnTable(*db,"SELECT * FROM meta",meta,cmeIDDColumnFileMetaNumCols,64) ||
+        cmeArchiveCheckColumnTable(*db,"SELECT * FROM data",data,cmeIDDColumnFileDataNumCols,cmeMaxCSVRowsInPart)) goto done;
+    result=0;
+done:
+    sqlite3_finalize(check);
+    return(result);
+}
+#endif
+
+static int cmeWebServiceHTTPSArchiveCSV(const cmeHTTPSStorageScope *scope, char ***parts, int count,
+    const char *orgKey, int64_t deadline, const char *method, char **responseText, char ***headers)
+{
+#if defined(HAVE_SQLITE3_DESERIALIZE)
+    sqlite3 *fragments[cmeHTTPSArchiveMaxParts]={0},*result=NULL;
+    char *buffer=NULL,*salt,**table=NULL,*response=NULL;
+    unsigned char *mac=NULL;
+    int i,length,macLength,bytes=0,rows=0,cols=0,status=503;
+    int height=atoi(parts[0][cmeIDDResourcesDBDocuments_totalParts]);
+    int64_t now;
+    char results[16];
+
+    if (!(buffer=malloc(cmeArchiveColumnBytes))) goto done;
+    for (i=0;i<count;i++)
+    {
+        salt=parts[i][cmeIDDanydb_salt];
+        now=cmeHTTPSStorageClockMs();
+        if (now<0 || now>=deadline ||
+            cmeHTTPSStorageReadPart(scope,parts[i][cmeIDDResourcesDBDocuments_columnFile],buffer,cmeArchiveColumnBytes,
+                (long)(deadline-now),&length) || length>cmeArchiveTableBytes-bytes ||
+            cmeHMACByteString((const unsigned char *)buffer,&mac,length,&macLength,cmeDefaultMACAlg,&salt,orgKey) ||
+            !mac || macLength!=64 || CRYPTO_memcmp(mac,parts[i][cmeIDDResourcesDBDocuments_partMAC],64) ||
+            cmeArchiveOpenColumn(&fragments[i],buffer,length)) goto done;
+        cmeFree(mac);
+        bytes+=length;
+    }
+    now=cmeHTTPSStorageClockMs();
+    if (now<0 || now>=deadline) goto done;
+    if (cmeMemDBCreateOpen(&result) || cmeReconstructColumnFiles(result,fragments,count,orgKey) ||
+        cmeMemTable(result,"SELECT * FROM data ORDER BY id",&table,&rows,&cols)) goto done;
+    if (!rows && !cols)
+    {
+        cmeMemTableFinal(table);
+        table=NULL;
+        if (cmeMemTable(result,"SELECT name FROM pragma_table_info('data') ORDER BY cid",&table,&cols,&i) ||
+            cols!=count/height+1) goto done;
+        if (!strcmp(method,"GET") && cmeMemTableToCSVTableStr((const char **)table+1,&response,cols,0)) goto done;
+    }
+    else if (cols!=count/height+1 ||
+        (!strcmp(method,"GET") && cmeMemTableToCSVTableStr((const char **)table,&response,cols,rows))) goto done;
+    *responseText=response;
+    response=NULL;
+    snprintf(results,sizeof(results),"%d",rows);
+    cmeWebServiceSetResponseHeader(headers,"Engine-results",results);
+    cmeWebServiceSetResponseHeader(headers,"Content-Type","text/csv; charset=utf-8");
+    status=200;
+done:
+    if (table) cmeMemTableFinal(table);
+    if (result) cmeDBClose(result);
+    for (i=0;i<count;i++) if (fragments[i]) cmeDBClose(fragments[i]);
+    cmeFree(buffer);
+    cmeFree(mac);
+    cmeSecureFreeStr(response);
+    return(status);
+#else
+    (void)scope; (void)parts; (void)count; (void)orgKey; (void)deadline;
+    (void)method; (void)responseText; (void)headers;
+    return(503);
+#endif
+}
+
+static int cmeWebServiceHTTPSArchive(char **responseText, char **responseFilePath, char ***responseHeaders, const char **elements,
     int count, const char **arguments, const char *method, const char *storagePath, const char *orgKey)
 {
     const cmeHTTPSStorageScope *scope;
     const char *columns[]={"orgResourceId","storageId","type","documentId"};
-    const char *values[]={elements[1],elements[3],"file.raw",NULL};
+    const char *values[]={elements[1],elements[3],NULL,NULL};
     char dbPath[PATH_MAX],*staged=NULL,**rows=NULL,**parts[cmeHTTPSArchiveMaxParts]={0};
     sqlite3 *db=NULL;
     FILE *output=NULL;
     int64_t now,deadline;
-    int status=503,ncols=0,nrows=0,i,used;
+    int status=503,ncols=0,nrows=0,i,used,columnFiles;
 
     cmeWebServiceSetResponseHeader(responseHeaders,"Cache-Control","no-store");
     if (!cmeWebServiceHTTPSArchiveRoute(elements,count)) return(404);
+    columnFiles=!strcmp(elements[5],"file.csv");
+    if (!columnFiles && !cmeWebServiceIsRawFileDocumentType(elements[5])) return(415);
+    values[2]=elements[5];
     if (strcmp(method,"GET") && strcmp(method,"HEAD"))
     {
         scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
-        cmeWebServiceSetResponseHeader(responseHeaders,"Allow",cmeHTTPSStorageAllowsWrite(scope) ? "GET, HEAD, POST, DELETE" : "GET, HEAD");
+        cmeWebServiceSetResponseHeader(responseHeaders,"Allow",cmeHTTPSStorageAllowsWrite(scope) && !strcmp(elements[5],"file.raw") ? "GET, HEAD, POST, DELETE" : "GET, HEAD");
         return(405);
     }
-    if (cmeWebServiceV2Query(arguments)) return(400);
+    if (cmeWebServiceV2Query(arguments,columnFiles ? "csv" : "json")) return(400);
     scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
     if (!scope) return(503);
     now=cmeHTTPSStorageClockMs();
     if (now<0) return(503);
-    deadline=now+cmeHTTPSArchiveTimeoutMs;
+    deadline=now+(columnFiles ? 30000 : cmeHTTPSArchiveTimeoutMs);
     values[3]=elements[7];
     used=snprintf(dbPath,sizeof(dbPath),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
     if (used<0 || (size_t)used>=sizeof(dbPath) || cmeDBOpen(dbPath,&db)) goto done;
@@ -2782,7 +2900,12 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
         goto done;
     }
     if (!nrows) { status=404; goto done; }
-    if (cmeHTTPSStorageInventory(rows,ncols,nrows,parts)) goto done;
+    if (cmeHTTPSStorageInventory(rows,ncols,nrows,parts,columnFiles)) goto done;
+    if (columnFiles)
+    {
+        status=cmeWebServiceHTTPSArchiveCSV(scope,parts,nrows,orgKey,deadline,method,responseText,responseHeaders);
+        goto done;
+    }
     if (!strcmp(method,"GET") && cmeCreateSecureTmpFileInDir(&staged,&output,cmeDefaultSecureTmpFilePath,"raw")) goto done;
     for (i=0;i<nrows;i++)
     {
@@ -3294,7 +3417,7 @@ int cmeWebServiceProcessRequest (char **responseText, char **responseFilePath, c
             else if (!strcmp(method,"POST") || !strcmp(method,"DELETE"))
                 *responseCode=cmeWebServiceHTTPSArchiveWrite(responseText,responseHeaders,url,
                     urlElements,numUrlElements,headerElements,argumentElements,storagePath,userId,orgKey,uploadedFile,!strcmp(method,"DELETE"));
-            else *responseCode=cmeWebServiceHTTPSArchive(responseFilePath,responseHeaders,urlElements,numUrlElements,
+            else *responseCode=cmeWebServiceHTTPSArchive(responseText,responseFilePath,responseHeaders,urlElements,numUrlElements,
                 argumentElements,method,storagePath,orgKey);
             cmeWebServiceProcessRequestFree();
             return(*responseCode<300 ? 0 : 1);

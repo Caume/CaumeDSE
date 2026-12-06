@@ -200,31 +200,39 @@ int cmeHTTPSStorageAllowsWrite(const cmeHTTPSStorageScope *scope)
     return(scope && scope->write);
 }
 
-int cmeHTTPSStorageInventory(char **rows, int ncols, int nrows, char ***parts)
+static long cmeArchiveInventoryNumber(const char *value)
 {
-    char expectedCount[12];
+    char *end;
+    long number;
+    if (!value || *value<'1' || *value>'9') return(0);
+    number=strtol(value,&end,10);
+    return(*end || number<1 || number>cmeHTTPSArchiveMaxParts ? 0 : number);
+}
+
+int cmeHTTPSStorageInventory(char **rows, int ncols, int nrows, char ***parts, int columnFiles)
+{
     int i,j;
+    long height;
 
     if (nrows<1 || nrows>cmeHTTPSArchiveMaxParts || ncols!=cmeIDDResourcesDBDocumentsNumCols) return(1);
-    snprintf(expectedCount,sizeof(expectedCount),"%d",nrows);
+    height=cmeArchiveInventoryNumber(rows[ncols+cmeIDDResourcesDBDocuments_totalParts]);
+    if (!height || nrows%height || (!columnFiles && height!=nrows)) return(1);
     for (i=1;i<=nrows;i++)
     {
         char **row=rows+i*ncols;
         const char *name=row[cmeIDDResourcesDBDocuments_columnFile],*salt=row[cmeIDDanydb_salt];
         const char *tag=row[cmeIDDResourcesDBDocuments_partMAC],*id=row[cmeIDDResourcesDBDocuments_partId];
         const char *total=row[cmeIDDResourcesDBDocuments_totalParts],*column=row[cmeIDDResourcesDBDocuments_columnId];
-        char *end;
-        long number;
+        long part=cmeArchiveInventoryNumber(id),col=cmeArchiveInventoryNumber(column),index;
 
-        if (!total || strcmp(total,expectedCount) || !column || strcmp(column,"1") ||
+        if (cmeArchiveInventoryNumber(total)!=height || !col || col>nrows/height || !part || part>height ||
             !salt || strlen(salt)!=cmeDefaultValueSaltCharLen || !cmeIsHexString(salt) ||
-            !tag || strlen(tag)!=64 || !cmeIsHexString(tag) || !cmeHTTPSStoragePartNameValid(name) ||
-            !id || *id<'1' || *id>'9') return(1);
-        number=strtol(id,&end,10);
-        if (*end || number<1 || number>nrows || parts[number-1]) return(1);
+            !tag || strlen(tag)!=64 || !cmeIsHexString(tag) || !cmeHTTPSStoragePartNameValid(name)) return(1);
+        index=(col-1)*height+part-1;
+        if (parts[index]) return(1);
         for (j=0;j<nrows;j++)
             if (parts[j] && !strcmp(parts[j][cmeIDDResourcesDBDocuments_columnFile],name)) return(1);
-        parts[number-1]=row;
+        parts[index]=row;
     }
     return(0);
 }
@@ -641,7 +649,7 @@ static int cmeArchiveStageDeletion(sqlite3 *db, const cmeArchiveWrite *write, co
     int64_t deadline=cmeHTTPSStorageClockMs();
     int i,size,length,result=1;
 
-    if (deadline<0 || cmeHTTPSStorageInventory(rows->data,rows->columns,rows->count,parts) ||
+    if (deadline<0 || cmeHTTPSStorageInventory(rows->data,rows->columns,rows->count,parts,0) ||
         cmeArchiveExclusiveParts(db,write,parts,rows->count)) return(1);
     deadline+=cmeArchiveWriteTimeoutMs;
     if (sqlite3_prepare_v2(db,"INSERT INTO archive_write_parts VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -1885,7 +1893,7 @@ int cmeCSVFileToSecureDB (const char *CSVfName,const int hasColNames,int *numCol
             } \
             if (ppDB) \
             { \
-                for (cont=0;cont<(*numCols);cont++) \
+                for (cont=0;cont<numSQLDBfNames;cont++) \
                 { \
                     cmeDBClose(ppDB[cont]); \
                     ppDB[cont]=NULL; \
@@ -2112,7 +2120,7 @@ int cmeCSVFileToSecureDB (const char *CSVfName,const int hasColNames,int *numCol
         }
         rowStart+=cmeCSVRowBuffer; //Process next block of rows.
         rowEnd+=cmeCSVRowBuffer;
-        cmeCSVFileRowsToMemTableFinal(&elements,*numCols,cycleProcessedRows); //Free element table
+        cmeCSVFileRowsToMemTableFinal(&elements,*numCols,cycleProcessedRows+1); // Include the header row.
         *processedRows+=cycleProcessedRows;
     } while (cycleProcessedRows==cmeCSVRowBuffer);
 

@@ -49,6 +49,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 // ~ DELETE CSVFile
 int cmeDeleteSecureDB (sqlite3 *pResourcesDB,const char *documentId, const char *orgKey, const char *storagePath);
 // Function for unprotecting and importing a secure DB into an insecure SQLite3, memory based, database
+int cmeReconstructColumnFiles(sqlite3 *result, sqlite3 **fragments, int count, const char *orgKey);
 int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *documentId,
                         const char *orgKey, const char *storagePath);
 // Function to get all columns for all registers that match columnValues for each columnNames (after decrypting with orgKey).

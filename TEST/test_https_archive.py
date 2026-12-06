@@ -3,6 +3,8 @@
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import csv
+import io
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -204,7 +206,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                         process.wait(timeout=5)
                 self.assertEqual(process.returncode, 0, 'engine did not shut down cleanly')
 
-    def request(self, port, method, path, fields=None, *, file=None, certificate=True, operation=None):
+    def request(self, port, method, path, fields=None, *, file=None, certificate=True, operation=None, timeout=12):
         query = urlencode(dict(AUTH, **(fields or {})))
         headers = {}
         archive_write = fields and 'archiveAction' in fields
@@ -225,7 +227,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             body = None
             if not archive_write:
                 path = f'{path}?{query}'
-        client = http.client.HTTPSConnection('localhost', port, timeout=12, context=self.client if certificate else
+        client = http.client.HTTPSConnection('localhost', port, timeout=timeout, context=self.client if certificate else
                                              ssl.create_default_context(cafile=CERTS / 'ca.pem'))
         try:
             client.request(method, path, body, headers)
@@ -588,6 +590,47 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'DELETE', path, operation=operation)[0], 204)
                 self.assertEqual(len(origin.deletes), 4)
                 self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
+
+    def test_archive_reads_columnfiles_and_raw_compatible_types(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        csv_doc = STORAGE + '/documentTypes/file.csv/documents/table'
+        text_doc = STORAGE + '/documentTypes/file.txt/documents/text'
+        count = 501 if enabled else 10
+        source = [('first', 'second')] + [(f'first-{i}', f'second,{i}') for i in range(1, count + 1)]
+        stream = io.StringIO()
+        csv.writer(stream).writerows(source)
+        with self.origin() as (origin, base), self.engine(base, CDSE_HTTPS_STORAGE_WRITE='1') as port:
+            self.storage(port, 'POST', 'local', self.local)
+            self.assertEqual(self.request(port, 'POST', csv_doc, {'*resourceInfo': 'fixture'},
+                                          file=stream.getvalue().encode(), timeout=120)[0], 201)
+            csv_parts = list(self.local.iterdir())
+            self.assertEqual(len(csv_parts), 4 if enabled else 2)
+            status, _, local = self.request(port, 'GET', csv_doc + '/content', {'outputType': 'csv'}, timeout=120)
+            self.assertEqual(status, 200)
+            self.assertEqual([tuple(row[1:]) for row in csv.reader(io.StringIO(local.decode()))], source)
+            self.assertEqual(self.request(port, 'POST', text_doc, {'*resourceInfo': 'fixture'}, file=PLAINTEXT)[0], 201)
+            for payload in self.local.iterdir():
+                origin.responses['/objects/' + payload.name] = (200, payload.read_bytes(), {})
+            self.storage(port, 'PUT', 'https-archive', base)
+            path = csv_doc + '/content'
+            self.assertEqual(self.request(port, 'DELETE', path)[0], 405)
+            parser = STORAGE + '/documentTypes/script.python/documents/unsupported/content'
+            self.assertEqual(self.request(port, 'GET', parser)[0], 415)
+            status, headers, body = self.request(port, 'GET', path, {'outputType': 'csv'}, timeout=120)
+            if not enabled:
+                self.assertEqual(status, 503)
+                self.assertEqual(origin.requests, [])
+                return
+            self.assertEqual(status, 200)
+            self.assertIn('text/csv', headers['Content-Type'])
+            self.assertEqual([tuple(row[1:]) for row in csv.reader(io.StringIO(body.decode()))], source)
+            self.assertEqual(self.request(port, 'HEAD', path, timeout=120)[::2], (200, b''))
+            self.assertEqual(self.request(port, 'GET', text_doc + '/content')[::2], (200, PLAINTEXT))
+            part = '/objects/' + csv_parts[-1].name
+            valid = origin.responses.pop(part)
+            self.assertEqual(self.request(port, 'GET', path)[0], 503)
+            origin.responses[part] = (200, valid[1][:-1] + bytes([valid[1][-1] ^ 1]), {})
+            self.assertEqual(self.request(port, 'HEAD', path)[0], 503)
 
     def test_archive_read_and_refusal(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
