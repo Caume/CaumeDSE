@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.78.0
+# Caume Data Security Engine (CaumeDSE) version 2.78.1
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -919,9 +919,63 @@ Each verification and cleanup phase has its own 20-second deadline. A
 different object at an expected name is preserved. Completed retries replay
 the `204` receipt even if a new document now uses the same document ID.
 
-Run the DEBUG archive regression from a build directory with
-`python3 /path/to/source/TEST/test_https_archive.py`. Set
-`CDSE_TEST_HTTPS_ARCHIVE=disabled` to verify refusal with a default build.
+##### Deploy and verify an archive scope
+
+1. **Prepare a read-only canary.** Start with a dedicated local storage and
+   one known document of a supported type. Confirm its content with an
+   authenticated GET and record its checksum. Pause changes to the scope
+   during cutover. Back up ResourcesDB and the sealed parts together, and
+   record the original storage type and `accessPath`.
+2. **Provision origin access.** Give the engine read access to a dedicated
+   HTTPS prefix. Configure the scope and origin CA in the engine service
+   environment. If the origin requires mutual TLS, use a separate origin
+   client certificate and service-readable private key. The certificate on
+   an incoming API request still authenticates the API user. Keep the
+   origin key in a private directory and out of registration fields and
+   logs. Restart the engine and leave archive writes disabled.
+3. **Stage and cut over.** Copy the sealed parts without renaming them and
+   compare the origin bytes with the local copies using the configured
+   origin identity. Update the storage resource with `PUT`, setting
+   `*type=https-archive` and `*accessPath` to the exact configured prefix.
+   Use the normal storage update credentials and preserve the other
+   registration fields. Run HEAD for availability and GET to verify the
+   checksum through the content route. Keep both sets of sealed parts
+   until the verification and rollback drill pass. Repeat for each scope.
+4. **Rehearse read-only rollback.** On the canary, make one part unavailable
+   at the origin and check that GET fails without serving document bytes.
+   Restore the part and verify again, or restore `*type=local` and the
+   previous `*accessPath` while the original sealed parts are intact. Check
+   GET and HEAD again, including after restarting the engine. Before
+   enabling archive writes, rehearse this procedure with a fresh canary.
+
+For a writable scope, keep ResourcesDB, the origin objects and the origin's
+name reservations in the recovery plan. After an outage, restore TLS and
+origin access, then replay pending writes, cancellations, or deletes with
+the original idempotency keys. Use the original file for a write retry.
+Verify the resulting catalog visibility and content before resuming work.
+Once a remote mutation has published, the old local copy can be stale. A
+rollback then requires a consistent catalog and parts snapshot or a verified
+copy of the current registered parts into local storage.
+
+Use the API cancellation and deletion operations for unfinished uploads and
+published documents. Archive replacement leaves superseded parts at the
+origin for in-flight readers. Before reclaiming those parts, verify that
+they have no catalog or pending-operation references, let active reads
+finish, and honor backup retention. Preserve origin name reservations so a
+delayed or replayed write cannot recreate a cleaned object.
+
+The DEBUG deployment test starts with a fresh catalog and local HTTPS
+origin using test certificates. It exercises staging, cutover, a missing
+origin part, and rollback. The same suite covers TLS refusal and interrupted
+write and delete recovery. Configure with `--enable-DEBUG --enable-TESTDATABASE`
+and `--enable-HTTPS-STORAGE`. Build the engine and fixture with
+`make CaumeDSE-debug-tests reprotect-fixture` and run
+`python3 /path/to/source/TEST/test_https_archive.py -v` from the build
+directory. For the default build, omit `--enable-HTTPS-STORAGE` and set
+`CDSE_TEST_HTTPS_ARCHIVE=disabled` when running the suite.
+For the enabled sanitizer profile, add `CC=clang`,
+`--enable-SANITIZERS=address,undefined`, and `--disable-HARDENING` when
+configuring, then run the suite with `ASAN_OPTIONS=detect_leaks=1`.
 
 #### `_get`
 

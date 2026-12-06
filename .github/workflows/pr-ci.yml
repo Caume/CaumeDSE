@@ -196,6 +196,11 @@ jobs:
       - name: Run make check
         run: make check
 
+      - name: Verify local storage and disabled HTTPS archive behavior
+        env:
+          CDSE_TEST_HTTPS_ARCHIVE: disabled
+        run: python3 TEST/test_https_archive.py -v
+
       - name: Run isolated four-client HTTP and HTTPS lifecycles
         timeout-minutes: 6
         run: python3 samples/hsm-db-crypto/cdse_test_manager.py --protocol both
@@ -262,6 +267,38 @@ jobs:
             /tmp/cdse-ci-web-smoke
           if-no-files-found: ignore
           retention-days: 14
+
+  https-archive:
+    name: HTTPS Archive With Sanitizers
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.docs_only != '1'
+    timeout-minutes: 15
+    env:
+      CC: clang
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake build-essential ca-certificates clang gawk \
+            libcrypt-dev libcurl4-openssl-dev libgnutls28-dev libmicrohttpd-dev \
+            libnsl-dev libperl-dev libsqlite3-dev libssl-dev libtool openssl perl pkg-config python3
+
+      - name: Configure and build the enabled DEBUG engine
+        run: |
+          autoreconf -fi
+          ./configure --enable-DEBUG --enable-TESTDATABASE --enable-HTTPS-STORAGE \
+            --enable-SANITIZERS=address,undefined --disable-HARDENING
+          make -j2 CaumeDSE-debug-tests reprotect-fixture
+
+      - name: Verify enabled archive deployment and recovery
+        run: python3 TEST/test_https_archive.py -v
 
   release-build:
     name: Release Build And Install

@@ -1566,7 +1566,7 @@
   - Phase 73 adds `context-witness-key-retain` to atomically replace an existing custody file with the approved staged key ID. Confirm the current checkpoint and staged witness before advancing the pin. Confirm exact retries after lost output. Advance to 2.73.0. Rollback-resistant custody deployment and broader migration acceptance remain open.
   - Phase 73 validation passed 32 checkpoint and copy tests and two HTTPS lifecycle tests in the current-provider DEBUG build. Twelve ASAN/UBSAN tests passed with leak detection in the provider-disabled build. The version, OpenAPI and workflow validators passed.
 
-- [ ] #148 Design and implement an opt-in remote storage provider.
+- [x] #148 Design and implement an opt-in remote storage provider.
   - Source: `filehandling.c`, `common.h`, `README.md` storage `type`, `accessPath`, `accessUser`, and `accessPassword` attributes.
   - Goal: resolve the explicitly unimplemented remote-storage feature rather than treating stored connection metadata as an active backend.
   - Phase 1 selects an opt-in, read-only HTTPS archive via libcurl for registered single-part RAW content. The server binds one organization and storage to one trusted HTTPS prefix. Use server-managed TLS credentials and verify the registered part MAC before decryption. Local storage retains its filesystem provider. Advance to 2.74.0.
@@ -1587,6 +1587,7 @@
     - Implemented in 2.78.0. Legacy CSV/ColumnFile and RAW-compatible documents support GET and HEAD after local registration and cutover. CSV validates the protected grid and reconstructs in memory. RAW writes and deletion use the existing `file.raw` operations. Parser-script and context-bound CSV archive reads return `415`.
     - The enabled and leak-enabled ASAN/UBSAN archive suites passed eight tests each. The default suite passed seven with one provider-only skip. The focused default test also passed after the CSV importer cleanup. Coverage includes a 501-row multipart CSV, local and remote row and column order, RAW-compatible text, and refusal of missing or corrupted ColumnFiles.
   - **6. Validate and document deployment.** Automate enabled and disabled builds, local compatibility, TLS refusals, interruption, and recovery checks. Document credentials, cutover, cleanup, and recovery. Confirm the supported workflows in DEBUG and sanitizer builds and exercise the operator procedure from a fresh setup.
+    - Completed in 2.78.1. PR CI runs the disabled suite in the existing DEBUG build and the enabled suite in a focused leak-enabled ASAN/UBSAN build. The deployment test starts with a fresh catalog, stages a read-only scope, checks cutover, and restores local reads after losing an origin part and restarting the engine. The runbook covers origin credentials, read-only rollback, write and delete retries, and cleanup.
 
 - [ ] #149 Decide the future of the unimplemented HTTP Basic authentication field.
   - Source: `README.md` `basicAuthPwdHash`, `engine_admin.c`, `webservice_interface.c`.
