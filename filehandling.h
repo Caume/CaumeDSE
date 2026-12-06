@@ -64,7 +64,7 @@ void cmeHTTPSStorageInit(void);
 const cmeHTTPSStorageScope *cmeHTTPSStorageResolve(const char *organization, const char *storage, const char *path);
 int cmeHTTPSStorageAllowsWrite(const cmeHTTPSStorageScope *scope);
 int cmeHTTPSStoragePartNameValid(const char *name);
-int cmeHTTPSStorageInventory(char **rows, int ncols, int nrows, char ***parts);
+int cmeHTTPSStorageInventory(char **rows, int ncols, int nrows, char ***parts, int columnFiles);
 int64_t cmeHTTPSStorageClockMs(void);
 int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity,
                           long remainingMs, int *length);

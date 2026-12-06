@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.77.0
+# Caume Data Security Engine (CaumeDSE) version 2.78.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -828,6 +828,27 @@ response directory and sends the file only after every part passes. HEAD
 checks every part without creating a plaintext file. Missing, duplicate,
 invalid, unavailable, or oversized parts cause `503` without document content.
 [libcurl TLS verification](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYHOST.html)
+
+##### Additional archive document types
+
+The `content` route supports GET and HEAD for legacy `file.csv` ColumnFile
+documents and the engine's RAW-compatible file types, including text, JSON,
+PDF, images, and binary files. Register and verify these documents in local
+storage before copying their sealed parts and switching the registration to
+the HTTPS archive. Keep the part filenames and the protected catalog rows.
+
+Archived CSV returns `text/csv` with columns in registration order. Supply
+`outputType=csv` or omit it. The engine validates the complete column and
+part inventory, checks each image against its registered MAC, and
+reconstructs the table in memory. HEAD verifies the same content without
+creating a plaintext file. CSV reads require SQLite deserialization support
+and allow up to 256 ColumnFiles, 2 MiB per file, 16 MiB total, and 30 seconds
+for downloading and authenticating the images.
+RAW-compatible reads use the RAW limits above.
+
+Writes and published deletion apply to `file.raw`. Other supported content
+types return `405` for mutations. Parser scripts and context-bound
+`file.csv.cdse-v2` content return `415` on this archive route.
 
 ##### RAW archive writes
 

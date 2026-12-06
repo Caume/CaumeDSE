@@ -387,18 +387,23 @@ int cmeMemTableToHTMLTableStr (const char** srcMemTable,char **resultHTMLTableSt
 int cmeMemTableToCSVTableStr (const char** srcMemTable,char **resultCSVTableStr,int numColumns,int numRows)
 {
     int cont,cont2;
+    const char *cell,*quote;
 
     for (cont=0;cont<=numRows;cont++) //We include header row.
     {
         for(cont2=0;cont2<numColumns;cont2++)
         {
-            cmeStrConstrAppend(resultCSVTableStr,"\"%s\"",srcMemTable[numColumns*cont+cont2]);
-            if ((cont2+1)<numColumns) //If not the last value of the Row.
+            cell=srcMemTable[(size_t)numColumns*cont+cont2];
+            if (!cell) cell="(null)";
+            if (cmeStrConstrAppend(resultCSVTableStr,"\"")) return(1);
+            while ((quote=strchr(cell,'"')))
             {
-                cmeStrConstrAppend(resultCSVTableStr,",");
+                if (cmeStrConstrAppend(resultCSVTableStr,"%.*s\"\"",(int)(quote-cell),cell)) return(1);
+                cell=quote+1;
             }
+            if (cmeStrConstrAppend(resultCSVTableStr,"%s\"%s",cell,cont2+1<numColumns ? "," : "")) return(1);
         }
-        cmeStrConstrAppend(resultCSVTableStr,"\n");
+        if (cmeStrConstrAppend(resultCSVTableStr,"\n")) return(1);
     }
     return(0);
 }

@@ -93,23 +93,58 @@ static int cmeSecureDBCompareColumnOrder(const void *left, const void *right)
     return(first->index-second->index);
 }
 
+/* Fragment connections remain owned by the caller. Reintegration can reorder them. */
+int cmeReconstructColumnFiles(sqlite3 *result, sqlite3 **fragments, int count, const char *orgKey)
+{
+    char ***data=NULL,***meta=NULL,**table=NULL;
+    int cols=0,rows=-1,currentRows,fields,i,j,status=13;
+
+    if (cmeMemSecureDBReintegrate(fragments,orgKey,count,&cols) || cols<1 || cols>count) return(status);
+    data=calloc((size_t)cols,sizeof(*data));
+    meta=calloc((size_t)cols,sizeof(*meta));
+    if (!data || !meta) goto done;
+    for (i=0;i<cols;i++)
+    {
+        if (cmeMemSecureDBUnprotect(fragments[i],orgKey) ||
+            cmeMemTable(fragments[i],"SELECT * FROM meta ORDER BY id",&meta[i],&currentRows,&fields) ||
+            currentRows<1 || fields!=cmeIDDColumnFileMetaNumCols ||
+            !meta[i][fields+cmeIDDColumnFileMeta_attributeData] ||
+            cmeMemTable(fragments[i],"SELECT * FROM data ORDER BY id",&data[i],&currentRows,&fields) ||
+            (currentRows && fields!=cmeIDDColumnFileDataNumCols) || (rows>=0 && rows!=currentRows)) goto done;
+        rows=currentRows;
+    }
+    if ((size_t)rows+1>SIZE_MAX/sizeof(*table)/(size_t)cols) goto done;
+    table=calloc(((size_t)rows+1)*(size_t)cols,sizeof(*table));
+    if (!table) goto done;
+    for (i=0;i<cols;i++)
+    {
+        table[i]=meta[i][cmeIDDColumnFileMetaNumCols+cmeIDDColumnFileMeta_attributeData];
+        for (j=1;j<=rows;j++)
+            table[(size_t)j*cols+i]=data[i][(size_t)j*cmeIDDColumnFileDataNumCols+cmeIDDColumnFileData_value];
+    }
+    status=cmeMemTableToMemDB(result,(const char **)table,rows,cols,"data");
+done:
+    for (i=0;i<cols;i++)
+    {
+        if (data && data[i]) cmeMemTableFinal(data[i]);
+        if (meta && meta[i]) cmeMemTableFinal(meta[i]);
+    }
+    cmeFree(data);
+    cmeFree(meta);
+    cmeFree(table);
+    return(status);
+}
+
 int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *documentId,
                         const char *orgKey, const char *storagePath)
 {   //IDD v.1.0.21
-    int cont,cont2,result,written,written2,MACLen;
+    int cont,result,written,written2,MACLen;
     int readBytes=0;
     int partMACmismatch=0;
     int numRows=0;
     int numCols=0;
-    int numRowsMeta=0;
-    int numColsMeta=0;
     int dbNumCols=0;
-    int dbNumReintegratedCols=0;
-    int dbNumRows=0;
     char **queryResult=NULL;
-    char ***memDBResultData=NULL;
-    char ***memDBResultMeta=NULL;
-    char **resultMemTable=NULL;
     char **colSQLDBfNames=NULL;
     char **colSQLDBfSalts=NULL;
     char **memFilePartsMACs=NULL;
@@ -118,7 +153,6 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
     char *protectedValueMAC=NULL;
     char *bkpFName=NULL;
     char *query=NULL;
-    char *sqlTableName="data"; //default table name for memory databases
     unsigned char *decodedEncryptedString=NULL;
     sqlite3 **memDBcol=NULL;
     cmeSecureDBColumnOrder *columnOrder=NULL;
@@ -128,7 +162,6 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
             cmeFree(currentDocumentId); \
             cmeFree(currentRawFileContent); \
             cmeFree(protectedValueMAC); \
-            cmeFree(resultMemTable); \
             cmeFree (bkpFName); \
             cmeFree(query); \
             cmeFree (decodedEncryptedString); \
@@ -145,23 +178,6 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
                 } \
                 cmeFree(memDBcol); \
             } \
-            for (cont=0;cont<dbNumReintegratedCols;cont++) \
-            { \
-                if (memDBResultData) \
-                { \
-                    if (memDBResultData[cont]) \
-                    { \
-                        cmeMemTableFinal(memDBResultData[cont]); \
-                    } \
-                } \
-                if (memDBResultMeta) \
-                { \
-                    if (memDBResultMeta[cont]) \
-                    { \
-                        cmeMemTableFinal(memDBResultMeta[cont]); \
-                    } \
-                } \
-            } \
             for (cont=0;cont<dbNumCols;cont++) \
             { \
                 if (colSQLDBfNames) \
@@ -177,8 +193,6 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
                     cmeFree(colSQLDBfSalts[cont]); \
                 } \
             } \
-            cmeFree(memDBResultData); \
-            cmeFree(memDBResultMeta); \
             cmeFree(colSQLDBfNames); \
             cmeFree(memFilePartsMACs); \
             cmeFree(colSQLDBfSalts); \
@@ -187,10 +201,6 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
                 cmeMemTableFinal(queryResult); \
             } \
         } while (0); //Local free() macro.
-                     /*NOTE: No need to free each element in resultMemTable, as they are just pointers to elements
-                      from memDBResultData and memDBResultMeta.
-                      //WIPING SENSITIVE DATA IN MEMORY AFTER USE in colSQLDBfNames!*/
-
     *resultDB=NULL;  //Pointer to results must not point to anything previously! (Caller responsibility).
     //Open empty result DB (we must return at least an empty database in case of error). Caller must close it.
     if (cmeMemDBCreateOpen(resultDB))
@@ -399,75 +409,9 @@ int cmeSecureDBToMemDB (sqlite3 **resultDB, sqlite3 *pResourcesDB,const char *do
         cmeSecureDBToMemDBFree();
         return(0);
     }
-    //Reintegrate columns:
-    result=cmeMemSecureDBReintegrate(memDBcol,orgKey,dbNumCols,&dbNumReintegratedCols);
-    //Generate result table from reintegrated columns:
-    memDBResultMeta=(char ***)malloc(sizeof(char **)*dbNumReintegratedCols);    //We reserve memory for column meta attributes.
-    memDBResultData=(char ***)malloc(sizeof(char **)*dbNumReintegratedCols);    //We reserve memory for column data fields.
-    for (cont=0;cont<dbNumReintegratedCols;cont++)
-    {
-        memDBResultMeta[cont]=NULL;
-        memDBResultData[cont]=NULL;
-        result=cmeMemSecureDBUnprotect(memDBcol[cont],orgKey); //Unprotect secure column DB.
-        if (result) //Error
-        {
-            cmeSecureDBToMemDBFree(); //CLEANUP.
-            return(9);
-        }
-        result=cmeMemTable(memDBcol[cont],"SELECT * FROM meta",&(memDBResultMeta[cont]),
-                           &numRowsMeta,&numColsMeta);
-        if(result) // Error
-        {
-            cmeSecureDBToMemDBFree(); //CLEANUP.
-            return(10);
-        }
-        result=cmeMemTable(memDBcol[cont],"SELECT * FROM data",&(memDBResultData[cont]),
-                           &numRows,&numCols);
-        if(result) // Error
-        {
-            cmeSecureDBToMemDBFree(); //CLEANUP.
-            return(11);
-        }
-        cmeFree(bkpFName);
-    }
-    dbNumRows=numRows;
-    resultMemTable=(char **)malloc(sizeof(char *)*dbNumReintegratedCols*(dbNumRows+1)); //Consider 1 extra row for column names!
-    if (!resultMemTable) //Error
-    {
-        cmeSecureDBToMemDBFree(); //CLEANUP.
-        return(12);
-    }
-    for (cont=0;cont<=dbNumRows;cont++) //Import all data into a single, memory based, database.
-    {
-        for (cont2=0;cont2<dbNumReintegratedCols;cont2++) //Create Table with enough column elements; consider row for column names
-        {
-            if (cont) //Import data
-            {
-                resultMemTable[(cont*dbNumReintegratedCols)+cont2]=memDBResultData[cont2][((cont)*11)+4]; //Col. names are skipped w/ (cont+1)*11)+4....
-            }
-            else //Import column names
-            {
-                resultMemTable[(cont*dbNumReintegratedCols)+cont2]=memDBResultMeta[cont2][5+6];
-            }
-        }
-    }
-    result=cmeMemTableToMemDB (*resultDB, (const char **)resultMemTable, dbNumRows, dbNumReintegratedCols,
-                               sqlTableName);
-    if (result) //Error
-    {
-        cmeSecureDBToMemDBFree(); //CLEANUP.
-        return(13);
-    }
-    //Free the rest of dynamically allocated resources that are no longer needed.
-    for (cont=0;cont<dbNumReintegratedCols;cont++) //Wipe sensitive data after use
-    {
-        if (colSQLDBfNames[cont])
-        {
-            memset(colSQLDBfNames[cont],0,strlen(colSQLDBfNames[cont]));
-        }
-    }
+    result=cmeReconstructColumnFiles(*resultDB,memDBcol,dbNumCols,orgKey);
     cmeSecureDBToMemDBFree();
-    return(0);
+    return(result);
 }
 
 int cmeDeleteSecureDB (sqlite3 *pResourcesDB,const char *documentId, const char *orgKey, const char *storagePath)
