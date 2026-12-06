@@ -59,11 +59,12 @@ int cmeStorageFileRemove (const char *filePath);
 typedef struct cmeHTTPSStorageScope cmeHTTPSStorageScope;
 enum { cmeHTTPSArchiveMaxParts=256, cmeHTTPSArchiveMaxPartBytes=16*1024,
        cmeHTTPSArchiveMaxBytes=cmeHTTPSArchiveMaxParts*cmeMaxRAWDataInPart };
-typedef enum { cmeHTTPSArchiveCreate, cmeHTTPSArchiveReplace, cmeHTTPSArchiveCancel } cmeHTTPSArchiveAction;
+typedef enum { cmeHTTPSArchiveCreate, cmeHTTPSArchiveReplace, cmeHTTPSArchiveCancel, cmeHTTPSArchiveDelete } cmeHTTPSArchiveAction;
 void cmeHTTPSStorageInit(void);
 const cmeHTTPSStorageScope *cmeHTTPSStorageResolve(const char *organization, const char *storage, const char *path);
 int cmeHTTPSStorageAllowsWrite(const cmeHTTPSStorageScope *scope);
 int cmeHTTPSStoragePartNameValid(const char *name);
+int cmeHTTPSStorageInventory(char **rows, int ncols, int nrows, char ***parts);
 int64_t cmeHTTPSStorageClockMs(void);
 int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity,
                           long remainingMs, int *length);

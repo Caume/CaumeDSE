@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.76.0
+# Caume Data Security Engine (CaumeDSE) version 2.77.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -793,7 +793,7 @@ For a single archive scope, set the following environment variables.
 | `CDSE_HTTPS_STORAGE_BASE_URL` | Trusted HTTPS prefix for the encrypted parts |
 | `CDSE_HTTPS_STORAGE_CA_FILE` | Optional PEM CA bundle for the origin. The system trust store is used by default. |
 | `CDSE_HTTPS_STORAGE_CLIENT_CERT`, `CDSE_HTTPS_STORAGE_CLIENT_KEY` | Optional paired PEM paths for origin mutual TLS. Keep the key private. |
-| `CDSE_HTTPS_STORAGE_WRITE` | Set to `1` to allow RAW writes for this scope on a compatible origin. |
+| `CDSE_HTTPS_STORAGE_WRITE` | Set to `1` to allow RAW writes and deletion for this scope on a compatible origin. |
 
 For multiple scopes, set `CDSE_HTTPS_STORAGE_SCOPES_FILE` to the absolute,
 canonical path of a service-owned `0600` regular file in a service-owned
@@ -803,7 +803,7 @@ storage ID, HTTPS prefix ending in `/`, CA bundle path, client certificate
 path, and client key path. Leave the CA field empty for system trust. Leave
 both client credential fields empty when the origin does not require mutual
 TLS. Use absolute paths for TLS files. Add the literal seventh field `write`
-to enable RAW writes for that row.
+to enable RAW writes and deletion for that row.
 
 ```bash
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -874,8 +874,29 @@ while cleanup remains pending. Retry it with the same key and user.
 
 Readers continue to see the previous registration while a replacement is
 pending. Publication switches all parts in one catalog transaction. The
-origin retains previously published objects for in-flight readers. The
-cancellation action applies only to unpublished objects.
+origin retains the superseded objects for in-flight readers.
+
+##### Delete a published RAW archive document
+
+On a write-enabled scope, send `DELETE` to the same `file.raw` content route
+with the normal credentials, DELETE permission, and a fresh 32-character
+lowercase hexadecimal `Idempotency-Key`. Use a dedicated origin prefix for
+each scope and assign each object to one document. Avoid origin aliases and
+shared physical objects across scopes.
+
+The engine checks for catalog references within the scope and verifies every
+part against its registered MAC before recording the deletion. If verification
+fails, the registration stays visible and the engine sends no origin DELETE.
+After verification, one ResourcesDB transaction saves the sealed parts for
+recovery and removes the registration. GET and HEAD then return `404`, and
+the engine blocks new writes to that document while cleanup is pending.
+
+The engine uses the same conditional DELETE contract described above. A
+completed operation returns `204`. If cleanup is interrupted or returns
+`503`, retry with the same user and operation key after restoring the origin.
+Each verification and cleanup phase has its own 20-second deadline. A
+different object at an expected name is preserved. Completed retries replay
+the `204` receipt even if a new document now uses the same document ID.
 
 Run the DEBUG archive regression from a build directory with
 `python3 /path/to/source/TEST/test_https_archive.py`. Set
