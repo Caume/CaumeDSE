@@ -2670,7 +2670,7 @@ static int cmeWebServiceHTTPSArchiveRoute(const char **elements, int count)
 
 static int cmeWebServiceHTTPSArchiveWrite(char **responseText, char ***responseHeaders, const char *url,
     const char **elements, int count, const char **headers, const char **arguments, const char *storagePath,
-    const char *user, const char *orgKey, const char *uploadedFile)
+    const char *user, const char *orgKey, const char *uploadedFile, int deleting)
 {
     static const char *keys[]={"userId","orgId","orgKey","archiveAction","file"};
     const cmeHTTPSStorageScope *scope;
@@ -2696,6 +2696,11 @@ static int cmeWebServiceHTTPSArchiveWrite(char **responseText, char ***responseH
         operation=headers[i+1];
     }
     if (!operation || strlen(operation)!=32 || strspn(operation,"0123456789abcdef")!=32) return(400);
+    if (deleting)
+    {
+        if (cmeWebServiceV2Query(arguments) || strlen(elements[7])>512) return(400);
+        return(cmeHTTPSStorageWrite(scope,elements[7],user,orgKey,operation,cmeHTTPSArchiveDelete,NULL));
+    }
     for (i=0;i<cmeWSURIMaxArguments && arguments[i];i+=2)
     {
         for (key=0;key<sizeof(keys)/sizeof(keys[0]);key++) if (!strcmp(keys[key],arguments[i])) break;
@@ -2715,35 +2720,6 @@ static int cmeWebServiceHTTPSArchiveWrite(char **responseText, char ***responseH
     status=cmeHTTPSStorageWrite(scope,elements[7],user,orgKey,operation,action,uploadedFile);
     if (status==200 || status==201) cmeWebServiceSetResponseHeader(responseHeaders,"Engine-results","1");
     return(status);
-}
-
-static int cmeWebServiceHTTPSArchiveInventory(char **rows, int ncols, int nrows, char ***parts)
-{
-    char expectedCount[12];
-    int i,j;
-
-    if (nrows<1 || nrows>cmeHTTPSArchiveMaxParts || ncols!=cmeIDDResourcesDBDocumentsNumCols) return(1);
-    snprintf(expectedCount,sizeof(expectedCount),"%d",nrows);
-    for (i=1;i<=nrows;i++)
-    {
-        char **row=rows+i*ncols;
-        const char *name=row[cmeIDDResourcesDBDocuments_columnFile],*salt=row[cmeIDDanydb_salt];
-        const char *tag=row[cmeIDDResourcesDBDocuments_partMAC],*id=row[cmeIDDResourcesDBDocuments_partId];
-        const char *total=row[cmeIDDResourcesDBDocuments_totalParts],*column=row[cmeIDDResourcesDBDocuments_columnId];
-        char *end;
-        long number;
-
-        if (!total || strcmp(total,expectedCount) || !column || strcmp(column,"1") ||
-            !salt || strlen(salt)!=cmeDefaultValueSaltCharLen || !cmeIsHexString(salt) ||
-            !tag || strlen(tag)!=64 || !cmeIsHexString(tag) || !cmeHTTPSStoragePartNameValid(name) ||
-            !id || *id<'1' || *id>'9') return(1);
-        number=strtol(id,&end,10);
-        if (*end || number<1 || number>nrows || parts[number-1]) return(1);
-        for (j=0;j<nrows;j++)
-            if (parts[j] && !strcmp(parts[j][cmeIDDResourcesDBDocuments_columnFile],name)) return(1);
-        parts[number-1]=row;
-    }
-    return(0);
 }
 
 static int cmeWebServiceHTTPSArchivePart(const cmeHTTPSStorageScope *scope, char **row, const char *orgKey,
@@ -2787,7 +2763,7 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
     if (strcmp(method,"GET") && strcmp(method,"HEAD"))
     {
         scope=cmeHTTPSStorageResolve(elements[1],elements[3],storagePath);
-        cmeWebServiceSetResponseHeader(responseHeaders,"Allow",cmeHTTPSStorageAllowsWrite(scope) ? "GET, HEAD, POST" : "GET, HEAD");
+        cmeWebServiceSetResponseHeader(responseHeaders,"Allow",cmeHTTPSStorageAllowsWrite(scope) ? "GET, HEAD, POST, DELETE" : "GET, HEAD");
         return(405);
     }
     if (cmeWebServiceV2Query(arguments)) return(400);
@@ -2806,7 +2782,7 @@ static int cmeWebServiceHTTPSArchive(char **responseFilePath, char ***responseHe
         goto done;
     }
     if (!nrows) { status=404; goto done; }
-    if (cmeWebServiceHTTPSArchiveInventory(rows,ncols,nrows,parts)) goto done;
+    if (cmeHTTPSStorageInventory(rows,ncols,nrows,parts)) goto done;
     if (!strcmp(method,"GET") && cmeCreateSecureTmpFileInDir(&staged,&output,cmeDefaultSecureTmpFilePath,"raw")) goto done;
     for (i=0;i<nrows;i++)
     {
@@ -3315,8 +3291,9 @@ int cmeWebServiceProcessRequest (char **responseText, char **responseFilePath, c
 #endif
                ) *responseCode=403;
             else if (!powerStatus) *responseCode=503;
-            else if (!strcmp(method,"POST")) *responseCode=cmeWebServiceHTTPSArchiveWrite(responseText,responseHeaders,url,
-                urlElements,numUrlElements,headerElements,argumentElements,storagePath,userId,orgKey,uploadedFile);
+            else if (!strcmp(method,"POST") || !strcmp(method,"DELETE"))
+                *responseCode=cmeWebServiceHTTPSArchiveWrite(responseText,responseHeaders,url,
+                    urlElements,numUrlElements,headerElements,argumentElements,storagePath,userId,orgKey,uploadedFile,!strcmp(method,"DELETE"));
             else *responseCode=cmeWebServiceHTTPSArchive(responseFilePath,responseHeaders,urlElements,numUrlElements,
                 argumentElements,method,storagePath,orgKey);
             cmeWebServiceProcessRequestFree();

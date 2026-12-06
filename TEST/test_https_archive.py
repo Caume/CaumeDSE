@@ -82,17 +82,23 @@ class ArchiveOrigin(BaseHTTPRequestHandler):
     def do_DELETE(self):
         with self.server.write_lock:
             self.server.deletes.append(self.path)
+            attempt = len(self.server.deletes)
             existing = self.server.responses.get(self.path)
             known_tag = self.server.tombstones.get(self.path)
             if existing:
                 known_tag = '"' + hashlib.sha256(existing[1]).hexdigest() + '"'
             condition = self.headers.get('If-Match')
-            if not condition or (known_tag and condition != known_tag):
+            if attempt in self.server.fail_deletes:
+                status = 503
+            elif not condition or (known_tag and condition != known_tag):
                 status = 412
             else:
                 self.server.responses.pop(self.path, None)
                 self.server.tombstones[self.path] = condition
                 status = 204
+        if status == 204 and attempt in self.server.lost_deletes:
+            self.close_connection = True
+            return
         self.send_response(status)
         self.send_header('Content-Length', '0')
         self.end_headers()
@@ -146,6 +152,8 @@ class HTTPSArchiveTests(unittest.TestCase):
             server.deletes = []
             server.tombstones = {}
             server.fail_puts = set()
+            server.fail_deletes = set()
+            server.lost_deletes = set()
             server.lost_receipts = set()
             server.before_put = None
             server.write_lock = threading.Lock()
@@ -527,6 +535,59 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.deletes, [first, second, first, second])
                 self.assertEqual(list(origin.responses), [unrelated])
                 self.assertEqual(self.request(port, 'GET', path)[0], 404)
+
+    def test_published_archive_deletion_recovers_after_restart(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        doc = DOCUMENTS + '/delete-me'
+        path = doc + '/content'
+        operation = '6' * 32
+        plaintext = b'published\0\xfe' * 400
+        unrelated = '/objects/' + 'b' * 64
+        with self.origin() as (origin, base):
+            with self.engine(base, CDSE_HTTPS_STORAGE_WRITE='1') as port:
+                self.storage(port, 'POST', 'local', self.local)
+                self.assertEqual(self.request(port, 'POST', doc,
+                                              {'*resourceInfo': 'fixture'}, file=plaintext)[0], 201)
+                objects = {'/objects/' + p.name: (200, p.read_bytes(), {}) for p in self.local.iterdir()}
+                self.assertEqual(len(objects), 2)
+                origin.responses.update(objects)
+                origin.responses[unrelated] = (200, b'unrelated', {})
+                self.storage(port, 'PUT', 'https-archive', base)
+                self.assertEqual(self.request(port, 'DELETE', path)[0], 400)
+                self.assertIn(self.request(port, 'DELETE', path, operation=operation, certificate=False)[0], (401, 403))
+                if not enabled:
+                    self.assertEqual(self.request(port, 'DELETE', path, operation=operation)[0], 503)
+                    self.assertEqual(origin.requests, [])
+                    self.assertEqual(origin.deletes, [])
+                    return
+                damaged = next(iter(objects))
+                origin.responses[damaged] = (200, b'foreign', {})
+                self.assertEqual(self.request(port, 'DELETE', path, operation=operation)[0], 503)
+                self.assertEqual(origin.deletes, [])
+                origin.responses[damaged] = objects[damaged]
+                self.assertEqual(self.request(port, 'GET', path)[::2], (200, plaintext))
+
+                origin.lost_deletes.add(1)
+                origin.fail_deletes.add(2)
+                self.assertEqual(self.request(port, 'DELETE', path, operation=operation)[0], 503)
+                self.assertEqual(set(origin.deletes), set(objects))
+                first, second = origin.deletes
+                self.assertNotIn(first, origin.responses)
+                self.assertEqual(origin.responses[second], objects[second])
+                for method in ('GET', 'HEAD'):
+                    self.assertEqual(self.request(port, method, path)[0], 404)
+                self.assertEqual(self.archive_write(port, path, 'create', '7' * 32, PLAINTEXT), 409)
+                self.assertEqual(self.archive_write(port, path, 'cancel', operation), 409)
+
+            with self.engine(base, CDSE_HTTPS_STORAGE_WRITE='1') as port:
+                self.assertEqual(self.request(port, 'DELETE', path, operation=operation)[0], 204)
+                self.assertEqual(set(origin.tombstones), set(objects))
+                self.assertEqual(list(origin.responses), [unrelated])
+                self.assertEqual(len(origin.deletes), 4)
+                self.assertEqual(self.archive_write(port, path, 'create', '7' * 32, PLAINTEXT), 201)
+                self.assertEqual(self.request(port, 'DELETE', path, operation=operation)[0], 204)
+                self.assertEqual(len(origin.deletes), 4)
+                self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
 
     def test_archive_read_and_refusal(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'

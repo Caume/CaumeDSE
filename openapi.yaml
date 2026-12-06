@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.76.0
+  version: 2.77.0
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -1015,6 +1015,35 @@ paths:
           description: The RAW file exceeds the archive size limit.
         "503":
           description: Publication or cleanup could not complete. Retry the same operation key and inputs.
+    delete:
+      tags: [Document content]
+      summary: Delete a published RAW document from a write-enabled HTTPS archive.
+      description: The engine verifies the registered parts, removes the catalog registration, and performs retryable conditional cleanup.
+      parameters:
+        - $ref: "#/components/parameters/userId"
+        - $ref: "#/components/parameters/orgId"
+        - $ref: "#/components/parameters/orgKey"
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{32}$'
+      responses:
+        "204":
+          description: Cleanup completed or a completed deletion was replayed.
+        "400":
+          description: Invalid parameters or operation key.
+        "403":
+          description: Access to the operation is denied.
+        "404":
+          description: The published document or deletion operation was not found.
+        "405":
+          description: The archive scope is read-only.
+        "409":
+          description: The request conflicts with the operation, document, or configured archive prefixes.
+        "503":
+          description: Verification or cleanup could not complete. Retry with the same operation key.
     options:
       tags: [Document content]
       summary: Return supported methods for content.
