@@ -1074,7 +1074,7 @@ int cmePostProtectDBRegister (sqlite3 *pDB, const char *tableName, const char **
         cmePostProtectDBRegisterFree();
         return(2);
     }
-    if (cmeSQLRows(pDB,"BEGIN TRANSACTION;",NULL,NULL))
+    if (cmeSQLRows(pDB,"SAVEPOINT cdse_protected_insert;",NULL,NULL))
     {
 #ifdef ERROR_LOG
         fprintf(stderr,"CaumeDSE Error: cmePostProtectDBRegister(), cmeSQLRows() Error, can't "
@@ -1114,7 +1114,7 @@ int cmePostProtectDBRegister (sqlite3 *pDB, const char *tableName, const char **
                 fprintf(stderr,"CaumeDSE Error: cmePostProtectDBRegister(), sqlite3_bind_text() Error, can't "
                         "bind column %s in table: %s: %s!\n",columnNames[cont],tableName,sqlite3_errmsg(pDB));
 #endif
-                cmeSQLRows(pDB,"ROLLBACK;",NULL,NULL);
+                cmeSQLRows(pDB,"ROLLBACK TO cdse_protected_insert; RELEASE cdse_protected_insert;",NULL,NULL);
                 cmePostProtectDBRegisterFree();
                 return(4);
             }
@@ -1132,17 +1132,17 @@ int cmePostProtectDBRegister (sqlite3 *pDB, const char *tableName, const char **
         fprintf(stderr,"CaumeDSE Error: cmePostProtectDBRegister(), sqlite3_step() Error, can't "
                 "create register in table: %s with sql statement %s: %s!\n",tableName,sqlStatement,sqlite3_errmsg(pDB));
 #endif
-        cmeSQLRows(pDB,"ROLLBACK;",NULL,NULL);
+        cmeSQLRows(pDB,"ROLLBACK TO cdse_protected_insert; RELEASE cdse_protected_insert;",NULL,NULL);
         cmePostProtectDBRegisterFree();
         return(5);
     }
-    if (cmeSQLRows(pDB,"COMMIT;",NULL,NULL))
+    if (cmeSQLRows(pDB,"RELEASE cdse_protected_insert;",NULL,NULL))
     {
 #ifdef ERROR_LOG
         fprintf(stderr,"CaumeDSE Error: cmePostProtectDBRegister(), cmeSQLRows() Error, can't "
                 "commit transaction for table: %s!\n",tableName);
 #endif
-        cmeSQLRows(pDB,"ROLLBACK;",NULL,NULL);
+        cmeSQLRows(pDB,"ROLLBACK TO cdse_protected_insert; RELEASE cdse_protected_insert;",NULL,NULL);
         cmePostProtectDBRegisterFree();
         return(6);
     }

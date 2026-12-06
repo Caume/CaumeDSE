@@ -782,371 +782,71 @@ int cmeSetupEngineAdminDBs ()
     return(0);
 }
 
-int cmeRegisterSecureDBorFile (const char **SQLDBfNames, const int numSQLDBfNames, const char **SQLDBfSalts, const char **SQLDBpartMAC,
-                               const int numSQLDBparts, const char *orgKey, const char *userId, const char *orgId, const char *resourceInfo,
-                               const char *type, const char *documentId, const char *storageId, const char *orgResourceId)
-{   //IDD ver. 1.0.21
-    int cont,cont2,result,written,written2;
-    int numRows=0;
-    int numColumns=0;
-    time_t timeStamp=0;
-    const int numDocumentDBProtectedCols=cmeIDDResourcesDBDocuments_columnId-1; //Protected document columns handled here, except ID and salt.
-    const char dbFName[]="ResourcesDB";
-    sqlite3 *currentDB=NULL;
-    sqlite3 *saveDB=NULL;
-    char *currentDBName=NULL;
-    char *currentProtectedData=NULL;
-    char *currentDataMAC=NULL;
-    char *sqlQuery=NULL;
-    char *partId=NULL;              //Will contain the text equivalent of the part number of each column file
-    char *totalParts=NULL;          //Will contain the text equivalent total parts per column of each column file
-    char *lastModified=NULL;        //Will contain the text equivalent of current date (timestamp)
-    char *columnId=NULL;            //Will contain the text equivalent of the column number, so that each part can be reassembled within the corresponding column.
-    char *documentIdLookup=NULL;
-    char *storageIdLookup=NULL;
-    char *orgResourceIdLookup=NULL;
-    char **sqlTable=NULL;
-    unsigned char **currentMACProtectedSaltedData=NULL;
-    unsigned char *hexStrSalt=NULL;
-    const char *resourcesDBFilterColumns[]={"userId","orgId","salt","_get","_post","_put","_delete",
-                                            "_head","_options","userResourceId","orgResourceId"};
-    #define cmeRegisterSecureDBFree() \
-        { \
-            cmeFree(currentDBName); \
-            cmeFree(sqlQuery); \
-            cmeFree(partId); \
-            cmeFree(totalParts); \
-            cmeFree(lastModified); \
-            cmeFree(columnId); \
-            cmeFree(documentIdLookup); \
-            cmeFree(storageIdLookup); \
-            cmeFree(orgResourceIdLookup); \
-            cmeFree(hexStrSalt); \
-            cmeFree(currentProtectedData); \
-            cmeFree(currentDataMAC); \
-            if (currentMACProtectedSaltedData) \
-            { \
-                for (cont=0;cont<numDocumentDBProtectedCols;cont++) \
-                { \
-                    cmeFree(currentMACProtectedSaltedData[cont]); \
-                } \
-                cmeFree(currentMACProtectedSaltedData); \
-            } \
-            if (sqlTable) \
-            { \
-                cmeMemTableFinal(sqlTable); \
-            } \
-            if (currentDB) \
-            { \
-                cmeDBClose(currentDB); \
-                currentDB=NULL; \
-            } \
-            if (saveDB) \
-            { \
-                cmeDBClose(saveDB); \
-                saveDB=NULL; \
-            } \
-        } //Local free() macro
+/* The caller owns the transaction, including replacement of any previous parts. */
+int cmeRegisterSecureDBParts(sqlite3 *db, const char **names, int count, const char **salts, const char **macs,
+                            int parts, const char *orgKey, const char *userId, const char *orgId, const char *resourceInfo,
+                            const char *type, const char *document, const char *storage, const char *organization)
+{
+    static const char *columns[]={"userId","orgId","salt","resourceInfo","columnFile","type","documentId","storageId",
+        "orgResourceId","partMAC","totalParts","partId","lastModified","columnId"};
+    const char *values[]={userId,orgId,NULL,resourceInfo,NULL,type,document,storage,organization,NULL,NULL,NULL,NULL,NULL};
+    char total[16],part[16],column[16],modified[32],*lookup[3]={NULL};
+    sqlite3_stmt *update=NULL;
+    int i,width,result=1;
 
-    currentMACProtectedSaltedData=(unsigned char **)malloc((sizeof(unsigned char *))*numDocumentDBProtectedCols);
-    for (cont=0;cont<numDocumentDBProtectedCols;cont++) //Initialize pointers.
+    if (parts<1 || count<parts || count%parts || cmeEnsureResourcesDBDocumentLookups(db)) return(1);
+    width=count/parts;
+    snprintf(total,sizeof(total),"%d",parts);
+    snprintf(modified,sizeof(modified),"%lld",(long long)time(NULL));
+    values[10]=total; values[11]=part; values[12]=modified; values[13]=column;
+    if (cmeGetProtectDBLookupValue("documentId",document,orgKey,&lookup[0]) ||
+        cmeGetProtectDBLookupValue("storageId",storage,orgKey,&lookup[1]) ||
+        cmeGetProtectDBLookupValue("orgResourceId",organization,orgKey,&lookup[2]) ||
+        sqlite3_prepare_v2(db,"UPDATE documents SET documentIdLookup=?1, storageIdLookup=?2, orgResourceIdLookup=?3 "
+            "WHERE id=?4",-1,&update,NULL)!=SQLITE_OK) goto done;
+    if (sqlite3_bind_text(update,1,lookup[0],-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(update,2,lookup[1],-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(update,3,lookup[2],-1,SQLITE_STATIC)!=SQLITE_OK) goto done;
+    for (i=0;i<count;i++)
     {
-        currentMACProtectedSaltedData[cont]=NULL;
+        values[2]=salts ? salts[i] : NULL;
+        values[4]=names[i];
+        values[9]=macs[i];
+        snprintf(part,sizeof(part),"%d",i/width+1);
+        snprintf(column,sizeof(column),"%d",i%width+1);
+        if (cmePostProtectDBRegister(db,"documents",columns,values,sizeof(columns)/sizeof(columns[0]),orgKey) ||
+            sqlite3_bind_int64(update,4,sqlite3_last_insert_rowid(db))!=SQLITE_OK ||
+            sqlite3_step(update)!=SQLITE_DONE || sqlite3_changes(db)!=1 || sqlite3_reset(update)!=SQLITE_OK) goto done;
     }
-    cmeStrConstrAppend(&currentDBName,"%s%s",cmeDefaultFilePath,dbFName);
-    result=cmeDBOpen(currentDBName,&currentDB);
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeSetupEngineAdminDBs(), cmeDBOpen() failed "
-                "with Engine Admin. DB file: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(1);
-    }
-    result=cmeEnsureResourcesDBDocumentLookups(currentDB);
-    if (result)
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeEnsureResourcesDBDocumentLookups() failed "
-                "with Engine Admin. DB file: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(1);
-    }
-    //Register rows
-    {
-        cmeStrConstrAppend(&totalParts,"%d",numSQLDBparts); //Set text variable with total number of parts (i.e. column fragments)
-        timeStamp=time(NULL);
-        cmeStrConstrAppend(&lastModified,"%ld",timeStamp);  //Set text of current timestamp (unix time_t format).
-        for (cont=0; cont<numSQLDBfNames; cont++) //process column values and insert them into ResourcesDB
-        {
-            cmeFree(hexStrSalt);
-            if (SQLDBfSalts) //Salts were provided (e.g. for raw files), so use them
-            {
-                cmeStrConstrAppend((char **)&hexStrSalt,"%s",SQLDBfSalts[cont]); //Use corresponding salt.
-            }
-            else //Otherwise, generate own salt for current SQLDBfName.
-            {
-                cmeGetRndSaltAnySize((char **)&hexStrSalt,cmeDefaultSecureDBSaltLen);
-            }
-            cmeFree(columnId);
-            cmeStrConstrAppend(&columnId,"%d",(cont%(numSQLDBfNames/numSQLDBparts))+1);
-            cmeFree(partId);
-            cmeStrConstrAppend(&partId,"%d",(cont/(numSQLDBfNames/numSQLDBparts))+1);
-            //Encrypt with salt each column; then generate its MAC and finally concatenate MAC+EncryptedSaltedValue in currentMACProtectedSaltedData[]:
-            cmeProtectDBSaltedValue(userId,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);            //userId.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[0],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(orgId,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);             //orgId.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[1],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(resourceInfo,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);      //resourceInfo.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[2],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(type,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);              //type.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[3],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(documentId,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);        //documentId.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[4],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(storageId,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);         //storageId.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[5],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(orgResourceId,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);     //orgResourceId.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[6],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(lastModified,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);      //lastModified.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[7],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(columnId,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);          //columnId.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[8],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(totalParts,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);        //totalParts.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[9],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(SQLDBfNames[cont],&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);     //columnFile.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[10],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(SQLDBpartMAC[cont],&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);    //partMAC.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[11],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeProtectDBSaltedValue(partId,&currentProtectedData,cmeDefaultEncAlg,(char **)&hexStrSalt,orgKey,&written);            //partId.
-            cmeHMACByteString((const unsigned char *)currentProtectedData,(unsigned char **)&currentDataMAC,written,
-                              &written2,cmeDefaultMACAlg,(char **)&hexStrSalt,orgKey);
-            cmeStrConstrAppend((char **)&currentMACProtectedSaltedData[12],"%s%s",currentDataMAC,currentProtectedData);
-            cmeFree(currentDataMAC);
-            cmeFree(currentProtectedData);
-            cmeFree(documentIdLookup);
-            cmeFree(storageIdLookup);
-            cmeFree(orgResourceIdLookup);
-            if (cmeGetProtectDBLookupValue(cmeIDDResourcesDBDocuments_documentId_name,documentId,orgKey,&documentIdLookup) ||
-                cmeGetProtectDBLookupValue(cmeIDDResourcesDBDocuments_storageId_name,storageId,orgKey,&storageIdLookup) ||
-                cmeGetProtectDBLookupValue(cmeIDDResourcesDBDocuments_orgResourceId_name,orgResourceId,orgKey,&orgResourceIdLookup))
-            {
-#ifdef ERROR_LOG
-                fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeGetProtectDBLookupValue() Error, can't "
-                        "compute document lookup values!\n");
-#endif
-                cmeRegisterSecureDBFree();
-                return(2);
-            }
-            // Insert row in database:
-            cmeStrConstrAppend(&sqlQuery,"BEGIN TRANSACTION; " //Parameters sanitized by protection (Encryption+B64 conversion).
-                                "INSERT INTO documents (id, userId, orgId, salt, resourceInfo,"
-                                " columnFile, type, documentId, storageId, orgResourceId, partMAC,"
-                                " totalParts, partId, lastModified, columnId,"
-                                " documentIdLookup, storageIdLookup, orgResourceIdLookup)"
-                                "VALUES (NULL,'%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s');"
-                                "COMMIT;",currentMACProtectedSaltedData[0],currentMACProtectedSaltedData[1],hexStrSalt,
-                                currentMACProtectedSaltedData[2],currentMACProtectedSaltedData[10],currentMACProtectedSaltedData[3],
-                                currentMACProtectedSaltedData[4],currentMACProtectedSaltedData[5],currentMACProtectedSaltedData[6],
-                                currentMACProtectedSaltedData[11],currentMACProtectedSaltedData[9],currentMACProtectedSaltedData[12],
-                                currentMACProtectedSaltedData[7],currentMACProtectedSaltedData[8],
-                                documentIdLookup,storageIdLookup,orgResourceIdLookup);
-            if (cmeSQLRows(currentDB,sqlQuery,NULL,NULL)) //insert row.
-            {
-#ifdef ERROR_LOG
-                fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeSQLRows() Error, can't "
-                        "insert row in DB file %s!\n",currentDBName);
-#endif
-                cmeRegisterSecureDBFree();
-                return(2);
-            }
-            cmeFree(sqlQuery);
-            for (cont2=0;cont2<numDocumentDBProtectedCols;cont2++) //Clear protected values placeholders for next iteration.
-            {
-                cmeFree(currentMACProtectedSaltedData[cont2]);
-            }
-        }
-    }
-    result=cmeMemDBCreateOpen(&saveDB);
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeSetupEngineAdminDBs(), cmeDBCreateOpen() failed "
-                "with Engine Admin. DB file: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(3);
-    }
-    //Shuffle encrypted registers in document table after this insertion (we will copy the other tables as well):
-    //Process (copy+shuffle) table documents:
-    result=cmeMemTable(currentDB, //cmeMemTable uses sqlite3_prepare_v2 which returns column names even for empty tables.
-                       "SELECT userId, orgId, salt, resourceInfo, columnFile, type, documentId, storageId,"
-                       " orgResourceId, partMAC, totalParts, partId, lastModified, columnId,"
-                       " documentIdLookup, storageIdLookup, orgResourceIdLookup FROM documents;",
-                       &sqlTable,&numRows,&numColumns); //We need to skip id, as it will be inserted by cmeMemTableToMemDB()
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeMemTable() Error, can't "
-                "'select * from documents' in ResourcesDB: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(4);
-    }
-    else //Call Shuffling algorithm; ignore first row (headers); first column (id) has already been ignored in SELECT FROM documents.
-    {
-        cmeMemTableShuffle(sqlTable,numRows,numColumns,1,0);
-    }
-    result=cmeMemTableToMemDB(saveDB,(const char **)sqlTable,numRows,numColumns,"documents");
-    cmeMemTableFinal(sqlTable);
-    sqlTable=NULL;
-    //Process (copy) table users:
-    result=cmeMemTable(currentDB,"SELECT userId, orgId, salt, resourceInfo, certificate, publicKey,"
-                       "userResourceId, basicAuthPwdHash, oauthConsumerKey, oauthConsumerSecret, orgResourceId FROM users;",
-                       &sqlTable,&numRows,&numColumns); //We need to skip id, as it will be inserted by cmeMemTableToMemDB()
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeMemTable() Error, can't "
-                "'select * from users' in ResourcesDB: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(5);
-    }
-    result=cmeMemTableToMemDB(saveDB,(const char **)sqlTable,numRows,numColumns,"users");
-    cmeMemTableFinal(sqlTable);
-    sqlTable=NULL;
-    //Process (copy) table organizations:
-    result=cmeMemTable(currentDB,"SELECT userId, orgId, salt, resourceInfo, certificate,"
-                       "publicKey, orgResourceId FROM organizations;",
-                       &sqlTable,&numRows,&numColumns); //We need to skip id, as it will be inserted by cmeMemTableToMemDB()
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeMemTable() Error, can't "
-                "'select * from organizations' in ResourcesDB: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(6);
-    }
-    result=cmeMemTableToMemDB(saveDB,(const char **)sqlTable,numRows,numColumns,"organizations");
-    cmeMemTableFinal(sqlTable);
-    sqlTable=NULL;
-    //Process (copy) table storage:
-    result=cmeMemTable(currentDB,"SELECT userId, orgId, salt, resourceInfo, location, type, storageId, "
-                       "accessPath, accessUser, accessPassword, orgResourceId FROM storage;",
-                       &sqlTable,&numRows,&numColumns); //We need to skip id, as it will be inserted by cmeMemTableToMemDB()
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeMemTable() Error, can't "
-                "'select * from storage' in ResourcesDB: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(7);
-    }
-    result=cmeMemTableToMemDB(saveDB,(const char **)sqlTable,numRows,numColumns,"storage");
-    cmeMemTableFinal(sqlTable);
-    sqlTable=NULL;
-    //Process (copy) table filterWhitelist:
-    result=cmeMemTable(currentDB,"SELECT userId, orgId, salt, _get, _post, _put, _delete, _head, "
-                       "_options, userResourceId, orgResourceId FROM filterWhitelist;",
-                       &sqlTable,&numRows,&numColumns); //We need to skip id, as it will be inserted by cmeMemTableToMemDB()
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeMemTable() Error, can't "
-                "'select * from filterWhitelist' in ResourcesDB: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(8);
-    }
-    if (numColumns)
-    {
-        result=cmeMemTableToMemDB(saveDB,(const char **)sqlTable,numRows,numColumns,"filterWhitelist");
-    }
-    else
-    {
-        result=cmeMemTableToMemDB(saveDB,resourcesDBFilterColumns,0,11,"filterWhitelist");
-    }
-    cmeMemTableFinal(sqlTable);
-    sqlTable=NULL;
-    //Process (copy) table filterBlacklist:
-    result=cmeMemTable(currentDB,"SELECT userId, orgId, salt, _get, _post, _put, _delete, _head, "
-                       "_options, userResourceId, orgResourceId FROM filterBlacklist;",
-                       &sqlTable,&numRows,&numColumns); //We need to skip id, as it will be inserted by cmeMemTableToMemDB()
-    if (result) //Error
-    {
-#ifdef ERROR_LOG
-        fprintf(stderr,"CaumeDSE Error: cmeRegisterSecureDB(), cmeMemTable() Error, can't "
-                "'select * from filterBlacklist' in ResourcesDB: %s!\n",currentDBName);
-#endif
-        cmeRegisterSecureDBFree();
-        return(9);
-    }
-    if (numColumns)
-    {
-        result=cmeMemTableToMemDB(saveDB,(const char **)sqlTable,numRows,numColumns,"filterBlacklist");
-    }
-    else
-    {
-        result=cmeMemTableToMemDB(saveDB,resourcesDBFilterColumns,0,11,"filterBlacklist");
-    }
-    cmeMemTableFinal(sqlTable);
-    sqlTable=NULL;
-    //Save new ResourcesDB file and end:
-    cmeMemDBLoadOrSave(saveDB,currentDBName,1);
-    cmeRegisterSecureDBFree();
-    return(0);
+    /* Retain catalog shuffling without replacing unrelated tables or losing concurrent commits. */
+    if (sqlite3_exec(db,"CREATE TEMP TABLE cdse_shuffled_documents AS SELECT * FROM documents ORDER BY random();"
+        "UPDATE cdse_shuffled_documents SET id=NULL;"
+        "DELETE FROM documents;"
+        "INSERT INTO documents SELECT * FROM cdse_shuffled_documents;"
+        "DROP TABLE cdse_shuffled_documents;",NULL,NULL,NULL)!=SQLITE_OK) goto done;
+    result=0;
+done:
+    sqlite3_finalize(update);
+    for (i=0;i<3;i++) cmeFree(lookup[i]);
+    return(result);
+}
+
+int cmeRegisterSecureDBorFile (const char **names, int count, const char **salts, const char **macs,
+                              int parts, const char *orgKey, const char *userId, const char *orgId, const char *resourceInfo,
+                              const char *type, const char *document, const char *storage, const char *organization)
+{
+    char path[PATH_MAX];
+    sqlite3 *db=NULL;
+    int result=1;
+    int length=snprintf(path,sizeof(path),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
+
+    if (length<0 || (size_t)length>=sizeof(path) || cmeDBOpen(path,&db)) return(1);
+    if (sqlite3_exec(db,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK &&
+        !cmeRegisterSecureDBParts(db,names,count,salts,macs,parts,orgKey,userId,orgId,resourceInfo,type,document,storage,organization) &&
+        sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK) result=0;
+    if (result) sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
+    cmeDBClose(db);
+    return(result);
 }
 
 int cmeWebServiceSetup (unsigned short port, int useSSL, const char *sslKeyFile, const char *sslCertFile, const char *caCertFile,

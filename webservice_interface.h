@@ -49,6 +49,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 struct cmeWebServiceConnectionInfoStruct
 {
     int connectionType;
+    int archiveUpload;
     struct MHD_Connection *connection;
     struct MHD_PostProcessor *postProcessor;
     FILE *filePointer;
@@ -89,7 +90,7 @@ int cmeWebServiceHasUnsafeRequestInputForTest(const char **urlElements, int numU
 int cmeWebServiceProcessRequest (char **responseText, char **responseFilePath, char ***responseHeaders, int *responseCode,
                                  const char *url, const char **urlElements, int numUrlElements,
                                  const char **headerElements,const char **argumentElements, const char *method,
-                                 struct MHD_Connection *connection);
+                                 struct MHD_Connection *connection, const char *uploadedFile);
 //Function to process user resource requests
 int cmeWebServiceProcessUserResource (char **responseText, char **responseFilePath, char ***responseHeaders, int *responseCode,
                                       const char *url, const char **urlElements,const char **argumentElements, const char *method);

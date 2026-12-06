@@ -9,7 +9,7 @@
    integration */
 #undef CDSE_ENABLE_HERRADURAKEX
 
-/* Enable the read-only HTTPS archive provider */
+/* Enable the HTTPS archive provider */
 #undef CDSE_ENABLE_HTTPS_STORAGE
 
 /* Supplied HerraduraKEx header reproduces the legacy duplex storage vector */

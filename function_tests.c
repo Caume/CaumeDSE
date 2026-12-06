@@ -2987,7 +2987,7 @@ static int cmeTestStorageDocumentTreeRequest(const char *method, const char *url
         return(1);
     }
     result=cmeWebServiceProcessRequest(&responseText,&responseFilePath,&responseHeaders,&responseCode,
-                                       url,urlElements,numUrlElements,NULL,argumentElements,method,NULL);
+                                       url,urlElements,numUrlElements,NULL,argumentElements,method,NULL,NULL);
     if (((expectedCode>=0)&&(responseCode!=expectedCode)) || (result && (expectedCode<400)))
     {
         fprintf(stderr,"CaumeDSE Error: testStorageDocumentTree(), %s failed: result=%d responseCode=%d expected=%d.\n",

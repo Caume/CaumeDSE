@@ -48,6 +48,9 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 //Function to create Engine's internal databases for management.
 int cmeSetupEngineAdminDBs ();
 //Function to register a secure DB in databasesDB, colsDB table.
+int cmeRegisterSecureDBParts(sqlite3 *db, const char **names, int count, const char **salts, const char **macs,
+                            int parts, const char *orgKey, const char *userId, const char *orgId, const char *resourceInfo,
+                            const char *type, const char *document, const char *storage, const char *organization);
 int cmeRegisterSecureDBorFile (const char **SQLDBfNames, const int numSQLDBfNames, const char **SQLDBfSalts, const char **SQLDBpartMAC,
                                const int numSQLDBparts, const char *orgKey, const char *userId, const char *orgId, const char *resourceInfo,
                                const char *type, const char *documentId, const char *storageId, const char *orgResourceId);
