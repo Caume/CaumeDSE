@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.82.0
+# Caume Data Security Engine (CaumeDSE) version 2.83.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -927,6 +927,36 @@ fail the read. Changing the current version does not change which bytes the
 engine requests. Keep pinned versions out of expiry or deletion policies.
 Ordinary `s3` scopes keep their current-version behavior. Archive writes
 and cleanup for S3 remain disabled.
+
+###### Record S3 receipts in ResourcesDB
+
+Use `--catalog` instead of `--output` to keep a verified receipt batch in
+the live archive catalog's `ResourcesDB`. Supply a 32-character lowercase
+hexadecimal operation key and run the provisioner as the engine service
+user. The catalog must already exist in its private directory.
+
+```bash
+python3 samples/s3-archive/confirm_s3_receipts.py \
+    --organization ExampleOrg --storage ColdArchive \
+    --prefix s3://example-cold-archive/caumedse/cold/ --region us-west-2 \
+    --owner 123456789012 --sealed-dir /srv/cdse/staged-cold \
+    --catalog /var/lib/cdse/ResourcesDB --operation "$ARCHIVE_OPERATION"
+```
+
+The provisioner commits one complete batch after confirming all the parts.
+Each receipt records the object name within the scope, its verified version
+ID, and the SHA-256 digest of the sealed bytes. An exact retry under the
+same operation key checks the local inventory and returns the committed
+batch even if the current object version changed. A changed inventory or
+changed bytes require a new operation key. An interrupted verification
+leaves the catalog without that batch.
+
+To select the batch, set field seven of the S3 manifest row to `s3-catalog`
+and field eight to the operation key, then restart the engine. Include
+every part registered in the scope in the batch. GET and HEAD confirm the
+pinned version, verify the recorded SHA-256 digest, and apply the existing
+part MAC check. The receipt batch does not create document registrations.
+Keep ResourcesDB and the pinned versions in the same recovery plan.
 
 ###### Run the S3 sandbox acceptance test
 
