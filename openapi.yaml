@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.80.0
+  version: 2.81.0
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -936,7 +936,7 @@ paths:
     get:
       tags: [Document content]
       summary: Return reconstructed document content.
-      description: An opt-in HTTPS archive or a read-only Amazon S3 or Azure Blob archive reconstructs authorized RAW-compatible files or legacy CSV ColumnFiles within the configured storage scope. Archived CSV returns text/csv.
+      description: An opt-in HTTPS archive or a read-only Amazon S3, Azure Blob, or Google Cloud Storage archive reconstructs authorized RAW-compatible files or legacy CSV ColumnFiles within the configured storage scope. Archived CSV returns text/csv.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
@@ -955,7 +955,7 @@ paths:
     head:
       tags: [Document content]
       summary: Check whether reconstructed document content is available.
-      description: HTTPS, read-only Amazon S3, and read-only Azure Blob archives check every protected part before reporting availability without creating a plaintext file.
+      description: HTTPS and read-only cloud archives check every protected part before reporting availability without creating a plaintext file.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
@@ -970,7 +970,7 @@ paths:
     post:
       tags: [Document content]
       summary: Create, replace, or cancel an unpublished RAW archive write.
-      description: Available for file.raw in a write-enabled HTTPS archive. S3 and Azure Blob scopes are read-only. Replacement requires both POST and PUT permission.
+      description: Available for file.raw in a write-enabled HTTPS archive. Cloud provider scopes are read-only. Replacement requires both POST and PUT permission.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"

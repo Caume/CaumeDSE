@@ -11802,7 +11802,8 @@ int cmeWebServiceGetStoragePath (char **storagePath, const char *storageId, cons
     }
     const char *path=resultRegisterCols[numColumns*numResultRegisters+cmeIDDResourcesDBStorage_accessPath];
     if (!path || !*path || (result==3 && numResultRegisters!=1) ||
-        (!result && (!strncmp(path,"https://",8) || !strncmp(path,"s3://",5) || !strncmp(path,"azblob://",9))))
+        (!result && (!strncmp(path,"https://",8) || !strncmp(path,"s3://",5) ||
+                     !strncmp(path,"azblob://",9) || !strncmp(path,"gs://",5))))
     {
         cmeWebServiceGetStoragePathFree();
         return(1);

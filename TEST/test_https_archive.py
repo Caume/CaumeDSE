@@ -387,30 +387,42 @@ class HTTPSArchiveTests(unittest.TestCase):
         return certificate, key
 
     def test_azure_read_only_scope_and_rotating_token(self):
+        self.check_bearer_archive('azure', 'azblob://cdsearchive/cold-blobs/protected/cold/',
+                                  'cdsearchive.blob.core.windows.net', '/cold-blobs/protected/cold/',
+                                  ('azblob://otherarchive/cold-blobs/protected/cold/',
+                                   'azblob://cdsearchive/other-blobs/protected/cold/'))
+
+    def test_gcs_read_only_scope_and_rotating_token(self):
+        self.check_bearer_archive('gcs', 'gs://cdse-cold-bucket/protected/cold/', 'cdse-cold-bucket.storage.googleapis.com',
+                                  '/protected/cold/', ('gs://other-bucket/protected/cold/',))
+
+    def check_bearer_archive(self, provider, address, hostname, object_prefix, wrong_scopes):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
-        address = 'azblob://cdsearchive/cold-blobs/protected/cold/'
-        hostname = 'cdsearchive.blob.core.windows.net'
         certificate, key = self.cloud_certificate(hostname)
-        token = 'fixture.Azure.TokenOne'
+        token = 'fixture.Cloud.TokenOne'
         manifest = self.root / 'scopes.tsv'
-        token_file = self.root / 'azure-token'
+        token_file = self.root / 'cloud-token'
         self.write_scopes(token_file, (token,))
-        self.write_scopes(manifest, ('EngineOrg', 'ArchiveStorage', address, '', '', token_file, 'azure'))
+        self.write_scopes(manifest, ('EngineOrg', 'ArchiveStorage', address, '', '', token_file, provider))
 
         def authorize(request):
             headers = request.headers
-            return (headers.get('Host') == hostname and headers.get('Authorization') == f'Bearer {token}' and
-                    headers.get('x-ms-version') == '2023-11-03' and
+            if headers.get('Host') != hostname or headers.get('Authorization') != f'Bearer {token}':
+                return False
+            if provider == 'gcs':
+                return 'x-ms-version' not in headers and 'x-ms-date' not in headers
+            return (headers.get('x-ms-version') == '2023-11-03' and
                     bool(re.fullmatch(r'[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT',
                                       headers.get('x-ms-date', ''))))
 
         with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
             origin.authenticate = authorize
-            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest),
-                            CDSE_DEBUG_TEST_AZURE_PORT=str(origin.server_port), CDSE_DEBUG_TEST_AZURE_CA=str(certificate))
+            env_prefix = f'CDSE_DEBUG_TEST_{provider.upper()}'
+            settings = {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest), f'{env_prefix}_PORT': str(origin.server_port),
+                        f'{env_prefix}_CA': str(certificate)}
             with self.engine(**settings) as port:
                 content, object_path, sealed = self.archive_document(port, STORAGE, self.local, address, PLAINTEXT)
-                path = '/cold-blobs/protected/cold/' + object_path.rsplit('/', 1)[-1]
+                path = object_prefix + object_path.rsplit('/', 1)[-1]
                 origin.responses[path] = (200, sealed, {})
                 if not enabled:
                     self.assertEqual(self.request(port, 'GET', content)[0], 503)
@@ -420,16 +432,15 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
                 self.assertEqual(self.archive_write(port, content, 'create', '1' * 32, PLAINTEXT), 405)
                 self.assertEqual(self.request(port, 'DELETE', content, operation='2' * 32)[0], 405)
-                for wrong in ('azblob://otherarchive/cold-blobs/protected/cold/',
-                              'azblob://cdsearchive/other-blobs/protected/cold/', address + 'other/'):
+                for wrong in (*wrong_scopes, address + 'other/'):
                     self.storage(port, 'PUT', 'https-archive', wrong)
                     self.assertEqual(self.request(port, 'GET', content)[0], 503)
                 self.assertEqual(origin.requests, [path, path])
                 self.storage(port, 'PUT', 'https-archive', address)
 
-                token = 'fixture.Azure.TokenTwo'
+                token = 'fixture.Cloud.TokenTwo'
                 self.assertEqual(self.request(port, 'GET', content)[0], 503)
-                replacement = self.root / 'azure-token.new'
+                replacement = self.root / 'cloud-token.new'
                 self.write_scopes(replacement, (token,))
                 replacement.replace(token_file)
                 self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
@@ -449,7 +460,7 @@ class HTTPSArchiveTests(unittest.TestCase):
 
             token_file.chmod(0o600)
             origin.responses[path] = (200, sealed, {})
-            settings['CDSE_DEBUG_TEST_AZURE_CA'] = str(CERTS / 'ca.pem')
+            settings[f'{env_prefix}_CA'] = str(CERTS / 'ca.pem')
             with self.engine(**settings) as port:
                 self.assertEqual(self.request(port, 'GET', content)[0], 503)
             self.assertEqual(origin.requests, [path] * 6)
@@ -605,6 +616,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                                                       '', '', self.root / 'azure-token', 'azure')), {}),
                 ('invalid Azure prefix', (valid, ('EngineOrg', 'Other', 'azblob://account/container/../escape/',
                                                    '', '', self.root / 'azure-token', 'azure')), {}),
+                ('invalid GCS bucket', (valid, ('EngineOrg', 'Other', 'gs://bucket%2fother/prefix/',
+                                                '', '', self.root / 'gcs-token', 'gcs')), {}),
+                ('invalid GCS prefix', (valid, ('EngineOrg', 'Other', 'gs://test-bucket/prefix/../escape/',
+                                                '', '', self.root / 'gcs-token', 'gcs')), {}),
                 ('mixed settings', (valid,), {'CDSE_HTTPS_STORAGE_BASE_URL': base}),
             )
             for case, rows, overrides in invalid:

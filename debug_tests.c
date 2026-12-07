@@ -123,8 +123,9 @@ int main(int argc, char *argv[], char *env[])
             fputs("DEBUG data directory must be an owned private directory, not a link.\n",stderr);
             return(2);
         }
-        if (cmeCloudStorageSetTestOrigin(getenv("CDSE_DEBUG_TEST_S3_PORT"),getenv("CDSE_DEBUG_TEST_S3_CA"),0) ||
-            cmeCloudStorageSetTestOrigin(getenv("CDSE_DEBUG_TEST_AZURE_PORT"),getenv("CDSE_DEBUG_TEST_AZURE_CA"),1))
+        if (cmeCloudStorageSetTestOrigin(getenv("CDSE_DEBUG_TEST_S3_PORT"),getenv("CDSE_DEBUG_TEST_S3_CA"),cmeArchiveS3) ||
+            cmeCloudStorageSetTestOrigin(getenv("CDSE_DEBUG_TEST_AZURE_PORT"),getenv("CDSE_DEBUG_TEST_AZURE_CA"),cmeArchiveAzure) ||
+            cmeCloudStorageSetTestOrigin(getenv("CDSE_DEBUG_TEST_GCS_PORT"),getenv("CDSE_DEBUG_TEST_GCS_CA"),cmeArchiveGCS))
         {
             fputs("Invalid DEBUG cloud archive loopback fixture configuration.\n",stderr);
             return(2);
