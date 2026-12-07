@@ -547,13 +547,19 @@ done:
     return(result);
 }
 
+typedef struct
+{
+    const char *version,*digest,*tag;
+    char returnedVersion[cmeS3MaxVersionBytes+1];
+} cmeS3Transfer;
+
 static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers,
-                                 const char *pinnedUrl)
+                                 const char *pinnedUrl, const cmeS3Transfer *transfer)
 {
     enum { maxCredentials=16384 };
     static const char tokenPrefix[]="x-amz-security-token: ";
     char *body=NULL,*id,*secret,*token,*tokenHeader=NULL;
-    char signing[48],owner[48];
+    char signing[48],owner[48],digestHeader[96],tagHeader[96];
     size_t length,tokenLength=0,i;
     struct curl_slist *next;
     int result=1;
@@ -575,8 +581,16 @@ static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scop
     snprintf(signing,sizeof(signing),"aws:amz:%s:s3",scope->s3Region);
     snprintf(owner,sizeof(owner),"x-amz-expected-bucket-owner: %s",scope->s3Owner);
     if (!(*headers=curl_slist_append(NULL,owner))) goto done;
-    if (!(next=curl_slist_append(*headers,"x-amz-content-sha256: UNSIGNED-PAYLOAD"))) goto done;
+    snprintf(digestHeader,sizeof(digestHeader),"x-amz-content-sha256: %s",
+             transfer && transfer->digest ? transfer->digest : "UNSIGNED-PAYLOAD");
+    if (!(next=curl_slist_append(*headers,digestHeader))) goto done;
     *headers=next;
+    if (transfer && transfer->digest)
+    {
+        snprintf(tagHeader,sizeof(tagHeader),"x-amz-meta-cdse-upload: %s",transfer->tag);
+        if (!(next=curl_slist_append(*headers,tagHeader))) goto done;
+        *headers=next;
+    }
     if (!(next=curl_slist_append(*headers,tokenHeader))) goto done;
     *headers=next;
     if (pinnedUrl)
@@ -646,12 +660,13 @@ done:
 
 static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char *name, cmeHTTPSStorageBuffer *buffer,
                                    long remainingMs, const char *upload, int uploadLength, const char *condition,
-                                   const char *version)
+                                   cmeS3Transfer *s3)
 {
     char url[2304+3*cmeS3MaxVersionBytes],*escaped=NULL;
     CURL *request=NULL;
     struct curl_slist *headers=NULL,*next;
-    struct curl_header *returnedVersion;
+    struct curl_header *header;
+    const char *version=s3 ? s3->version : NULL;
 #ifdef DEBUG
     struct curl_slist *connect=NULL;
     const cmeCloudStorageTestOrigin *testOrigin;
@@ -660,8 +675,17 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     long status=0;
     long timeoutMs=remainingMs<5000L ? remainingMs : 5000L;
 
+    if (s3) s3->returnedVersion[0]=0;
     if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name)) return(0);
-    if (scope->cloudCredentials && (condition || upload)) return(0);
+    if (scope->cloudCredentials && (condition || upload))
+    {
+#ifdef DEBUG
+        if (scope->provider!=cmeArchiveS3 || !cmeCloudTestOrigins[cmeArchiveS3].ca || !upload || !s3 ||
+            !s3->digest || !s3->tag || !condition || strcmp(condition,"If-None-Match: *")) return(0);
+#else
+        return(0);
+#endif
+    }
     if (scope->provider==cmeArchiveS3)
     {
         const char *bucket=scope->base+5,*path=strchr(bucket,'/');
@@ -708,7 +732,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
         (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
                                 curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK))) goto done;
-    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers,version ? url : NULL) :
+    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers,version ? url : NULL,s3) :
                                      cmeBearerStorageAuthorize(request,scope,&headers))) goto done;
 #ifdef DEBUG
     testOrigin=&cmeCloudTestOrigins[scope->provider];
@@ -721,7 +745,8 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
 #endif
     if (condition)
     {
-        if (!(headers=curl_slist_append(NULL,condition))) goto done;
+        if (!(next=curl_slist_append(headers,condition))) goto done;
+        headers=next;
         if (upload)
         {
             if (!(next=curl_slist_append(headers,"Content-Type: application/octet-stream"))) goto done;
@@ -733,9 +758,15 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
             curl_easy_setopt(request,CURLOPT_CUSTOMREQUEST,upload ? "PUT" : "DELETE")!=CURLE_OK) goto done;
     }
     if (curl_easy_perform(request)!=CURLE_OK || curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK) status=0;
-    if (status==200 && version &&
-        (curl_easy_header(request,"x-amz-version-id",0,CURLH_HEADER,-1,&returnedVersion)!=CURLHE_OK ||
-         returnedVersion->amount!=1 || strcmp(returnedVersion->value,version))) status=0;
+    if (status==200 && s3)
+    {
+        if (curl_easy_header(request,"x-amz-version-id",0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
+            header->amount!=1 || !cmeS3VersionValid(header->value) || (version && strcmp(header->value,version))) goto done;
+        strcpy(s3->returnedVersion,header->value);
+        if (s3->tag && !upload &&
+            (curl_easy_header(request,"x-amz-meta-cdse-upload",0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
+             header->amount!=1 || strcmp(header->value,s3->tag))) s3->returnedVersion[0]=0;
+    }
 done:
     curl_free(escaped);
     curl_easy_cleanup(request);
@@ -745,7 +776,7 @@ done:
 #ifdef DEBUG
     curl_slist_free_all(connect);
 #endif
-    return((int)status);
+    return(status==200 && s3 && !*s3->returnedVersion ? 502 : (int)status);
 }
 #endif
 
@@ -775,9 +806,11 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
     unsigned char digest[32];
     unsigned int digestLength;
     char hex[65];
+    cmeS3Transfer s3={0};
     if (!scope || !capacity || capacity>INT_MAX || !cmeHTTPSStoragePartNameValid(name)) return(1);
     if (scope->receipts && !(receipt=cmeS3FindReceipt(scope,name))) return(1);
-    if (cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL,receipt ? receipt->version : NULL)!=200 ||
+    if (receipt) s3.version=receipt->version;
+    if (cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL,receipt ? &s3 : NULL)!=200 ||
         !buffer.used) return(1);
     if (receipt && receipt->sealedDigest)
     {
@@ -895,6 +928,7 @@ static int cmeArchivePrepareRequest(cmeArchiveWrite *write, const char *file)
         cmeGetProtectDBLookupValue("archiveSlot",input,write->key,&write->slot)) goto done;
     cmeFree(input);
     if (cmeStrConstrAppend(&input,"%zu:%s%zu:%s",strlen(base),base,strlen(write->user),write->user) ||
+        (write->scope->provider==cmeArchiveS3 && cmeStrConstrAppend(&input,":%s:%s",write->scope->s3Region,write->scope->s3Owner)) ||
         cmeGetProtectDBLookupValue("archiveOwner",input,write->key,&write->owner)) goto done;
     if (write->action==cmeHTTPSArchiveCancel)
     {
@@ -969,15 +1003,30 @@ done:
     return(result);
 }
 
+static int cmeArchiveS3Proof(const cmeArchiveWrite *write, const char *name, const char *sealed, int length,
+                             char *digest, char **tag)
+{
+    unsigned char bytes[32];
+    unsigned int size;
+    char context[289];
+    if (!EVP_Digest(sealed,(size_t)length,bytes,&size,EVP_sha256(),NULL) || size!=32) return(1);
+    cmeS3FormatSHA256(bytes,digest);
+    if (snprintf(context,sizeof(context),"%s%s%s%s%s",write->owner,write->slot,write->operation,name,digest)!=288) return(1);
+    return(cmeGetProtectDBLookupValue("archiveS3Part",context,write->key,tag));
+}
+
 static int cmeArchiveSeal(sqlite3 *db, const cmeArchiveWrite *write)
 {
-    sqlite3_stmt *insert=NULL;
+    sqlite3_stmt *insert=NULL,*receipt=NULL;
     unsigned char random[32+cmeDefaultValueSaltLen];
-    char *name=NULL,*salt=NULL,*sealed=NULL,*mac=NULL;
+    char *name=NULL,*salt=NULL,*sealed=NULL,*mac=NULL,*tag=NULL,digest[65];
     int offset,index=0,length,encryptedLength=0,macLength=0,result=1;
 
     if (sqlite3_prepare_v2(db,"INSERT INTO archive_write_parts VALUES(?1,?2,?3,?4,?5,?6,?7)",
             -1,&insert,NULL)!=SQLITE_OK || cmeArchiveBindOperation(insert,write)) goto done;
+    if (write->scope->provider==cmeArchiveS3 &&
+        (sqlite3_prepare_v2(db,"INSERT INTO archive_s3_upload_receipts (slot,operation,part,digest,tag) VALUES(?1,?2,?3,?4,?5)",
+                           -1,&receipt,NULL)!=SQLITE_OK || cmeArchiveBindOperation(receipt,write))) goto done;
     for (offset=0;offset<write->length;offset+=length)
     {
         length=write->length-offset;
@@ -996,11 +1045,18 @@ static int cmeArchiveSeal(sqlite3 *db, const cmeArchiveWrite *write)
             sqlite3_bind_text(insert,6,mac,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
             sqlite3_bind_blob(insert,7,sealed,encryptedLength,SQLITE_TRANSIENT)!=SQLITE_OK ||
             sqlite3_step(insert)!=SQLITE_DONE || sqlite3_reset(insert)!=SQLITE_OK) goto done;
+        if (receipt && (cmeArchiveS3Proof(write,name,sealed,encryptedLength,digest,&tag) || !tag ||
+            sqlite3_bind_int(receipt,3,index)!=SQLITE_OK || sqlite3_bind_text(receipt,4,digest,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_bind_text(receipt,5,tag,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_step(receipt)!=SQLITE_DONE || sqlite3_reset(receipt)!=SQLITE_OK)) goto done;
+        cmeFree(tag);
         cmeFree(name); cmeFree(salt); cmeFree(mac); cmeFree(sealed);
     }
     result=0;
 done:
     sqlite3_finalize(insert);
+    sqlite3_finalize(receipt);
+    cmeFree(tag);
     cmeFree(name); cmeFree(salt); cmeFree(mac); cmeFree(sealed);
     return(result);
 }
@@ -1280,12 +1336,85 @@ done:
     cmeFree(verified);
     return(result);
 }
+#ifdef DEBUG
+static int cmeArchiveS3ConfirmPart(sqlite3 *db, const cmeArchiveWrite *write, int part, int64_t deadline)
+{
+    sqlite3_stmt *query=NULL,*update=NULL;
+    const char *name,*sealed,*digest,*tag,*version;
+    char *expectedTag=NULL,expectedDigest[65],response[cmeHTTPSArchiveMaxPartBytes];
+    cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
+    cmeS3Transfer upload={0},confirm={0};
+    int length,status,result=1;
+
+    if (sqlite3_prepare_v2(db,"SELECT p.name,p.sealed,r.digest,r.tag,r.version FROM archive_write_parts p "
+                           "JOIN archive_s3_upload_receipts r USING(slot,operation,part) "
+                           "WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3",-1,&query,NULL)!=SQLITE_OK ||
+        cmeArchiveBindOperation(query,write) || sqlite3_bind_int(query,3,part)!=SQLITE_OK ||
+        sqlite3_step(query)!=SQLITE_ROW) goto done;
+    name=(const char *)sqlite3_column_text(query,0);
+    sealed=sqlite3_column_blob(query,1);
+    length=sqlite3_column_bytes(query,1);
+    digest=(const char *)sqlite3_column_text(query,2);
+    tag=(const char *)sqlite3_column_text(query,3);
+    version=(const char *)sqlite3_column_text(query,4);
+    if (!cmeHTTPSStoragePartNameValid(name) || strlen(name)!=64 || !sealed || length<1 || length>cmeHTTPSArchiveMaxPartBytes ||
+        !digest || strlen(digest)!=64 || !tag || strlen(tag)!=64 ||
+        cmeArchiveS3Proof(write,name,sealed,length,expectedDigest,&expectedTag) || !expectedTag ||
+        CRYPTO_memcmp(digest,expectedDigest,64) || CRYPTO_memcmp(tag,expectedTag,64)) goto done;
+    if (version)
+    {
+        result=!cmeS3VersionValid(version);
+        goto done;
+    }
+    upload.digest=digest;
+    upload.tag=tag;
+    status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),sealed,length,
+                                  "If-None-Match: *",&upload);
+    if (status!=200 && status!=412 && status!=0) goto done;
+    confirm.tag=tag;
+    if (status!=200)
+    {
+        buffer.used=0;
+        if (cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&confirm)!=200 ||
+            buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length)) goto done;
+        strcpy(upload.returnedVersion,confirm.returnedVersion);
+    }
+    confirm.version=upload.returnedVersion;
+    buffer.used=0;
+    if (cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&confirm)!=200 ||
+        buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length) ||
+        sqlite3_prepare_v2(db,"UPDATE archive_s3_upload_receipts SET version=?4 WHERE slot=?1 AND operation=?2 AND part=?3 AND version IS NULL",
+                           -1,&update,NULL)!=SQLITE_OK || cmeArchiveBindOperation(update,write) ||
+        sqlite3_bind_int(update,3,part)!=SQLITE_OK || sqlite3_bind_text(update,4,confirm.returnedVersion,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+        sqlite3_step(update)!=SQLITE_DONE || sqlite3_changes(db)!=1) goto done;
+    result=0;
+done:
+    sqlite3_finalize(query);
+    sqlite3_finalize(update);
+    cmeFree(expectedTag);
+    return(result);
+}
+
+static int cmeArchiveS3Stage(sqlite3 *db, const cmeArchiveWrite *write)
+{
+    int part,state,count=(write->length+cmeMaxRAWDataInPart-1)/cmeMaxRAWDataInPart;
+    int64_t deadline=cmeHTTPSStorageClockMs();
+    if (deadline<0) return(503);
+    deadline+=cmeArchiveWriteTimeoutMs;
+    for (part=1;part<=count;part++)
+    {
+        if (sqlite3_exec(db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK || !cmeArchiveStorageMatches(db,write) ||
+            cmeArchiveFindOperation(db,write,&state,NULL) || state!=cmeArchivePending ||
+            cmeArchiveS3ConfirmPart(db,write,part,deadline) ||
+            sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) return(503);
+    }
+    return(202); // Confirmed parts remain unpublished until the S3 lifecycle is enabled.
+}
 #endif
 
-int cmeHTTPSStorageWrite(const cmeHTTPSStorageScope *scope, const char *document, const char *user, const char *orgKey,
-                         const char *operation, cmeHTTPSArchiveAction action, const char *filename)
+static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document, const char *user, const char *orgKey,
+                         const char *operation, cmeHTTPSArchiveAction action, const char *filename, int stageS3)
 {
-#ifdef CDSE_ENABLE_HTTPS_STORAGE
     static const char schema[]=
         "CREATE TABLE IF NOT EXISTS archive_writes (slot TEXT NOT NULL,operation TEXT NOT NULL,owner TEXT NOT NULL,"
         "fingerprint TEXT NOT NULL,previous TEXT NOT NULL,state INTEGER NOT NULL,PRIMARY KEY(slot,operation));"
@@ -1298,7 +1427,7 @@ int cmeHTTPSStorageWrite(const cmeHTTPSStorageScope *scope, const char *document
     int length,result;
 
     if (!scope || !cmeHTTPSStorageReady) return(503);
-    if (!scope->write) return(405);
+    if (!stageS3 && !scope->write) return(405);
     if (action==cmeHTTPSArchiveDelete && !cmeArchiveExclusivePrefix(scope)) return(409);
     result=cmeArchivePrepareRequest(&write,filename);
     if (result) goto done;
@@ -1309,11 +1438,21 @@ int cmeHTTPSStorageWrite(const cmeHTTPSStorageScope *scope, const char *document
         sqlite3_exec(db,"PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",NULL,NULL,NULL)!=SQLITE_OK ||
         sqlite3_exec(db,schema,NULL,NULL,NULL)!=SQLITE_OK) goto done;
 
+    if (stageS3 && sqlite3_exec(db,"CREATE TABLE IF NOT EXISTS archive_s3_upload_receipts ("
+        "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
+        "version TEXT,PRIMARY KEY(slot,operation,part));",NULL,NULL,NULL)!=SQLITE_OK) goto done;
     result=cmeArchiveStart(db,&write);
     if (write.data) OPENSSL_cleanse(write.data,(size_t)write.length);
     cmeFree(write.data);
     if (result) goto done;
     result=503;
+#ifdef DEBUG
+    if (stageS3)
+    {
+        if (sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK) result=cmeArchiveS3Stage(db,&write);
+        goto done;
+    }
+#endif
     /* Persist names and sealed bytes before contacting the origin. A writer lock serializes
        publication and cancellation across workers while the old catalog stays readable. */
     if (sqlite3_exec(db,"COMMIT; BEGIN IMMEDIATE;",NULL,NULL,NULL)!=SQLITE_OK) goto done;
@@ -1331,6 +1470,25 @@ done:
     cmeFree(write.owner);
     cmeFree(write.fingerprint);
     return(result);
+}
+
+#ifdef DEBUG
+int cmeS3DebugStageUpload(const char *org, const char *storage, const char *base, const char *document,
+                         const char *operation, const char *filename, const char *key)
+{
+    const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
+    if (!scope || scope->provider!=cmeArchiveS3 || scope->receipts || !cmeCloudTestOrigins[cmeArchiveS3].ca ||
+        !key || !*key || strlen(operation)!=32 || strspn(operation,"0123456789abcdef")!=32) return(405);
+    return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCreate,filename,1));
+}
+#endif
+#endif
+
+int cmeHTTPSStorageWrite(const cmeHTTPSStorageScope *scope, const char *document, const char *user, const char *orgKey,
+                         const char *operation, cmeHTTPSArchiveAction action, const char *filename)
+{
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+    return(cmeArchiveRun(scope,document,user,orgKey,operation,action,filename,0));
 #else
     (void)scope; (void)document; (void)user; (void)orgKey; (void)operation;
     (void)action; (void)filename;

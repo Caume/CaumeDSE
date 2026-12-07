@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.0
+# Caume Data Security Engine (CaumeDSE) version 2.83.1
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -998,6 +998,15 @@ enabled.
 [AWS conditional uploads](https://docs.aws.amazon.com/cli/latest/reference/s3api/put-object.html)
 
 ###### S3 write and recovery contract for #161
+
+The DEBUG loopback fixture exercises engine-managed upload receipts. The
+engine commits the archive operation, sealed parts, digests, and scope-bound
+ownership tags before sending its first conditional PUT. It commits each
+verified version independently. A restart can resume the remaining parts
+and recover a lost PUT response by comparing the current and exact versions
+with the staged bytes and ownership tag. Completed receipts remain in the
+pending ledger for the future publication step. Production S3 archive write
+routes remain disabled.
 
 The following contract defines the next S3 implementation. S3 archive
 routes currently serve only GET and HEAD. The planned write option applies
