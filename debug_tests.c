@@ -73,7 +73,7 @@ int main(int argc, char *argv[], char *env[])
     char *title=NULL;
     int webServiceMode=0;
 #if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
-    int stageS3=0;
+    const char *s3Command=NULL;
 #endif
     const char *webServiceProtocol=NULL;
     const char *dataDirectory=NULL;
@@ -111,9 +111,10 @@ int main(int argc, char *argv[], char *env[])
             if (argc==5) dataDirectory=argv[4];
         }
 #if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
-        else if (!strcmp(argv[1],"--stage-s3-upload") && argc==9)
+        else if ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload")) &&
+                 (argc==9 || (argc==10 && !strcmp(argv[9],"replace"))))
         {
-            stageS3=1;
+            s3Command=argv[1];
             dataDirectory=argv[2];
         }
 #endif
@@ -165,13 +166,15 @@ int main(int argc, char *argv[], char *env[])
         return(result);
     }
 #if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
-    if (stageS3)
+    if (s3Command)
     {
+        int publish=!strcmp(s3Command,"--publish-s3-upload");
         cmeHTTPSStorageInit();
-        result=cmeS3DebugStageUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],getenv("CDSE_DEBUG_TEST_S3_ORG_KEY"));
-        printf("S3 staging status %d\n",result);
+        result=cmeS3DebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],getenv("CDSE_DEBUG_TEST_S3_ORG_KEY"),
+                                publish,argc==10);
+        printf("S3 %s status %d\n",publish ? "publication" : "staging",result);
         debugTestsFree();
-        return(result==202 ? 0 : 1);
+        return((publish ? (result==200 || result==201) : result==202) ? 0 : 1);
     }
 #endif
 
