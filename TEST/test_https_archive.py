@@ -377,6 +377,83 @@ class HTTPSArchiveTests(unittest.TestCase):
         with self.engine(**engine_settings) as port:
             self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
 
+    def cloud_certificate(self, hostname):
+        certificate = self.root / 'cloud-origin.pem'
+        key = self.root / 'cloud-origin.key'
+        generated = subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                                    '-subj', f'/CN={hostname}', '-addext', f'subjectAltName=DNS:{hostname}',
+                                    '-keyout', key, '-out', certificate], capture_output=True, timeout=30)
+        self.assertEqual(generated.returncode, 0, 'cloud TLS fixture generation failed')
+        return certificate, key
+
+    def test_azure_read_only_scope_and_rotating_token(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        address = 'azblob://cdsearchive/cold-blobs/protected/cold/'
+        hostname = 'cdsearchive.blob.core.windows.net'
+        certificate, key = self.cloud_certificate(hostname)
+        token = 'fixture.Azure.TokenOne'
+        manifest = self.root / 'scopes.tsv'
+        token_file = self.root / 'azure-token'
+        self.write_scopes(token_file, (token,))
+        self.write_scopes(manifest, ('EngineOrg', 'ArchiveStorage', address, '', '', token_file, 'azure'))
+
+        def authorize(request):
+            headers = request.headers
+            return (headers.get('Host') == hostname and headers.get('Authorization') == f'Bearer {token}' and
+                    headers.get('x-ms-version') == '2023-11-03' and
+                    bool(re.fullmatch(r'[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT',
+                                      headers.get('x-ms-date', ''))))
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            origin.authenticate = authorize
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest),
+                            CDSE_DEBUG_TEST_AZURE_PORT=str(origin.server_port), CDSE_DEBUG_TEST_AZURE_CA=str(certificate))
+            with self.engine(**settings) as port:
+                content, object_path, sealed = self.archive_document(port, STORAGE, self.local, address, PLAINTEXT)
+                path = '/cold-blobs/protected/cold/' + object_path.rsplit('/', 1)[-1]
+                origin.responses[path] = (200, sealed, {})
+                if not enabled:
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                    self.assertEqual(origin.requests, [])
+                    return
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(self.archive_write(port, content, 'create', '1' * 32, PLAINTEXT), 405)
+                self.assertEqual(self.request(port, 'DELETE', content, operation='2' * 32)[0], 405)
+                for wrong in ('azblob://otherarchive/cold-blobs/protected/cold/',
+                              'azblob://cdsearchive/other-blobs/protected/cold/', address + 'other/'):
+                    self.storage(port, 'PUT', 'https-archive', wrong)
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                self.assertEqual(origin.requests, [path, path])
+                self.storage(port, 'PUT', 'https-archive', address)
+
+                token = 'fixture.Azure.TokenTwo'
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                replacement = self.root / 'azure-token.new'
+                self.write_scopes(replacement, (token,))
+                replacement.replace(token_file)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                origin.responses[path] = (302, b'', {'Location': f'https://{hostname}/other/'})
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                origin.responses[path] = (200, sealed[:-1] + bytes([sealed[-1] ^ 1]), {})
+                status, _, body = self.request(port, 'GET', content)
+                self.assertEqual(status, 503)
+                self.assertNotIn(PLAINTEXT, body)
+                self.write_scopes(token_file, ('bad\r\nX-Extra: value',))
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                self.write_scopes(token_file, (token,))
+                token_file.chmod(0o644)
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                self.assertEqual(origin.requests, [path] * 6)
+                self.assertEqual((origin.puts, origin.deletes), ([], []))
+
+            token_file.chmod(0o600)
+            origin.responses[path] = (200, sealed, {})
+            settings['CDSE_DEBUG_TEST_AZURE_CA'] = str(CERTS / 'ca.pem')
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+            self.assertEqual(origin.requests, [path] * 6)
+
     def test_s3_read_only_scope_and_rotating_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
         address = 's3://example-archive/protected/cold/'
@@ -384,12 +461,7 @@ class HTTPSArchiveTests(unittest.TestCase):
         owner = '123456789012'
         expected_owner = owner
         credentials = ('ASIATESTONE', 'fixtureSigningSecretOne', 'fixtureSession/One=')
-        certificate = self.root / 's3.pem'
-        key = self.root / 's3.key'
-        generated = subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                                    '-subj', f'/CN={hostname}', '-addext', f'subjectAltName=DNS:{hostname}',
-                                    '-keyout', key, '-out', certificate], capture_output=True, timeout=30)
-        self.assertEqual(generated.returncode, 0, 'S3 TLS fixture generation failed')
+        certificate, key = self.cloud_certificate(hostname)
         manifest = self.root / 'scopes.tsv'
         credential_path = self.root / 'credentials.tsv'
         self.write_scopes(credential_path, credentials)
@@ -529,6 +601,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                                                '123456789012', self.root / 'credentials.tsv', 's3')), {}),
                 ('invalid S3 owner', (valid, ('EngineOrg', 'Other', 's3://test-bucket/archive/', 'us-west-2',
                                               '12345678901', self.root / 'credentials.tsv', 's3')), {}),
+                ('invalid Azure container', (valid, ('EngineOrg', 'Other', 'azblob://account/double--dash/archive/',
+                                                      '', '', self.root / 'azure-token', 'azure')), {}),
+                ('invalid Azure prefix', (valid, ('EngineOrg', 'Other', 'azblob://account/container/../escape/',
+                                                   '', '', self.root / 'azure-token', 'azure')), {}),
                 ('mixed settings', (valid,), {'CDSE_HTTPS_STORAGE_BASE_URL': base}),
             )
             for case, rows, overrides in invalid:
