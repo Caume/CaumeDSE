@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.79.0
+# Caume Data Security Engine (CaumeDSE) version 2.79.1
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -889,6 +889,45 @@ the expected bucket owner. It verifies TLS and the registered MAC for each
 part. Missing, expired, or refused credentials and mismatched registrations
 cause the read to fail. Document uploads and deletion return `405` for S3.
 [AWS GetObject ownership and permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+###### Run the S3 sandbox acceptance test
+
+Use an archive-enabled DEBUG build with `CaumeDSE-debug-tests` and
+`reprotect-fixture` built, a recent AWS CLI v2, and a dedicated versioned
+general-purpose sandbox bucket in the commercial AWS partition. Configure
+the CLI with a sandbox provisioning identity. It needs
+`s3:GetBucketVersioning` on the bucket, `s3:PutObject` and
+`s3:DeleteObjectVersion` under `caumedse-acceptance/*`, and `sts:AssumeRole`
+on the sandbox read role. The read role must trust that identity and allow
+`s3:GetObject` under `caumedse-acceptance/*`. The test narrows each temporary
+session to its randomly assigned run prefix. Allow SSE-S3 for the canary
+objects so the read session can use S3 permissions alone.
+[AWS STS session policies](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html)
+
+Run from the DEBUG build directory. Substitute your sandbox profile and
+resources in this example.
+
+```bash
+AWS_PROFILE=cdse-sandbox \
+CDSE_TEST_S3_SANDBOX=1 \
+CDSE_TEST_S3_BUCKET=example-cdse-sandbox \
+CDSE_TEST_S3_REGION=us-west-2 \
+CDSE_TEST_S3_OWNER=123456789012 \
+CDSE_TEST_S3_READ_ROLE_ARN=arn:aws:iam::123456789012:role/cdse-sandbox-reader \
+python3 /path/to/source/TEST/test_https_archive.py -v HTTPSArchiveTests.test_s3_aws_sandbox
+```
+
+The test launches an isolated DEBUG engine, creates a multipart fixture,
+and uploads its sealed parts with create-only requests. It verifies GET
+and HEAD, refusal with an explicitly denied STS session, recovery after
+atomically rotating to fresh credentials, and refusal for a wrong owner or
+prefix. Cleanup deletes only the exact object versions returned by the
+uploads. If a transfer loses its upload receipt or the run is interrupted,
+inspect the test run prefix for leftover object versions. A lifecycle rule
+for that dedicated sandbox prefix can expire abandoned test objects and
+versions. The ordinary archive test suite skips this case until explicitly
+enabled.
+[AWS conditional uploads](https://docs.aws.amazon.com/cli/latest/reference/s3api/put-object.html)
 
 ##### RAW archive writes
 

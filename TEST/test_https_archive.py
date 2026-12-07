@@ -8,8 +8,10 @@ import csv
 import io
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import sqlite3
@@ -20,6 +22,7 @@ import threading
 import time
 import unittest
 from urllib.parse import urlencode
+import uuid
 
 
 CERTS = Path(__file__).resolve().parent / 'testCertAuth'
@@ -266,6 +269,113 @@ class HTTPSArchiveTests(unittest.TestCase):
     def archive_write(self, port, path, action, operation, file=None, *, timeout=12):
         return self.request(port, 'POST', path, {'archiveAction': action}, file=file,
                             operation=operation, timeout=timeout)[0]
+
+    @unittest.skipUnless(os.environ.get('CDSE_TEST_S3_SANDBOX') == '1', 'AWS sandbox acceptance is opt-in')
+    def test_s3_aws_sandbox(self):
+        bucket = os.environ.get('CDSE_TEST_S3_BUCKET', '')
+        region = os.environ.get('CDSE_TEST_S3_REGION', '')
+        owner = os.environ.get('CDSE_TEST_S3_OWNER', '')
+        role = os.environ.get('CDSE_TEST_S3_READ_ROLE_ARN', '')
+        self.assertTrue(re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', bucket), 'invalid S3 sandbox bucket')
+        self.assertTrue(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,30}[a-z0-9]', region), 'invalid S3 sandbox region')
+        self.assertTrue(re.fullmatch(r'[0-9]{12}', owner), 'invalid S3 sandbox account')
+        self.assertTrue(re.fullmatch(rf'arn:aws:iam::{owner}:role/[A-Za-z0-9_+=,.@/-]+', role),
+                        'expected a read role in the sandbox account')
+        self.assertNotEqual(os.environ.get('CDSE_TEST_HTTPS_ARCHIVE'), 'disabled', 'an enabled build is required')
+        aws = shutil.which('aws')
+        self.assertIsNotNone(aws, 'AWS CLI v2 is required')
+        aws_environment = dict(os.environ, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS='true', AWS_MAX_ATTEMPTS='1')
+        bucket_args = ('--bucket', bucket, '--expected-bucket-owner', owner)
+
+        def aws_json(service, operation, *args, location=None):
+            result = subprocess.run([aws, '--region', region, '--output', 'json', '--no-cli-pager',
+                                     '--no-cli-auto-prompt', service, operation, *args],
+                                    env=aws_environment, capture_output=True, timeout=45)
+            message = f'AWS {service} {operation} failed (exit {result.returncode})'
+            if location:
+                message += f' for {location}; inspect the sandbox prefix for leftover versions'
+            self.assertEqual(result.returncode, 0, message)
+            return json.loads(result.stdout) if result.stdout.strip() else {}
+
+        self.assertEqual(aws_json('s3api', 'get-bucket-versioning', *bucket_args).get('Status'), 'Enabled',
+                         'use a versioned sandbox bucket so cleanup can delete only the test versions')
+        run_id = uuid.uuid4().hex
+        prefix = f'caumedse-acceptance/{run_id}/'
+        address = f's3://{bucket}/{prefix}'
+        print(f'AWS sandbox canary uses {address}', flush=True)
+        scopes = self.root / 'scopes.tsv'
+        credentials = self.root / 'credentials.tsv'
+        local_settings = dict.fromkeys(name for name in os.environ if name.startswith('AWS_'))
+        local_settings.update(CDSE_DEBUG_TEST_S3_PORT=None, CDSE_DEBUG_TEST_S3_CA=None)
+        engine_settings = dict(local_settings, CDSE_HTTPS_STORAGE_SCOPES_FILE=str(scopes))
+
+        def assume(label, effect):
+            policy = json.dumps({'Version': '2012-10-17', 'Statement': [{
+                'Effect': effect, 'Action': 's3:GetObject', 'Resource': f'arn:aws:s3:::{bucket}/{prefix}*',
+            }]}, separators=(',', ':'))
+            issued = aws_json('sts', 'assume-role', '--role-arn', role, '--role-session-name',
+                              f'cdse-{run_id}-{label}', '--duration-seconds', '900', '--policy', policy)['Credentials']
+            return tuple(issued[field] for field in ('AccessKeyId', 'SecretAccessKey', 'SessionToken'))
+
+        def publish(session):
+            with tempfile.NamedTemporaryFile(mode='w', dir=self.root, delete=False) as staged:
+                staged.write('\t'.join(session) + '\n')
+            Path(staged.name).replace(credentials)
+
+        def configure_scope(expected_owner):
+            self.write_scopes(scopes, ('EngineOrg', 'ArchiveStorage', address, region, expected_owner, credentials, 's3'))
+
+        document = DOCUMENTS + '/sandbox-canary'
+        content = document + '/content'
+        plaintext = PLAINTEXT * 300
+
+        def assert_refused(port):
+            status, _, body = self.request(port, 'GET', content)
+            self.assertEqual(status, 503)
+            self.assertNotIn(PLAINTEXT, body)
+
+        with self.engine(**local_settings) as port:
+            self.storage(port, 'POST', 'local', self.local)
+            self.assertEqual(self.request(port, 'POST', document, {'*resourceInfo': 'S3 sandbox canary'},
+                                          file=plaintext)[0], 201)
+            self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+        parts = list(self.local.iterdir())
+        self.assertGreater(len(parts), 1, 'the sandbox canary must span multiple parts')
+        for part in parts:
+            key = prefix + part.name
+            location = f's3://{bucket}/{key}'
+            result = aws_json('s3api', 'put-object', *bucket_args, '--key', key,
+                              '--body', str(part), '--if-none-match', '*',
+                              '--server-side-encryption', 'AES256', location=location)
+            version = result.get('VersionId')
+            self.assertTrue(version and version != 'null', f'no version receipt for {location}')
+            self.addCleanup(aws_json, 's3api', 'delete-object', *bucket_args, '--key', key,
+                            f'--version-id={version}', location=location)
+
+        original = assume('original', 'Allow')
+        publish(original)
+        configure_scope(owner)
+        with self.engine(**engine_settings) as port:
+            self.storage(port, 'PUT', 'https-archive', address)
+            self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+            self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+
+            publish(assume('denied', 'Deny'))
+            assert_refused(port)
+            refreshed = assume('refreshed', 'Allow')
+            self.assertTrue(original[0] != refreshed[0], 'STS did not issue a distinct access key')
+            publish(refreshed)
+            self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+
+            self.storage(port, 'PUT', 'https-archive', address + 'other/')
+            assert_refused(port)
+            self.storage(port, 'PUT', 'https-archive', address)
+        configure_scope('111111111111' if owner != '111111111111' else '222222222222')
+        with self.engine(**engine_settings) as port:
+            assert_refused(port)
+        configure_scope(owner)
+        with self.engine(**engine_settings) as port:
+            self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
 
     def test_s3_read_only_scope_and_rotating_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
