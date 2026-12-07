@@ -58,6 +58,7 @@ struct cmeHTTPSStorageScope
     const char *organization,*storage,*base,*ca,*certificate,*key;
     int write;
     const char *s3Region,*s3Owner,*cloudCredentials;
+    cmeArchiveProvider provider;
 };
 
 enum { cmeHTTPSStorageMaxScopes=64, cmeHTTPSStorageMaxConfigBytes=128*1024 };
@@ -110,12 +111,26 @@ static int cmeAzureStorageScopeValid(const cmeHTTPSStorageScope *scope)
     return((!separator || separator>=prefix) && cmeCloudStoragePrefixValid(prefix));
 }
 
+static int cmeGCSStorageScopeValid(const cmeHTTPSStorageScope *scope)
+{
+    const char *bucket,*prefix;
+    size_t length;
+
+    if (strncmp(scope->base,"gs://",5) || *scope->cloudCredentials!='/') return(0);
+    bucket=scope->base+5;
+    if (!(prefix=strchr(bucket,'/'))) return(0);
+    length=(size_t)(prefix-bucket);
+    return(length>=3 && length<=63 && *bucket!='-' && prefix[-1]!='-' &&
+        strspn(bucket,"abcdefghijklmnopqrstuvwxyz0123456789-")==length && cmeCloudStoragePrefixValid(prefix));
+}
+
 static int cmeHTTPSStorageScopeValid(const cmeHTTPSStorageScope *scope)
 {
     const char *base=scope->base;
     if (!scope->organization || !*scope->organization || !scope->storage || !*scope->storage || !base) return(0);
-    if (scope->s3Region) return(cmeS3StorageScopeValid(scope));
-    if (scope->cloudCredentials) return(cmeAzureStorageScopeValid(scope));
+    if (scope->provider==cmeArchiveS3) return(cmeS3StorageScopeValid(scope));
+    if (scope->provider==cmeArchiveAzure) return(cmeAzureStorageScopeValid(scope));
+    if (scope->provider==cmeArchiveGCS) return(cmeGCSStorageScopeValid(scope));
     return(!strncmp(base,"https://",8) && base[8] && base[8]!='/' && strlen(base)<=2048 &&
         base[strlen(base)-1]=='/' && !strpbrk(base,"@?#\\ \t\r\n") &&
         (!scope->ca || *scope->ca) &&
@@ -144,13 +159,13 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
         if (line && !strcmp(line,"s3"))
         {
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
-                .s3Region=fields[3],.s3Owner=fields[4],.cloudCredentials=fields[5]};
+                .s3Region=fields[3],.s3Owner=fields[4],.cloudCredentials=fields[5],.provider=cmeArchiveS3};
         }
-        else if (line && !strcmp(line,"azure"))
+        else if (line && (!strcmp(line,"azure") || !strcmp(line,"gcs")))
         {
             if (*fields[3] || *fields[4]) goto invalid;
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
-                .cloudCredentials=fields[5]};
+                .cloudCredentials=fields[5],.provider=!strcmp(line,"azure") ? cmeArchiveAzure : cmeArchiveGCS};
         }
         else
         {
@@ -316,14 +331,16 @@ typedef struct
     char connect[32];
     const char *ca;
 } cmeCloudStorageTestOrigin;
-static cmeCloudStorageTestOrigin cmeS3TestOrigin,cmeAzureTestOrigin;
+static cmeCloudStorageTestOrigin cmeCloudTestOrigins[cmeArchiveGCS+1];
 
-int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, int azure)
+int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchiveProvider provider)
 {
-    cmeCloudStorageTestOrigin *origin=azure ? &cmeAzureTestOrigin : &cmeS3TestOrigin;
+    cmeCloudStorageTestOrigin *origin;
     if (!port && !ca) return(0);
-    if (!port || !*port || strlen(port)>5 || strspn(port,"0123456789")!=strlen(port) ||
+    if (provider<cmeArchiveS3 || provider>cmeArchiveGCS ||
+        !port || !*port || strlen(port)>5 || strspn(port,"0123456789")!=strlen(port) ||
         atoi(port)<1 || atoi(port)>65535 || !ca || *ca!='/') return(1);
+    origin=&cmeCloudTestOrigins[provider];
     snprintf(origin->connect,sizeof(origin->connect),"::127.0.0.1:%s",port);
     origin->ca=ca;
     return(0);
@@ -374,15 +391,12 @@ done:
     return(result);
 }
 
-static int cmeAzureStorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers)
+static int cmeAzureStorageHeaders(struct curl_slist **headers)
 {
     static const char *weekdays[]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
     static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
-    static const char tokenChars[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=";
-    static const char authPrefix[]="Authorization: Bearer ";
-    char *token=NULL,*authorization=NULL,date[64];
-    size_t length,tokenLength;
-    int written,result=1;
+    char date[64];
+    int written;
     struct tm utc;
     time_t now=time(NULL);
     struct curl_slist *next;
@@ -392,16 +406,29 @@ static int cmeAzureStorageAuthorize(CURL *request, const cmeHTTPSStorageScope *s
                      weekdays[utc.tm_wday],utc.tm_mday,months[utc.tm_mon],utc.tm_year+1900,
                      utc.tm_hour,utc.tm_min,utc.tm_sec);
     if (written<0 || written>=(int)sizeof(date) ||
-        cmeOfflineReadPrivate(scope->cloudCredentials,16384,&token,&length,cmeOfflineTextFile)) return(1);
+        !(*headers=curl_slist_append(NULL,"x-ms-version: 2023-11-03")) ||
+        !(next=curl_slist_append(*headers,date))) return(1);
+    *headers=next;
+    return(0);
+}
+
+static int cmeBearerStorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers)
+{
+    static const char tokenChars[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=";
+    static const char authPrefix[]="Authorization: Bearer ";
+    char *token=NULL,*authorization=NULL;
+    size_t length,tokenLength;
+    int result=1;
+    struct curl_slist *next;
+
+    if (cmeOfflineReadPrivate(scope->cloudCredentials,16384,&token,&length,cmeOfflineTextFile)) return(1);
     tokenLength=length;
     if (token[tokenLength-1]=='\n') token[--tokenLength]=0;
     if (!tokenLength || strspn(token,tokenChars)!=tokenLength ||
         !(authorization=malloc(sizeof(authPrefix)+tokenLength))) goto done;
     memcpy(authorization,authPrefix,sizeof(authPrefix)-1);
     memcpy(authorization+sizeof(authPrefix)-1,token,tokenLength+1);
-    if (!(*headers=curl_slist_append(NULL,"x-ms-version: 2023-11-03"))) goto done;
-    if (!(next=curl_slist_append(*headers,date))) goto done;
-    *headers=next;
+    if (scope->provider==cmeArchiveAzure && cmeAzureStorageHeaders(headers)) goto done;
     if (!(next=curl_slist_append(*headers,authorization))) goto done;
     *headers=next;
     result=(curl_easy_setopt(request,CURLOPT_HTTPHEADER,*headers)!=CURLE_OK);
@@ -429,7 +456,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
 
     if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name)) return(0);
     if (scope->cloudCredentials && (condition || upload)) return(0);
-    if (scope->s3Region)
+    if (scope->provider==cmeArchiveS3)
     {
         const char *bucket=scope->base+5,*path=strchr(bucket,'/');
         /* Older libcurl releases do not sign custom S3 headers. */
@@ -437,11 +464,17 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         urlLength=snprintf(url,sizeof(url),"https://%.*s.s3.%s.amazonaws.com%s%s",
                            (int)(path-bucket),bucket,scope->s3Region,path,name);
     }
-    else if (scope->cloudCredentials)
+    else if (scope->provider==cmeArchiveAzure)
     {
         const char *account=scope->base+9,*path=strchr(account,'/');
         urlLength=snprintf(url,sizeof(url),"https://%.*s.blob.core.windows.net%s%s",
                            (int)(path-account),account,path,name);
+    }
+    else if (scope->provider==cmeArchiveGCS)
+    {
+        const char *bucket=scope->base+5,*path=strchr(bucket,'/');
+        urlLength=snprintf(url,sizeof(url),"https://%.*s.storage.googleapis.com%s%s",
+                           (int)(path-bucket),bucket,path,name);
     }
     else urlLength=snprintf(url,sizeof(url),"%s%s",scope->base,name);
     if (urlLength<0 || urlLength>=(int)sizeof(url)) return(0);
@@ -463,10 +496,10 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
         (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
                                 curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK))) goto done;
-    if (scope->cloudCredentials && (scope->s3Region ? cmeS3StorageAuthorize(request,scope,&headers) :
-                                    cmeAzureStorageAuthorize(request,scope,&headers))) goto done;
+    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers) :
+                                     cmeBearerStorageAuthorize(request,scope,&headers))) goto done;
 #ifdef DEBUG
-    testOrigin=scope->s3Region ? &cmeS3TestOrigin : &cmeAzureTestOrigin;
+    testOrigin=&cmeCloudTestOrigins[scope->provider];
     if (scope->cloudCredentials && testOrigin->ca)
     {
         connect=curl_slist_append(NULL,testOrigin->connect);

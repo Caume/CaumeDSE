@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.80.0
+# Caume Data Security Engine (CaumeDSE) version 2.81.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -748,7 +748,8 @@ partId
     Prefixes: match (_) and update (*).
 
     For local storage this is a filesystem directory. For `https-archive`
-    it must match the exact HTTPS, S3, or Azure Blob prefix in the server configuration.
+    it must match the exact HTTPS, S3, Azure Blob, or Google Cloud Storage
+    prefix in the server configuration.
 
 #### `accessUser`
 
@@ -947,7 +948,7 @@ Use the `https-archive` storage type with the exact `azblob://` prefix as
 `accessPath`. Account names use lowercase letters and digits. Container
 names use lowercase letters, digits, and single internal hyphens. The
 prefix must end in `/` and use nonempty segments of letters, digits,
-underscores, or hyphens. Azure, S3, and HTTPS rows share the same manifest.
+underscores, or hyphens. Azure, GCS, S3, and HTTPS rows share the same manifest.
 
 Give the deployment's managed identity or service principal the Azure
 Storage Blob Data Reader role at the container scope. Have its credential
@@ -967,6 +968,42 @@ GET and HEAD verify every registered part. A mismatched registration,
 unavailable token, or rejected origin request fails closed. Archive uploads
 and deletion return `405` for Azure scopes.
 [Azure Get Blob request and permissions](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
+
+##### Read-only Google Cloud Storage archives
+
+Build with `--enable-HTTPS-STORAGE`. The engine reads objects from the Cloud
+Storage XML API at `bucket.storage.googleapis.com`. Add a tab-separated scope row
+with the organization, storage, `gs://bucket/prefix/`, two empty fields,
+an absolute token-file path, and the marker `gcs`.
+
+```bash
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    'ExampleOrg' 'ColdArchive' 'gs://example-cold-bucket/caumedse/cold/' \
+    '' '' '/run/cdse-gcs/cold.token' 'gcs'
+```
+
+Use `https-archive` as the storage type and the exact `gs://` prefix as
+`accessPath`. Use a bucket name of 3 to 63 characters with lowercase
+letters, digits, and internal hyphens. The prefix must end in `/` and use
+nonempty segments of letters, digits, underscores, or hyphens. The engine
+builds the request from that prefix and the registered sealed part name.
+[Google Cloud Storage request endpoints](https://docs.cloud.google.com/storage/docs/request-endpoints)
+
+Use a private bucket with uniform bucket-level access and public access
+prevention. Grant the deployment identity `storage.objects.get` for the
+dedicated bucket or constrain the grant to the archive prefix with an IAM
+condition. Have the deployment issue a short-lived OAuth access token with
+the `https://www.googleapis.com/auth/devstorage.read_only` scope and write
+only the token to an absolute canonical, service-owned `0600` file of at
+most 16 KiB in a service-owned `0700` directory. Renew the token by atomically
+replacing the file. The engine loads it per object request.
+[Cloud Storage IAM](https://docs.cloud.google.com/storage/docs/access-control/iam)
+[Cloud Storage OAuth scopes](https://docs.cloud.google.com/storage/docs/oauth-scopes)
+
+Stage the sealed parts with a provisioning identity and preserve their
+filenames. After cutover, GET and HEAD verify all registered parts over
+TLS. A mismatched registration, rejected token or corrupt part causes
+the request to fail. Archive uploads and deletion return `405` for GCS scopes.
 
 ##### RAW archive writes
 
@@ -1045,7 +1082,7 @@ the `204` receipt even if a new document now uses the same document ID.
    during cutover. Back up ResourcesDB and the sealed parts together, and
    record the original storage type and `accessPath`.
 2. **Provision origin access.** Give the engine read access to a dedicated
-   HTTPS, S3, or Azure Blob prefix. Configure the scope and its credentials in
+   HTTPS, S3, Azure Blob, or GCS prefix. Configure the scope and its credentials in
    the engine service. If an HTTPS origin requires mutual TLS, use a separate
    origin client certificate and service-readable private key. The certificate on
    an incoming API request still authenticates the API user. Keep the
