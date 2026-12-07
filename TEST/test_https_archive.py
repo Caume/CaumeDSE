@@ -635,6 +635,98 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'GET', content)[0], 503)
             self.assertEqual(origin.requests, [pinned_path] * 7)
 
+    def test_s3_catalog_receipts_are_atomic_and_replayable(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        address = 's3://example-archive/protected/cold/'
+        hostname = 'example-archive.s3.us-west-2.amazonaws.com'
+        owner = '123456789012'
+        scope = ('EngineOrg', 'ArchiveStorage', address, 'us-west-2', owner)
+        operation = 'e' * 32
+        credentials = ('ASIATESTCATALOG', 'fixtureSigningSecret', 'fixtureSession/Catalog=')
+        catalog = self.data / 'ResourcesDB'
+        document = DOCUMENTS + '/catalog-canary'
+        content = document + '/content'
+        plaintext = PLAINTEXT * 300
+        with self.engine() as port:
+            self.storage(port, 'POST', 'local', self.local)
+            self.assertEqual(self.request(port, 'POST', document, {'*resourceInfo': 'S3 catalog canary'},
+                                          file=plaintext)[0], 201)
+            self.storage(port, 'PUT', 'https-archive', address)
+        parts = {part.name: part.read_bytes() for part in sorted(self.local.iterdir())}
+        self.assertEqual(len(parts), 2)
+        versions = {name: f'fixture/{index}+&' for index, name in enumerate(parts)}
+        bad_part = next(reversed(parts))
+        reads = []
+
+        def aws_read(command, **kwargs):
+            name = command[command.index('--key') + 1].rsplit('/', 1)[-1]
+            self.assertEqual(command[command.index('--expected-bucket-owner') + 1], owner)
+            pin = next((arg for arg in command if arg.startswith('--version-id=')), None)
+            if pin:
+                self.assertEqual(pin, '--version-id=' + versions[name])
+            reads.append((name, pin))
+            data = parts[name]
+            Path(command[-1]).write_bytes(b'wrong' if pin and name == bad_part else data)
+            response = {'VersionId': versions[name], 'ContentRange': f'bytes 0-{len(data)-1}/{len(data)}'}
+            return subprocess.CompletedProcess(command, 0, json.dumps(response).encode(), b'')
+
+        script = CERTS.parent.parent / 'samples' / 's3-archive' / 'confirm_s3_receipts.py'
+        confirm = runpy.run_path(str(script))['confirm_receipts']
+        with patch('subprocess.run', side_effect=aws_read), patch('shutil.which', return_value='/mock/aws'):
+            with self.assertRaisesRegex(ValueError, 'could not be verified'):
+                confirm(*scope, self.local, catalog=catalog, operation=operation)
+            with closing(sqlite3.connect(catalog)) as db:
+                self.assertIsNone(db.execute("SELECT name FROM sqlite_schema WHERE name='archive_s3_receipt_batches'").fetchone())
+            bad_part = None
+            confirm(*scope, self.local, catalog=catalog, operation=operation)
+            self.assertEqual(len(reads), 8)
+            confirm(*scope, self.local, catalog=catalog, operation=operation)
+            path = self.local / next(iter(parts))
+            path.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'different staged parts'):
+                confirm(*scope, self.local, catalog=catalog, operation=operation)
+            self.assertEqual(len(reads), 8, 'replay must use the committed receipt rather than a mutable current version')
+
+        scope_hash = hashlib.sha256('\t'.join(scope).encode()).hexdigest()
+        expected = [f'S3-CATALOG-RECEIPTS-1\t{scope_hash}\t{operation}']
+        expected.extend(f'{name}\t{versions[name]}\t{hashlib.sha256(data).hexdigest()}' for name, data in parts.items())
+        with closing(sqlite3.connect(catalog)) as db:
+            self.assertEqual(db.execute('SELECT scope, operation, receipts FROM archive_s3_receipt_batches').fetchall(),
+                             [(scope_hash, operation, ('\n'.join(expected) + '\n').encode())])
+
+        certificate, key = self.cloud_certificate(hostname)
+        manifest = self.root / 'scopes.tsv'
+        credential_path = self.root / 'credentials.tsv'
+        self.write_scopes(credential_path, credentials)
+        self.write_scopes(manifest, (*scope, credential_path, 's3-catalog', operation))
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest),
+                            CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port), CDSE_DEBUG_TEST_S3_CA=str(certificate))
+            for name, data in parts.items():
+                path = '/protected/cold/' + name
+                origin.responses[path] = (200, b'new current version', {'x-amz-version-id': 'other'})
+                path += '?versionId=' + quote(versions[name], safe='')
+                origin.responses[path] = (200, data, {'x-amz-version-id': versions[name]})
+            with self.engine(**settings) as port:
+                if not enabled:
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                    self.assertEqual(origin.requests, [])
+                    return
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(self.archive_write(port, content, 'replace', '1' * 32, b'other'), 405)
+            self.assertEqual(len(origin.requests), 4)
+            self.assertTrue(all('?versionId=' in path for path in origin.requests))
+            with closing(sqlite3.connect(catalog)) as db, db:
+                changed = expected[:-1] + [expected[-1].rsplit('\t', 1)[0] + '\t' + '0' * 64]
+                db.execute('UPDATE archive_s3_receipt_batches SET receipts=?', (('\n'.join(changed) + '\n').encode(),))
+            with self.engine(**settings) as port:
+                status, _, body = self.request(port, 'GET', content)
+                self.assertEqual(status, 503)
+                self.assertNotIn(PLAINTEXT, body)
+                self.assertEqual(self.request(port, 'HEAD', content)[0], 503)
+
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
         alternate = STORAGE.rsplit('/', 1)[0] + '/AlternateArchive'

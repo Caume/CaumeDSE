@@ -55,7 +55,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 
 typedef struct
 {
-    const char *name,*version;
+    const char *name,*version,*sealedDigest;
 } cmeS3Receipt;
 
 struct cmeHTTPSStorageScope
@@ -75,6 +75,18 @@ static cmeHTTPSStorageScope cmeHTTPSStorageScopes[cmeHTTPSStorageMaxScopes];
 static size_t cmeHTTPSStorageScopeCount;
 static pthread_once_t cmeHTTPSStorageOnce=PTHREAD_ONCE_INIT;
 
+static void cmeS3FormatSHA256(const unsigned char *bytes, char *hex)
+{
+    static const char digits[]="0123456789abcdef";
+    size_t i;
+    for (i=0;i<32;i++)
+    {
+        hex[2*i]=digits[bytes[i]>>4];
+        hex[2*i+1]=digits[bytes[i]&15];
+    }
+    hex[64]=0;
+}
+
 static int cmeS3VersionValid(const char *version)
 {
     size_t length=strlen(version),i;
@@ -83,17 +95,15 @@ static int cmeS3VersionValid(const char *version)
     return(1);
 }
 
-static int cmeS3LoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
+static int cmeS3ParseReceipts(cmeHTTPSStorageScope *scope, char *body,
+                              const char *const *expected, size_t fields, int catalog)
 {
-    const char *expected[]={"S3-RECEIPTS-1",scope->organization,scope->storage,scope->base,scope->s3Region,scope->s3Owner};
-    char *body=NULL,*cursor,*line,*field,*name,*version;
+    char *cursor=body,*line,*field,*name,*version,*digest;
     cmeS3Receipt *receipts=NULL;
     size_t i,count=0;
 
-    if (cmeOfflineReadPrivate(path,cmeS3MaxReceiptBytes,&body,NULL,cmeOfflineTextFile)) return(1);
-    cursor=body;
     line=strsep(&cursor,"\n");
-    for (i=0;i<sizeof(expected)/sizeof(expected[0]);i++)
+    for (i=0;i<fields;i++)
     {
         field=strsep(&line,"\t");
         if (!field || strcmp(field,expected[i])) goto invalid;
@@ -103,10 +113,12 @@ static int cmeS3LoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
     {
         line=strsep(&cursor,"\n");
         name=strsep(&line,"\t");
-        version=line;
+        version=catalog ? strsep(&line,"\t") : line;
+        digest=catalog ? line : NULL;
         if (count==cmeS3MaxReceipts || !cmeHTTPSStoragePartNameValid(name) || !version || !cmeS3VersionValid(version) ||
+            (catalog && (!digest || strlen(digest)!=64 || strspn(digest,"0123456789abcdef")!=64)) ||
             (count && strcmp(receipts[count-1].name,name)>=0)) goto invalid;
-        receipts[count++]=(cmeS3Receipt){name,version};
+        receipts[count++]=(cmeS3Receipt){name,version,digest};
     }
     if (!count) goto invalid;
     scope->receiptBody=body;
@@ -117,6 +129,55 @@ invalid:
     free(receipts);
     free(body);
     return(1);
+}
+
+static int cmeS3LoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
+{
+    const char *expected[]={"S3-RECEIPTS-1",scope->organization,scope->storage,scope->base,scope->s3Region,scope->s3Owner};
+    char *body=NULL;
+    if (cmeOfflineReadPrivate(path,cmeS3MaxReceiptBytes,&body,NULL,cmeOfflineTextFile)) return(1);
+    return(cmeS3ParseReceipts(scope,body,expected,sizeof(expected)/sizeof(expected[0]),0));
+}
+
+static int cmeS3LoadCatalogReceipts(cmeHTTPSStorageScope *scope, const char *operation)
+{
+    char path[PATH_MAX],scopeHash[65],*identity=NULL,*body=NULL;
+    const char *expected[]={"S3-CATALOG-RECEIPTS-1",scopeHash,operation};
+    unsigned char digest[32];
+    unsigned int digestLength;
+    const void *stored;
+    sqlite3 *db=NULL;
+    sqlite3_stmt *query=NULL;
+    int length,result=1;
+
+    length=snprintf(path,sizeof(path),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
+    if (length<0 || length>=(int)sizeof(path) || strlen(operation)!=32 ||
+        strspn(operation,"0123456789abcdef")!=32 ||
+        cmeStrConstrAppend(&identity,"%s\t%s\t%s\t%s\t%s",scope->organization,scope->storage,
+                          scope->base,scope->s3Region,scope->s3Owner) ||
+        !EVP_Digest(identity,strlen(identity),digest,&digestLength,EVP_sha256(),NULL) || digestLength!=32) goto done;
+    cmeS3FormatSHA256(digest,scopeHash);
+    if (sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY,NULL)!=SQLITE_OK ||
+        sqlite3_exec(db,"PRAGMA trusted_schema=OFF;",NULL,NULL,NULL)!=SQLITE_OK ||
+        sqlite3_prepare_v2(db,"SELECT receipts FROM archive_s3_receipt_batches WHERE scope=?1 AND operation=?2",
+                           -1,&query,NULL)!=SQLITE_OK || sqlite3_bind_text(query,1,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(query,2,operation,-1,SQLITE_STATIC)!=SQLITE_OK || sqlite3_step(query)!=SQLITE_ROW ||
+        sqlite3_column_type(query,0)!=SQLITE_BLOB) goto done;
+    stored=sqlite3_column_blob(query,0);
+    length=sqlite3_column_bytes(query,0);
+    if (!stored || length<1 || length>cmeS3MaxReceiptBytes || memchr(stored,0,(size_t)length) ||
+        !(body=malloc((size_t)length+1))) goto done;
+    memcpy(body,stored,(size_t)length);
+    body[length]=0;
+    if (sqlite3_step(query)!=SQLITE_DONE) goto done;
+    result=cmeS3ParseReceipts(scope,body,expected,sizeof(expected)/sizeof(expected[0]),1);
+    body=NULL; /* The parser owns the buffer on both outcomes. */
+done:
+    free(body);
+    cmeFree(identity);
+    sqlite3_finalize(query);
+    if (db) sqlite3_close(db);
+    return(result);
 }
 
 static int cmeCloudStoragePrefixValid(const char *path)
@@ -195,7 +256,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
 {
     cmeHTTPSStorageScope scopes[cmeHTTPSStorageMaxScopes];
     char *body=NULL,*cursor,*line,*fields[6];
-    const char *receiptPath;
+    const char *receiptPath,*catalogOperation;
     size_t count=0,i;
 
     if (cmeOfflineReadPrivate(path,cmeHTTPSStorageMaxConfigBytes,&body,NULL,cmeOfflineTextFile)) return(1);
@@ -204,6 +265,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
     {
         line=strsep(&cursor,"\n");
         receiptPath=NULL;
+        catalogOperation=NULL;
         if (count==cmeHTTPSStorageMaxScopes || strchr(line,'\r')) goto invalid;
         for (i=0;i<6;i++)
         {
@@ -211,13 +273,14 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             if (!fields[i]) goto invalid;
         }
         if (strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
-        if (line && (!strcmp(line,"s3") || !strncmp(line,"s3-pinned\t",10)))
+        if (line && (!strcmp(line,"s3") || !strncmp(line,"s3-pinned\t",10) || !strncmp(line,"s3-catalog\t",11)))
         {
-            if (line[2]=='-')
+            if (line[2]=='-' && line[3]=='p')
             {
                 receiptPath=line+10;
                 if (*receiptPath!='/' || strchr(receiptPath,'\t')) goto invalid;
             }
+            else if (line[2]=='-') catalogOperation=line+11;
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
                 .s3Region=fields[3],.s3Owner=fields[4],.cloudCredentials=fields[5],.provider=cmeArchiveS3};
         }
@@ -242,6 +305,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
         for (i=0;i<count;i++)
             if (!strcmp(scopes[i].organization,fields[0]) && !strcmp(scopes[i].storage,fields[1])) goto invalid;
         if (receiptPath && cmeS3LoadReceipts(&scopes[count],receiptPath)) goto invalid;
+        if (catalogOperation && cmeS3LoadCatalogReceipts(&scopes[count],catalogOperation)) goto invalid;
         count++;
     }
     if (!count) goto invalid;
@@ -414,18 +478,6 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 #endif
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-static void cmeS3FormatSHA256(const unsigned char *bytes, char *hex)
-{
-    static const char digits[]="0123456789abcdef";
-    size_t i;
-    for (i=0;i<32;i++)
-    {
-        hex[2*i]=digits[bytes[i]>>4];
-        hex[2*i+1]=digits[bytes[i]&15];
-    }
-    hex[64]=0;
-}
-
 static int cmeS3SignPinnedGet(const cmeHTTPSStorageScope *scope, const char *url, const char *id,
                              const char *secret, const char *token, struct curl_slist **headers)
 {
@@ -698,14 +750,14 @@ done:
 #endif
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-static const char *cmeS3PinnedVersion(const cmeHTTPSStorageScope *scope, const char *name)
+static const cmeS3Receipt *cmeS3FindReceipt(const cmeHTTPSStorageScope *scope, const char *name)
 {
     size_t first=0,end=scope->receiptCount;
     while (first<end)
     {
         size_t middle=first+(end-first)/2;
         int order=strcmp(name,scope->receipts[middle].name);
-        if (!order) return(scope->receipts[middle].version);
+        if (!order) return(&scope->receipts[middle]);
         if (order<0) end=middle;
         else first=middle+1;
     }
@@ -719,10 +771,20 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
     *length=0;
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
     cmeHTTPSStorageBuffer buffer={bytes,capacity,0};
-    const char *version=NULL;
+    const cmeS3Receipt *receipt=NULL;
+    unsigned char digest[32];
+    unsigned int digestLength;
+    char hex[65];
     if (!scope || !capacity || capacity>INT_MAX || !cmeHTTPSStoragePartNameValid(name)) return(1);
-    if (scope->receipts && !(version=cmeS3PinnedVersion(scope,name))) return(1);
-    if (cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL,version)!=200 || !buffer.used) return(1);
+    if (scope->receipts && !(receipt=cmeS3FindReceipt(scope,name))) return(1);
+    if (cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL,receipt ? receipt->version : NULL)!=200 ||
+        !buffer.used) return(1);
+    if (receipt && receipt->sealedDigest)
+    {
+        if (!EVP_Digest(bytes,buffer.used,digest,&digestLength,EVP_sha256(),NULL) || digestLength!=32) return(1);
+        cmeS3FormatSHA256(digest,hex);
+        if (CRYPTO_memcmp(hex,receipt->sealedDigest,64)) return(1);
+    }
     *length=(int)buffer.used;
     return(0);
 #else
