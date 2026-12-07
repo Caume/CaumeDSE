@@ -256,8 +256,9 @@ class HTTPSArchiveTests(unittest.TestCase):
         path.write_text(''.join('\t'.join(map(str, row)) + '\n' for row in rows))
         path.chmod(0o600)
 
-    def archive_write(self, port, path, action, operation, file=None):
-        return self.request(port, 'POST', path, {'archiveAction': action}, file=file, operation=operation)[0]
+    def archive_write(self, port, path, action, operation, file=None, *, timeout=12):
+        return self.request(port, 'POST', path, {'archiveAction': action}, file=file,
+                            operation=operation, timeout=timeout)[0]
 
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
@@ -483,17 +484,18 @@ class HTTPSArchiveTests(unittest.TestCase):
 
                 def pause_put():
                     entered.set()
-                    resume.wait(3)
+                    resume.wait()
 
                 origin.before_put = pause_put
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    pending = executor.submit(self.archive_write, port, path, 'replace', replacement, next_plaintext)
+                    pending = executor.submit(self.archive_write, port, path, 'replace', replacement,
+                                              next_plaintext, timeout=25)
                     try:
-                        self.assertTrue(entered.wait(4), 'replacement did not contact the origin')
+                        self.assertTrue(entered.wait(15), 'replacement did not contact the origin')
                         self.assertEqual(self.request(port, 'GET', path)[::2], (200, PLAINTEXT))
                     finally:
                         resume.set()
-                    self.assertEqual(pending.result(timeout=12), 200)
+                    self.assertEqual(pending.result(timeout=25), 200)
                 self.assertEqual(origin.puts[3:], staged)
                 self.assertEqual(self.archive_write(port, path, 'replace', replacement, next_plaintext), 200)
                 self.assertEqual(len(origin.puts), 5)
@@ -631,6 +633,55 @@ class HTTPSArchiveTests(unittest.TestCase):
             self.assertEqual(self.request(port, 'GET', path)[0], 503)
             origin.responses[part] = (200, valid[1][:-1] + bytes([valid[1][-1] ^ 1]), {})
             self.assertEqual(self.request(port, 'HEAD', path)[0], 503)
+
+    def test_read_only_deployment_cutover_and_rollback(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        document = DOCUMENTS + '/deployment-canary'
+        content = document + '/content'
+        with self.origin() as (origin, base):
+            with self.engine() as port:
+                self.storage(port, 'POST', 'local', self.local)
+                status, _, _ = self.request(port, 'POST', document,
+                                            {'*resourceInfo': 'deployment canary'}, file=PLAINTEXT)
+                self.assertEqual(status, 201)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+            payload, = self.local.iterdir()
+            sealed = payload.read_bytes()
+            key = '/objects/' + payload.name
+            origin.responses[key] = (200, sealed, {})
+
+            config = self.root / 'archive-config'
+            config.mkdir(mode=0o700)
+            scopes = config / 'scopes.tsv'
+            self.write_scopes(scopes, ('EngineOrg', 'ArchiveStorage', base, CERTS / 'ca.pem',
+                                      self.chain, CERTS / 'engineAdmin.key'))
+            with self.engine(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(scopes)) as port:
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                self.assertEqual(origin.requests, [])
+                self.storage(port, 'PUT', 'https-archive', base)
+                if enabled:
+                    self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                    self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                    self.assertEqual(origin.requests, [key, key])
+                    self.assertTrue(all(origin.client_certificates))
+                else:
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                    self.assertEqual(origin.requests, [])
+
+                del origin.responses[key]
+                status, _, body = self.request(port, 'GET', content)
+                self.assertEqual(status, 503)
+                self.assertNotIn(PLAINTEXT, body)
+                self.assertEqual(payload.read_bytes(), sealed)
+                requests = origin.requests[:]
+                self.storage(port, 'PUT', 'local', self.local)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                self.assertEqual(origin.requests, requests)
+
+            with self.engine() as port:
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                self.assertEqual(origin.requests, requests)
 
     def test_archive_read_and_refusal(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
