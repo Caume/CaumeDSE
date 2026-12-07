@@ -842,6 +842,151 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'GET', document + '/content')[0], 404)
             self.assertEqual(origin.deletes, [])
 
+    def test_s3_publication_is_atomic_and_replays(self):
+        if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
+            self.skipTest('S3 publication requires HTTPS storage support')
+        scope = ('EngineOrg', 'ArchiveStorage', 's3://example-archive/protected/cold/')
+        hostname, owner = 'example-archive.s3.us-west-2.amazonaws.com', '123456789012'
+        credentials = ('ASIAPUBLICATION', 'fixtureSigningSecret', 'fixtureSession/Publication=')
+        certificate, key = self.cloud_certificate(hostname)
+        manifest, credential_path = self.root / 'scopes.tsv', self.root / 'credentials.tsv'
+        self.write_scopes(credential_path, credentials)
+        self.write_scopes(manifest, (*scope, 'us-west-2', owner, credential_path, 's3-managed'))
+        content = DOCUMENTS + '/managed/content'
+        created, replacement = 'a' * 32, 'b' * 32
+        original, updated = PLAINTEXT * 300, b'new\x00payload' * 400
+        first_upload, second_upload = self.root / 'first-upload', self.root / 'second-upload'
+        for upload, plaintext in ((first_upload, original), (second_upload, updated)):
+            upload.write_bytes(plaintext)
+            upload.chmod(0o600)
+
+        def pins():
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_s3_published_parts'").fetchone():
+                    return []
+                return db.execute('SELECT operation,name,version,digest FROM archive_s3_published_parts '
+                                  'ORDER BY operation,part').fetchall()
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port),
+                            CDSE_DEBUG_TEST_S3_CA=str(certificate))
+            origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
+            objects = {}
+
+            def put(handler, body):
+                path = handler.path
+                tag = handler.headers.get('x-amz-meta-cdse-upload')
+                headers = {}
+                origin.puts.append((path, body))
+                if (handler.headers.get('If-None-Match') != '*' or not tag or
+                    not verify_s3_signature(handler, hostname, owner, credentials, body)):
+                    status = 403
+                elif path in objects:
+                    status = 412
+                else:
+                    status = 200
+                    version = f'managed/{len(objects) + 1}+&'
+                    headers = {'x-amz-version-id': version, 'x-amz-meta-cdse-upload': tag}
+                    exact_path = path + '?versionId=' + quote(version, safe='')
+                    objects[path] = exact_path
+                    origin.responses[exact_path] = (200, body, headers)
+                    origin.responses[path] = (200, b'wrong current version', {'x-amz-version-id': 'foreign'})
+                handler.send_response(status)
+                for name, value in headers.items():
+                    handler.send_header(name, value)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+
+            def run_upload(command, operation, upload, expected, *, replace=False, loopback=True):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_S3_'))}
+                env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_S3_ORG_KEY=AUTH['orgKey'])
+                env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
+                args = [SERVER, f'--{command}-s3-upload', self.data, *scope, 'managed', operation, upload]
+                if replace:
+                    args.append('replace')
+                result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                label = 'publication' if command == 'publish' else 'staging'
+                self.assertIn(f'S3 {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
+                self.assertEqual(result.returncode, int(expected >= 300), result.stderr.decode())
+
+            origin.s3_put = put
+            with self.engine(**settings) as port:
+                self.storage(port, 'POST', 'https-archive', scope[2])
+                self.assertEqual(self.archive_write(port, content, 'create', created, original), 405)
+                run_upload('publish', created, first_upload, 405, loopback=False)
+                run_upload('publish', created, first_upload, 409)
+                self.assertEqual((origin.requests, origin.puts), ([], []))
+                run_upload('stage', created, first_upload, 202)
+                first_paths = list(objects.values())
+                self.assertEqual(len(first_paths), 2)
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+
+                second_part = first_paths[-1]
+                response = origin.responses[second_part]
+                origin.responses[second_part] = (503, b'', {})
+                start = len(origin.requests)
+                run_upload('publish', created, first_upload, 503)
+                self.assertEqual(origin.requests[start:], first_paths)
+                self.assertEqual(pins(), [])
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                origin.responses[second_part] = response
+                run_upload('publish', created, first_upload, 201)
+                old_pins = pins()
+                self.assertEqual(len(old_pins), 2)
+                start = len(origin.requests)
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, original))
+                self.assertEqual(origin.requests[start:], first_paths * 2)
+                origin.responses[second_part] = (200, b'wrong sealed bytes', response[2])
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                origin.responses[second_part] = response
+
+                self.assertEqual(self.archive_write(port, content, 'replace', replacement, updated), 405)
+                run_upload('stage', replacement, second_upload, 202, replace=True)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, original))
+                self.assertEqual(pins(), old_pins)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    previous, = db.execute('SELECT previous FROM archive_writes WHERE operation=?', (replacement,)).fetchone()
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', ('0' * 64, replacement))
+                start = len(origin.requests)
+                run_upload('publish', replacement, second_upload, 409, replace=True)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(pins(), old_pins)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, original))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', (previous, replacement))
+
+                reading, resume = threading.Event(), threading.Event()
+
+                def pause_first_read():
+                    if not reading.is_set():
+                        reading.set()
+                        resume.wait(20)
+
+                origin.observe = pause_first_read
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    old_reader = executor.submit(self.request, port, 'GET', content, timeout=25)
+                    try:
+                        self.assertTrue(reading.wait(10), 'reader did not reach the old version')
+                        run_upload('publish', replacement, second_upload, 200, replace=True)
+                        self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                    finally:
+                        resume.set()
+                        origin.observe = None
+                    self.assertEqual(old_reader.result(timeout=25)[::2], (200, original))
+                self.assertEqual(pins()[:2], old_pins)
+                self.assertEqual(len(pins()), 4)
+                start = len(origin.requests)
+                run_upload('publish', replacement, second_upload, 200, replace=True)
+                run_upload('publish', created, first_upload, 201)
+                run_upload('publish', replacement, first_upload, 409, replace=True)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(len(origin.puts), 4)
+                self.assertEqual(origin.deletes, [])
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
         alternate = STORAGE.rsplit('/', 1)[0] + '/AlternateArchive'

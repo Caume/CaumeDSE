@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.1
+# Caume Data Security Engine (CaumeDSE) version 2.83.2
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1004,11 +1004,18 @@ engine commits the archive operation, sealed parts, digests, and scope-bound
 ownership tags before sending its first conditional PUT. It commits each
 verified version independently. A restart can resume the remaining parts
 and recover a lost PUT response by comparing the current and exact versions
-with the staged bytes and ownership tag. Completed receipts remain in the
-pending ledger for the future publication step. Production S3 archive write
-routes remain disabled.
+with the staged bytes and ownership tag.
 
-The following contract defines the next S3 implementation. S3 archive
+The DEBUG-only `s3-managed` scope uses a loopback TLS origin to exercise
+publication. `--publish-s3-upload` rechecks the expected catalog revision,
+part MACs, and exact S3 versions against the staged receipts. It commits the
+document registration, all version pins, and the success receipt in one
+transaction. GET and HEAD use those pins and verify the sealed digests.
+Replacements keep the previous registration visible until commit and retain
+its pins for readers already using it. Exact retries reuse the committed
+result. Public S3 archive write routes remain disabled.
+
+The following contract defines the S3 write lifecycle. S3 archive
 routes currently serve only GET and HEAD. The planned write option applies
 to RAW archives in dedicated general-purpose buckets with versioning
 enabled. Reuse the `archiveAction` and `Idempotency-Key` semantics from the
