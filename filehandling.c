@@ -57,6 +57,7 @@ struct cmeHTTPSStorageScope
 {
     const char *organization,*storage,*base,*ca,*certificate,*key;
     int write;
+    const char *s3Region,*s3Owner,*s3Credentials;
 };
 
 enum { cmeHTTPSStorageMaxScopes=64, cmeHTTPSStorageMaxConfigBytes=128*1024 };
@@ -64,11 +65,32 @@ static cmeHTTPSStorageScope cmeHTTPSStorageScopes[cmeHTTPSStorageMaxScopes];
 static size_t cmeHTTPSStorageScopeCount;
 static pthread_once_t cmeHTTPSStorageOnce=PTHREAD_ONCE_INIT;
 
+static int cmeS3StorageScopeValid(const cmeHTTPSStorageScope *scope)
+{
+    static const char *dns="abcdefghijklmnopqrstuvwxyz0123456789-";
+    static const char *prefix="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/";
+    const char *bucket,*path;
+    size_t length;
+
+    if (strncmp(scope->base,"s3://",5)) return(0);
+    bucket=scope->base+5;
+    if (!(path=strchr(bucket,'/'))) return(0);
+    length=(size_t)(path-bucket);
+    if (length<3 || length>63 || *bucket=='-' || path[-1]=='-' || strspn(bucket,dns)!=length) return(0);
+    length=strlen(scope->s3Region);
+    return(path[1] && path[1]!='/' && strlen(path)<=896 && path[strlen(path)-1]=='/' &&
+        strspn(path,prefix)==strlen(path) && !strstr(path,"//") &&
+        length && length<=32 && scope->s3Region[0]!='-' && scope->s3Region[length-1]!='-' &&
+        strspn(scope->s3Region,dns)==length &&
+        strlen(scope->s3Owner)==12 && strspn(scope->s3Owner,"0123456789")==12 && *scope->s3Credentials=='/');
+}
+
 static int cmeHTTPSStorageScopeValid(const cmeHTTPSStorageScope *scope)
 {
     const char *base=scope->base;
-    return(scope->organization && *scope->organization && scope->storage && *scope->storage &&
-        base && !strncmp(base,"https://",8) && base[8] && base[8]!='/' && strlen(base)<=2048 &&
+    if (!scope->organization || !*scope->organization || !scope->storage || !*scope->storage || !base) return(0);
+    if (scope->s3Region) return(cmeS3StorageScopeValid(scope));
+    return(!strncmp(base,"https://",8) && base[8] && base[8]!='/' && strlen(base)<=2048 &&
         base[strlen(base)-1]=='/' && !strpbrk(base,"@?#\\ \t\r\n") &&
         (!scope->ca || *scope->ca) &&
         ((scope->certificate && *scope->certificate && scope->key && *scope->key) ||
@@ -92,13 +114,23 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             fields[i]=strsep(&line,"\t");
             if (!fields[i]) goto invalid;
         }
-        if ((line && strcmp(line,"write")) || strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
-        for (i=3;i<6;i++)
+        if (strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
+        if (line && !strcmp(line,"s3"))
         {
-            if (!*fields[i]) fields[i]=NULL;
-            else if (*fields[i]!='/') goto invalid;
+            scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
+                .s3Region=fields[3],.s3Owner=fields[4],.s3Credentials=fields[5]};
         }
-        scopes[count]=(cmeHTTPSStorageScope){fields[0],fields[1],fields[2],fields[3],fields[4],fields[5],line!=NULL};
+        else
+        {
+            if (line && strcmp(line,"write")) goto invalid;
+            for (i=3;i<6;i++)
+            {
+                if (!*fields[i]) fields[i]=NULL;
+                else if (*fields[i]!='/') goto invalid;
+            }
+            scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
+                .ca=fields[3],.certificate=fields[4],.key=fields[5],.write=line!=NULL};
+        }
         if (!cmeHTTPSStorageScopeValid(&scopes[count])) goto invalid;
         for (i=0;i<count;i++)
             if (!strcmp(scopes[i].organization,fields[0]) && !strcmp(scopes[i].storage,fields[1])) goto invalid;
@@ -123,6 +155,7 @@ typedef struct
 } cmeHTTPSStorageBuffer;
 
 static int cmeHTTPSStorageReady;
+static unsigned int cmeHTTPSStorageCurlVersion;
 
 static void cmeHTTPSStorageSetupCurl(void)
 {
@@ -130,6 +163,7 @@ static void cmeHTTPSStorageSetupCurl(void)
     /* Keep TLS peer disconnects as transfer errors in the server process. */
     if (signal(SIGPIPE,SIG_IGN)==SIG_ERR || curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK) return;
     version=curl_version_info(CURLVERSION_NOW);
+    if (version) cmeHTTPSStorageCurlVersion=version->version_num;
     cmeHTTPSStorageReady=version && version->version_num>=0x075500 &&
         (version->features&CURL_VERSION_SSL) && (version->features&CURL_VERSION_ASYNCHDNS);
 }
@@ -148,9 +182,9 @@ static void cmeHTTPSStorageSetup(void)
 {
     const char *manifest=getenv("CDSE_HTTPS_STORAGE_SCOPES_FILE");
     const char *write=getenv("CDSE_HTTPS_STORAGE_WRITE");
-    cmeHTTPSStorageScope legacy={getenv("CDSE_HTTPS_STORAGE_ORG"),getenv("CDSE_HTTPS_STORAGE_ID"),
-        getenv("CDSE_HTTPS_STORAGE_BASE_URL"),getenv("CDSE_HTTPS_STORAGE_CA_FILE"),
-        getenv("CDSE_HTTPS_STORAGE_CLIENT_CERT"),getenv("CDSE_HTTPS_STORAGE_CLIENT_KEY"),write!=NULL};
+    cmeHTTPSStorageScope legacy={.organization=getenv("CDSE_HTTPS_STORAGE_ORG"),.storage=getenv("CDSE_HTTPS_STORAGE_ID"),
+        .base=getenv("CDSE_HTTPS_STORAGE_BASE_URL"),.ca=getenv("CDSE_HTTPS_STORAGE_CA_FILE"),
+        .certificate=getenv("CDSE_HTTPS_STORAGE_CLIENT_CERT"),.key=getenv("CDSE_HTTPS_STORAGE_CLIENT_KEY"),.write=write!=NULL};
     int legacyConfigured=legacy.organization || legacy.storage || legacy.base || legacy.ca || legacy.certificate || legacy.key || write;
 
     if (manifest)
@@ -244,18 +278,89 @@ int64_t cmeHTTPSStorageClockMs(void)
     return((int64_t)now.tv_sec*1000+now.tv_nsec/1000000);
 }
 
+#ifdef DEBUG
+static char cmeS3TestConnect[32];
+static const char *cmeS3TestCA;
+
+int cmeS3StorageSetTestOrigin(const char *port, const char *ca)
+{
+    if (!port && !ca) return(0);
+    if (!port || !*port || strlen(port)>5 || strspn(port,"0123456789")!=strlen(port) ||
+        atoi(port)<1 || atoi(port)>65535 || !ca || *ca!='/') return(1);
+    snprintf(cmeS3TestConnect,sizeof(cmeS3TestConnect),"::127.0.0.1:%s",port);
+    cmeS3TestCA=ca;
+    return(0);
+}
+#endif
+
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
+static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers)
+{
+    enum { maxCredentials=16384 };
+    static const char tokenPrefix[]="x-amz-security-token: ";
+    char *body=NULL,*id,*secret,*token,*tokenHeader=NULL;
+    char signing[48],owner[48];
+    size_t length,tokenLength=0,i;
+    struct curl_slist *next;
+    int result=1;
+
+    if (cmeOfflineReadPrivate(scope->s3Credentials,maxCredentials,&body,&length,cmeOfflineTextFile)) return(1);
+    token=body;
+    if (body[length-1]=='\n') body[length-1]=0;
+    id=strsep(&token,"\t");
+    secret=strsep(&token,"\t");
+    if (!*id || strspn(id,"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=strlen(id) ||
+        !secret || !*secret || strspn(secret,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")!=strlen(secret) ||
+        !token || !*token) goto done;
+    for (i=0;token[i];i++) if ((unsigned char)token[i]<33 || (unsigned char)token[i]>126) goto done;
+    tokenLength=sizeof(tokenPrefix)+i;
+    tokenHeader=malloc(tokenLength);
+    if (!tokenHeader) goto done;
+    memcpy(tokenHeader,tokenPrefix,sizeof(tokenPrefix)-1);
+    memcpy(tokenHeader+sizeof(tokenPrefix)-1,token,i+1);
+    snprintf(signing,sizeof(signing),"aws:amz:%s:s3",scope->s3Region);
+    snprintf(owner,sizeof(owner),"x-amz-expected-bucket-owner: %s",scope->s3Owner);
+    if (!(*headers=curl_slist_append(NULL,owner))) goto done;
+    if (!(next=curl_slist_append(*headers,"x-amz-content-sha256: UNSIGNED-PAYLOAD"))) goto done;
+    *headers=next;
+    if (!(next=curl_slist_append(*headers,tokenHeader))) goto done;
+    *headers=next;
+    result=(curl_easy_setopt(request,CURLOPT_HTTPHEADER,*headers)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_AWS_SIGV4,signing)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_USERNAME,id)!=CURLE_OK ||
+        curl_easy_setopt(request,CURLOPT_PASSWORD,secret)!=CURLE_OK);
+done:
+    if (tokenHeader) OPENSSL_cleanse(tokenHeader,tokenLength);
+    free(tokenHeader);
+    OPENSSL_cleanse(body,length);
+    free(body);
+    return(result);
+}
+
 static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char *name, cmeHTTPSStorageBuffer *buffer,
                                    long remainingMs, const char *upload, int uploadLength, const char *condition)
 {
     char url[2304];
     CURL *request=NULL;
     struct curl_slist *headers=NULL,*next;
+#ifdef DEBUG
+    struct curl_slist *connect=NULL;
+#endif
+    int urlLength;
     long status=0;
     long timeoutMs=remainingMs<5000L ? remainingMs : 5000L;
 
-    if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name) ||
-        snprintf(url,sizeof(url),"%s%s",scope->base,name)>=(int)sizeof(url)) return(0);
+    if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name)) return(0);
+    if (scope->s3Region)
+    {
+        const char *bucket=scope->base+5,*path=strchr(bucket,'/');
+        /* Older libcurl releases do not sign custom S3 headers. */
+        if (condition || upload || cmeHTTPSStorageCurlVersion<0x080500) return(0);
+        urlLength=snprintf(url,sizeof(url),"https://%.*s.s3.%s.amazonaws.com%s%s",
+                           (int)(path-bucket),bucket,scope->s3Region,path,name);
+    }
+    else urlLength=snprintf(url,sizeof(url),"%s%s",scope->base,name);
+    if (urlLength<0 || urlLength>=(int)sizeof(url)) return(0);
     request=curl_easy_init();
     if (!request) return(0);
     if (curl_easy_setopt(request,CURLOPT_URL,url)!=CURLE_OK ||
@@ -274,6 +379,15 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
         (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
                                 curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK))) goto done;
+    if (scope->s3Region && cmeS3StorageAuthorize(request,scope,&headers)) goto done;
+#ifdef DEBUG
+    if (scope->s3Region && cmeS3TestCA)
+    {
+        connect=curl_slist_append(NULL,cmeS3TestConnect);
+        if (!connect || curl_easy_setopt(request,CURLOPT_CONNECT_TO,connect)!=CURLE_OK ||
+            curl_easy_setopt(request,CURLOPT_CAINFO,cmeS3TestCA)!=CURLE_OK) goto done;
+    }
+#endif
     if (condition)
     {
         if (!(headers=curl_slist_append(NULL,condition))) goto done;
@@ -290,7 +404,12 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (curl_easy_perform(request)!=CURLE_OK || curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK) status=0;
 done:
     curl_easy_cleanup(request);
+    if (scope->s3Region)
+        for (next=headers;next;next=next->next) OPENSSL_cleanse(next->data,strlen(next->data));
     curl_slist_free_all(headers);
+#ifdef DEBUG
+    curl_slist_free_all(connect);
+#endif
     return((int)status);
 }
 #endif
