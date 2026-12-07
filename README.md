@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.81.1
+# Caume Data Security Engine (CaumeDSE) version 2.82.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -891,6 +891,42 @@ the expected bucket owner. It verifies TLS and the registered MAC for each
 part. Missing, expired, or refused credentials and mismatched registrations
 cause the read to fail. Document uploads and deletion return `405` for S3.
 [AWS GetObject ownership and permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+###### Pin staged S3 object versions
+
+Use a versioned bucket and retain a local copy of every sealed part in the
+scope. After staging the parts, use the receipt helper with AWS CLI v2 and
+an identity authorized for `s3:GetObject` and `s3:GetObjectVersion` under
+that prefix. The helper checks the expected account and retrieves the
+current object, compares its exact bytes with the local sealed part, then
+rechecks the returned version by ID. This also recovers a version receipt
+after losing the staging upload response. The helper only reads S3. It
+publishes a new receipt file after confirming every part.
+[S3 version-specific GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+```bash
+python3 samples/s3-archive/confirm_s3_receipts.py \
+    --organization ExampleOrg --storage ColdArchive \
+    --prefix s3://example-cold-archive/caumedse/cold/ --region us-west-2 \
+    --owner 123456789012 --sealed-dir /srv/cdse/staged-cold \
+    --output /var/lib/cdse-s3/cold-versions.tsv
+```
+
+Keep the output at an absolute canonical path with mode `0600` in a
+service-owned `0700` directory. To survive host restarts, choose a durable
+directory and back up the receipts alongside the archive configuration and
+catalog. Keep the ordinary first six fields of the S3 manifest row, then
+set field seven to `s3-pinned` and field eight to the receipt path. Restart
+the engine after changing the manifest or its receipt file.
+
+The file records the exact scope on its first line and up to 4,096 sorted
+part-name and version pairs, within 256 KiB. It contains no credentials.
+Pinned GET and HEAD require a receipt for every part, check the returned
+version ID, and verify the registered part MAC. Missing receipts or versions
+fail the read. Changing the current version does not change which bytes the
+engine requests. Keep pinned versions out of expiry or deletion policies.
+Ordinary `s3` scopes keep their current-version behavior. Archive writes
+and cleanup for S3 remain disabled.
 
 ###### Run the S3 sandbox acceptance test
 

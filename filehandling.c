@@ -53,18 +53,71 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 #include <signal.h>
 #endif
 
+typedef struct
+{
+    const char *name,*version;
+} cmeS3Receipt;
+
 struct cmeHTTPSStorageScope
 {
     const char *organization,*storage,*base,*ca,*certificate,*key;
     int write;
     const char *s3Region,*s3Owner,*cloudCredentials;
     cmeArchiveProvider provider;
+    char *receiptBody;
+    cmeS3Receipt *receipts;
+    size_t receiptCount;
 };
 
-enum { cmeHTTPSStorageMaxScopes=64, cmeHTTPSStorageMaxConfigBytes=128*1024 };
+enum { cmeHTTPSStorageMaxScopes=64, cmeHTTPSStorageMaxConfigBytes=128*1024,
+       cmeS3MaxReceiptBytes=256*1024, cmeS3MaxReceipts=4096, cmeS3MaxVersionBytes=1024 };
 static cmeHTTPSStorageScope cmeHTTPSStorageScopes[cmeHTTPSStorageMaxScopes];
 static size_t cmeHTTPSStorageScopeCount;
 static pthread_once_t cmeHTTPSStorageOnce=PTHREAD_ONCE_INIT;
+
+static int cmeS3VersionValid(const char *version)
+{
+    size_t length=strlen(version),i;
+    if (!length || length>cmeS3MaxVersionBytes || !strcmp(version,"null")) return(0);
+    for (i=0;i<length;i++) if ((unsigned char)version[i]<33 || (unsigned char)version[i]>126) return(0);
+    return(1);
+}
+
+static int cmeS3LoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
+{
+    const char *expected[]={"S3-RECEIPTS-1",scope->organization,scope->storage,scope->base,scope->s3Region,scope->s3Owner};
+    char *body=NULL,*cursor,*line,*field,*name,*version;
+    cmeS3Receipt *receipts=NULL;
+    size_t i,count=0;
+
+    if (cmeOfflineReadPrivate(path,cmeS3MaxReceiptBytes,&body,NULL,cmeOfflineTextFile)) return(1);
+    cursor=body;
+    line=strsep(&cursor,"\n");
+    for (i=0;i<sizeof(expected)/sizeof(expected[0]);i++)
+    {
+        field=strsep(&line,"\t");
+        if (!field || strcmp(field,expected[i])) goto invalid;
+    }
+    if (line || !cursor || !(receipts=calloc(cmeS3MaxReceipts,sizeof(*receipts)))) goto invalid;
+    while (cursor && *cursor)
+    {
+        line=strsep(&cursor,"\n");
+        name=strsep(&line,"\t");
+        version=line;
+        if (count==cmeS3MaxReceipts || !cmeHTTPSStoragePartNameValid(name) || !version || !cmeS3VersionValid(version) ||
+            (count && strcmp(receipts[count-1].name,name)>=0)) goto invalid;
+        receipts[count++]=(cmeS3Receipt){name,version};
+    }
+    if (!count) goto invalid;
+    scope->receiptBody=body;
+    scope->receipts=receipts;
+    scope->receiptCount=count;
+    return(0);
+invalid:
+    free(receipts);
+    free(body);
+    return(1);
+}
 
 static int cmeCloudStoragePrefixValid(const char *path)
 {
@@ -142,6 +195,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
 {
     cmeHTTPSStorageScope scopes[cmeHTTPSStorageMaxScopes];
     char *body=NULL,*cursor,*line,*fields[6];
+    const char *receiptPath;
     size_t count=0,i;
 
     if (cmeOfflineReadPrivate(path,cmeHTTPSStorageMaxConfigBytes,&body,NULL,cmeOfflineTextFile)) return(1);
@@ -149,6 +203,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
     while (cursor && *cursor)
     {
         line=strsep(&cursor,"\n");
+        receiptPath=NULL;
         if (count==cmeHTTPSStorageMaxScopes || strchr(line,'\r')) goto invalid;
         for (i=0;i<6;i++)
         {
@@ -156,8 +211,13 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             if (!fields[i]) goto invalid;
         }
         if (strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
-        if (line && !strcmp(line,"s3"))
+        if (line && (!strcmp(line,"s3") || !strncmp(line,"s3-pinned\t",10)))
         {
+            if (line[2]=='-')
+            {
+                receiptPath=line+10;
+                if (*receiptPath!='/' || strchr(receiptPath,'\t')) goto invalid;
+            }
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
                 .s3Region=fields[3],.s3Owner=fields[4],.cloudCredentials=fields[5],.provider=cmeArchiveS3};
         }
@@ -181,6 +241,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
         if (!cmeHTTPSStorageScopeValid(&scopes[count])) goto invalid;
         for (i=0;i<count;i++)
             if (!strcmp(scopes[i].organization,fields[0]) && !strcmp(scopes[i].storage,fields[1])) goto invalid;
+        if (receiptPath && cmeS3LoadReceipts(&scopes[count],receiptPath)) goto invalid;
         count++;
     }
     if (!count) goto invalid;
@@ -189,6 +250,11 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
     cmeHTTPSStorageScopeCount=count;
     return(0);
 invalid:
+    for (i=0;i<count;i++)
+    {
+        free(scopes[i].receipts);
+        free(scopes[i].receiptBody);
+    }
     free(body);
     return(1);
 }
@@ -348,7 +414,89 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 #endif
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers)
+static void cmeS3FormatSHA256(const unsigned char *bytes, char *hex)
+{
+    static const char digits[]="0123456789abcdef";
+    size_t i;
+    for (i=0;i<32;i++)
+    {
+        hex[2*i]=digits[bytes[i]>>4];
+        hex[2*i+1]=digits[bytes[i]&15];
+    }
+    hex[64]=0;
+}
+
+static int cmeS3SignPinnedGet(const cmeHTTPSStorageScope *scope, const char *url, const char *id,
+                             const char *secret, const char *token, struct curl_slist **headers)
+{
+    static const char signedHeaders[]="host;x-amz-content-sha256;x-amz-date;x-amz-expected-bucket-owner;x-amz-security-token";
+    const char *host=url+8,*path=strchr(host,'/'),*query=path ? strchr(path,'?') : NULL;
+    const char *steps[4];
+    char stamp[17],dateHeader[36],digest[65],signature[65],message[160];
+    char *canonical=NULL,*seed=NULL,*authorization=NULL;
+    unsigned char keys[2][32];
+    unsigned int length;
+    const void *hmacKey;
+    size_t keyLength,i;
+    size_t canonicalCapacity=strlen(url)+strlen(token)+512,seedCapacity=strlen(secret)+5;
+    size_t authorizationCapacity=strlen(id)+512;
+    struct tm utc;
+    time_t now=time(NULL);
+    struct curl_slist *next;
+    int written,result=1;
+
+    /* Sign the exact escaped query. Some libcurl releases sign %2B as a space. */
+    if (!query || now==(time_t)-1 || !gmtime_r(&now,&utc) ||
+        strftime(stamp,sizeof(stamp),"%Y%m%dT%H%M%SZ",&utc)!=16 ||
+        !(canonical=calloc(1,canonicalCapacity)) || !(seed=calloc(1,seedCapacity)) ||
+        !(authorization=calloc(1,authorizationCapacity))) goto done;
+    written=snprintf(canonical,canonicalCapacity,"GET\n%.*s\n%s\nhost:%.*s\nx-amz-content-sha256:UNSIGNED-PAYLOAD\n"
+                     "x-amz-date:%s\nx-amz-expected-bucket-owner:%s\nx-amz-security-token:%s\n\n%s\nUNSIGNED-PAYLOAD",
+                     (int)(query-path),path,query+1,(int)(path-host),host,stamp,scope->s3Owner,token,signedHeaders);
+    if (written<0 || (size_t)written>=canonicalCapacity ||
+        !EVP_Digest(canonical,(size_t)written,keys[0],&length,EVP_sha256(),NULL) || length!=32) goto done;
+    cmeS3FormatSHA256(keys[0],digest);
+    written=snprintf(message,sizeof(message),"AWS4-HMAC-SHA256\n%s\n%.8s/%s/s3/aws4_request\n%s",
+                     stamp,stamp,scope->s3Region,digest);
+    if (written<0 || (size_t)written>=sizeof(message)) goto done;
+    memcpy(seed,"AWS4",4);
+    memcpy(seed+4,secret,seedCapacity-4);
+    steps[0]=stamp;
+    steps[1]=scope->s3Region;
+    steps[2]="s3";
+    steps[3]="aws4_request";
+    hmacKey=seed;
+    keyLength=strlen(seed);
+    for (i=0;i<4;i++)
+    {
+        if (!HMAC(EVP_sha256(),hmacKey,(int)keyLength,(const unsigned char *)steps[i],
+                  i ? strlen(steps[i]) : 8,keys[i%2],&length) || length!=32) goto done;
+        hmacKey=keys[i%2];
+        keyLength=32;
+    }
+    if (!HMAC(EVP_sha256(),keys[1],32,(const unsigned char *)message,strlen(message),keys[0],&length) ||
+        length!=32) goto done;
+    cmeS3FormatSHA256(keys[0],signature);
+    written=snprintf(authorization,authorizationCapacity,"Authorization: AWS4-HMAC-SHA256 Credential=%s/%.8s/%s/s3/aws4_request, "
+                     "SignedHeaders=%s, Signature=%s",id,stamp,scope->s3Region,signedHeaders,signature);
+    if (written<0 || (size_t)written>=authorizationCapacity) goto done;
+    snprintf(dateHeader,sizeof(dateHeader),"x-amz-date: %s",stamp);
+    if (!(next=curl_slist_append(*headers,dateHeader))) goto done;
+    *headers=next;
+    if (!(next=curl_slist_append(*headers,authorization))) goto done;
+    *headers=next;
+    result=0;
+done:
+    OPENSSL_cleanse(keys,sizeof(keys));
+    OPENSSL_cleanse(signature,sizeof(signature));
+    cmeSecureFreeStr(canonical);
+    cmeSecureFreeStr(seed);
+    cmeSecureFreeStr(authorization);
+    return(result);
+}
+
+static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers,
+                                 const char *pinnedUrl)
 {
     enum { maxCredentials=16384 };
     static const char tokenPrefix[]="x-amz-security-token: ";
@@ -379,10 +527,14 @@ static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scop
     *headers=next;
     if (!(next=curl_slist_append(*headers,tokenHeader))) goto done;
     *headers=next;
-    result=(curl_easy_setopt(request,CURLOPT_HTTPHEADER,*headers)!=CURLE_OK ||
-        curl_easy_setopt(request,CURLOPT_AWS_SIGV4,signing)!=CURLE_OK ||
-        curl_easy_setopt(request,CURLOPT_USERNAME,id)!=CURLE_OK ||
-        curl_easy_setopt(request,CURLOPT_PASSWORD,secret)!=CURLE_OK);
+    if (pinnedUrl)
+    {
+        if (cmeS3SignPinnedGet(scope,pinnedUrl,id,secret,token,headers)) goto done;
+    }
+    else if (curl_easy_setopt(request,CURLOPT_AWS_SIGV4,signing)!=CURLE_OK ||
+             curl_easy_setopt(request,CURLOPT_USERNAME,id)!=CURLE_OK ||
+             curl_easy_setopt(request,CURLOPT_PASSWORD,secret)!=CURLE_OK) goto done;
+    result=(curl_easy_setopt(request,CURLOPT_HTTPHEADER,*headers)!=CURLE_OK);
 done:
     if (tokenHeader) OPENSSL_cleanse(tokenHeader,tokenLength);
     free(tokenHeader);
@@ -441,11 +593,13 @@ done:
 }
 
 static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char *name, cmeHTTPSStorageBuffer *buffer,
-                                   long remainingMs, const char *upload, int uploadLength, const char *condition)
+                                   long remainingMs, const char *upload, int uploadLength, const char *condition,
+                                   const char *version)
 {
-    char url[2304];
+    char url[2304+3*cmeS3MaxVersionBytes],*escaped=NULL;
     CURL *request=NULL;
     struct curl_slist *headers=NULL,*next;
+    struct curl_header *returnedVersion;
 #ifdef DEBUG
     struct curl_slist *connect=NULL;
     const cmeCloudStorageTestOrigin *testOrigin;
@@ -480,6 +634,12 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (urlLength<0 || urlLength>=(int)sizeof(url)) return(0);
     request=curl_easy_init();
     if (!request) return(0);
+    if (version)
+    {
+        if (!(escaped=curl_easy_escape(request,version,0))) goto done;
+        int written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,"?versionId=%s",escaped);
+        if (written<0 || (size_t)written>=sizeof(url)-(size_t)urlLength) goto done;
+    }
     if (curl_easy_setopt(request,CURLOPT_URL,url)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_PROTOCOLS_STR,"https")!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_DISALLOW_USERNAME_IN_URL,1L)!=CURLE_OK ||
@@ -496,7 +656,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
         (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
                                 curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK))) goto done;
-    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers) :
+    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers,version ? url : NULL) :
                                      cmeBearerStorageAuthorize(request,scope,&headers))) goto done;
 #ifdef DEBUG
     testOrigin=&cmeCloudTestOrigins[scope->provider];
@@ -521,7 +681,11 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
             curl_easy_setopt(request,CURLOPT_CUSTOMREQUEST,upload ? "PUT" : "DELETE")!=CURLE_OK) goto done;
     }
     if (curl_easy_perform(request)!=CURLE_OK || curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK) status=0;
+    if (status==200 && version &&
+        (curl_easy_header(request,"x-amz-version-id",0,CURLH_HEADER,-1,&returnedVersion)!=CURLHE_OK ||
+         returnedVersion->amount!=1 || strcmp(returnedVersion->value,version))) status=0;
 done:
+    curl_free(escaped);
     curl_easy_cleanup(request);
     if (scope->cloudCredentials)
         for (next=headers;next;next=next->next) OPENSSL_cleanse(next->data,strlen(next->data));
@@ -533,14 +697,32 @@ done:
 }
 #endif
 
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+static const char *cmeS3PinnedVersion(const cmeHTTPSStorageScope *scope, const char *name)
+{
+    size_t first=0,end=scope->receiptCount;
+    while (first<end)
+    {
+        size_t middle=first+(end-first)/2;
+        int order=strcmp(name,scope->receipts[middle].name);
+        if (!order) return(scope->receipts[middle].version);
+        if (order<0) end=middle;
+        else first=middle+1;
+    }
+    return(NULL);
+}
+#endif
+
 int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name, char *bytes, size_t capacity,
                           long remainingMs, int *length)
 {
     *length=0;
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
     cmeHTTPSStorageBuffer buffer={bytes,capacity,0};
-    if (!capacity || capacity>INT_MAX ||
-        cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL)!=200 || !buffer.used) return(1);
+    const char *version=NULL;
+    if (!scope || !capacity || capacity>INT_MAX || !cmeHTTPSStoragePartNameValid(name)) return(1);
+    if (scope->receipts && !(version=cmeS3PinnedVersion(scope,name))) return(1);
+    if (cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL,version)!=200 || !buffer.used) return(1);
     *length=(int)buffer.used;
     return(0);
 #else
@@ -933,10 +1115,10 @@ static int cmeArchiveTransferPart(const cmeArchiveWrite *write, const char *name
         for (i=0;i<size;i++) digest[i]=(unsigned char)tolower(digest[i]);
         snprintf(match,sizeof(match),"If-Match: \"%s\"",digest);
         cmeFree(digest);
-        return(cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,match)!=204);
+        return(cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,match,NULL)!=204);
     }
 
-    status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),sealed,length,"If-None-Match: *");
+    status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),sealed,length,"If-None-Match: *",NULL);
     if (status && status!=201 && status!=204 && status!=412) return(1);
     result=cmeHTTPSStorageReadPart(write->scope,name,response,sizeof(response),cmeArchiveTimeLeft(deadline),&size);
     return(result || size!=length || CRYPTO_memcmp(response,sealed,(size_t)length));
