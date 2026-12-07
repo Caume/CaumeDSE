@@ -62,7 +62,7 @@ enum { cmeHTTPSArchiveMaxParts=256, cmeHTTPSArchiveMaxPartBytes=16*1024,
 typedef enum { cmeHTTPSArchiveCreate, cmeHTTPSArchiveReplace, cmeHTTPSArchiveCancel, cmeHTTPSArchiveDelete } cmeHTTPSArchiveAction;
 void cmeHTTPSStorageInit(void);
 #ifdef DEBUG
-int cmeS3StorageSetTestOrigin(const char *port, const char *ca);
+int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, int azure);
 #endif
 const cmeHTTPSStorageScope *cmeHTTPSStorageResolve(const char *organization, const char *storage, const char *path);
 int cmeHTTPSStorageAllowsWrite(const cmeHTTPSStorageScope *scope);

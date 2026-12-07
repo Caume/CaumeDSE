@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.79.1
+# Caume Data Security Engine (CaumeDSE) version 2.80.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -748,7 +748,7 @@ partId
     Prefixes: match (_) and update (*).
 
     For local storage this is a filesystem directory. For `https-archive`
-    it must match the exact HTTPS or S3 object prefix in the server configuration.
+    it must match the exact HTTPS, S3, or Azure Blob prefix in the server configuration.
 
 #### `accessUser`
 
@@ -757,7 +757,7 @@ partId
     Prefixes: match (_) and update (*).
 
     This field stores metadata. Archive origins use server-managed TLS or
-    S3 credentials.
+    cloud credentials.
 
 #### `accessPassword`
 
@@ -777,14 +777,14 @@ local provider. The archive profile serves `GET` and `HEAD` for
 It requires the normal client certificate, organization key, and content
 permissions. Supply `userId`, `orgId`, and `orgKey` as for local reads.
 
-Register a dedicated local storage and upload the RAW documents
-while it is local. Copy each encrypted part to the HTTPS origin under its
+For an HTTPS origin, register a dedicated local storage and upload the RAW
+documents while it is local. Copy each encrypted part to the origin under its
 existing hexadecimal filename. Retain the protected document registrations
 in the local ResourcesDB. After verifying the copy, change the storage type
 to `https-archive` and set `accessPath` to the exact HTTPS prefix, including
 its final `/`. Archive scopes are read-only by default.
 
-For a single archive scope, set the following environment variables.
+For a single HTTPS origin scope, set the following environment variables.
 
 | Server setting | Purpose |
 |---|---|
@@ -795,10 +795,11 @@ For a single archive scope, set the following environment variables.
 | `CDSE_HTTPS_STORAGE_CLIENT_CERT`, `CDSE_HTTPS_STORAGE_CLIENT_KEY` | Optional paired PEM paths for origin mutual TLS. Keep the key private. |
 | `CDSE_HTTPS_STORAGE_WRITE` | Set to `1` to allow RAW writes and deletion for this scope on a compatible origin. |
 
-For multiple scopes, set `CDSE_HTTPS_STORAGE_SCOPES_FILE` to the absolute,
+For multiple HTTPS scopes or any cloud scope, set
+`CDSE_HTTPS_STORAGE_SCOPES_FILE` to the absolute,
 canonical path of a service-owned `0600` regular file in a service-owned
 `0700` directory. The file must have a link count of one. Leave the single-scope
-variables above unset. Each tab-separated row contains the organization ID,
+variables above unset. Each tab-separated HTTPS row contains the organization ID,
 storage ID, HTTPS prefix ending in `/`, CA bundle path, client certificate
 path, and client key path. Leave the CA field empty for system trust. Leave
 both client credential fields empty when the origin does not require mutual
@@ -929,6 +930,44 @@ versions. The ordinary archive test suite skips this case until explicitly
 enabled.
 [AWS conditional uploads](https://docs.aws.amazon.com/cli/latest/reference/s3api/put-object.html)
 
+##### Read-only Azure Blob archives
+
+Build with `--enable-HTTPS-STORAGE`. The engine reads blobs from the Azure
+public cloud endpoint `account.blob.core.windows.net`. Add a tab-separated
+scope row with the organization, storage, `azblob://account/container/prefix/`,
+two empty fields, an absolute token-file path, and the marker `azure`.
+
+```bash
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    'ExampleOrg' 'ColdArchive' 'azblob://examplearchive/cold-blobs/caumedse/cold/' \
+    '' '' '/run/cdse-azure/cold.token' 'azure'
+```
+
+Use the `https-archive` storage type with the exact `azblob://` prefix as
+`accessPath`. Account names use lowercase letters and digits. Container
+names use lowercase letters, digits, and single internal hyphens. The
+prefix must end in `/` and use nonempty segments of letters, digits,
+underscores, or hyphens. Azure, S3, and HTTPS rows share the same manifest.
+
+Give the deployment's managed identity or service principal the Azure
+Storage Blob Data Reader role at the container scope. Have its credential
+process obtain a short-lived Microsoft Entra access token for
+`https://storage.azure.com/` and publish the token alone on one line. Use a
+service-owned `0600` file of at most 16 KiB in a service-owned `0700`
+directory. Rotate it before expiry by atomically replacing the file. The
+engine loads the token per object request and leaves token issuance to the
+deployment. Use a dedicated container or apply an Azure role condition
+when the identity also needs to be restricted to the configured blob prefix.
+[Microsoft Entra authorization for Blob Storage](https://learn.microsoft.com/en-us/azure/storage/blobs/authorize-access-azure-active-directory)
+[Azure Blob prefix conditions](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples)
+
+Stage the sealed parts with a provisioning identity, keeping their
+filenames. Confirm readback through the archive content route after cutover.
+GET and HEAD verify every registered part. A mismatched registration,
+unavailable token, or rejected origin request fails closed. Archive uploads
+and deletion return `405` for Azure scopes.
+[Azure Get Blob request and permissions](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
+
 ##### RAW archive writes
 
 A write-enabled HTTPS archive uses `POST` on the same `file.raw` content
@@ -1006,7 +1045,7 @@ the `204` receipt even if a new document now uses the same document ID.
    during cutover. Back up ResourcesDB and the sealed parts together, and
    record the original storage type and `accessPath`.
 2. **Provision origin access.** Give the engine read access to a dedicated
-   HTTPS or S3 prefix. Configure the scope and its TLS or S3 credentials in
+   HTTPS, S3, or Azure Blob prefix. Configure the scope and its credentials in
    the engine service. If an HTTPS origin requires mutual TLS, use a separate
    origin client certificate and service-readable private key. The certificate on
    an incoming API request still authenticates the API user. Keep the
@@ -1015,8 +1054,8 @@ the `204` receipt even if a new document now uses the same document ID.
 3. **Stage and cut over.** Copy the sealed parts without renaming them and
    compare the origin bytes with the local copies using the configured
    origin identity. Update the storage resource with `PUT`, setting
-   `*type=https-archive` and `*accessPath` to the exact configured HTTPS or
-   S3 prefix. Use the normal storage update credentials and preserve the other
+   `*type=https-archive` and `*accessPath` to the exact configured origin
+   prefix. Use the normal storage update credentials and preserve the other
    registration fields. Run HEAD for availability and GET to verify the
    checksum through the content route. Keep both sets of sealed parts
    until the verification and rollback drill pass. Repeat for each scope.
