@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.81.0
+# Caume Data Security Engine (CaumeDSE) version 2.81.1
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -930,6 +930,119 @@ for that dedicated sandbox prefix can expire abandoned test objects and
 versions. The ordinary archive test suite skips this case until explicitly
 enabled.
 [AWS conditional uploads](https://docs.aws.amazon.com/cli/latest/reference/s3api/put-object.html)
+
+###### S3 write and recovery contract for #161
+
+The following contract defines the next S3 implementation. S3 archive
+routes currently serve only GET and HEAD. The planned write option applies
+to RAW archives in dedicated general-purpose buckets with versioning
+enabled. Reuse the `archiveAction` and `Idempotency-Key` semantics from the
+HTTPS archive. Keep existing S3 registrations readable and require a
+verified version import before they participate in native S3 cleanup.
+
+**Scope and durable state**
+
+- Bind one writer to an organization, storage ID, expected AWS account,
+  bucket, region, and dedicated prefix. Use the expected-owner header on
+  every S3 operation. Require the live bucket configuration to report
+  versioning `Enabled` when admitting writes. Suspend the scope on a
+  versioning or ownership change. Use short-lived credentials with scoped
+  `GetObject`, `GetObjectVersion`, `PutObject`, and `DeleteObjectVersion`
+  access as needed, along with `GetBucketVersioning` for the preflight.
+- Require conditional writes under the dedicated prefix. Exclude other
+  writers, bare-key deletion, version expiry under the managed prefix, and
+  changes to bucket versioning while the scope is active. The engine must
+  never remove or expire a name reservation. Keep the catalog and operation
+  ledger in the same recovery domain. After restoring an older snapshot,
+  freeze mutations until the catalog and object versions are reconciled
+  against the latest trusted operation receipts. Keep the scope frozen
+  when that state cannot be established.
+- Before contacting S3, commit the operation identity, prior catalog
+  revision, fresh part names, sealed bytes and their digests to the
+  operation ledger. Use the same bytes and names on every replay. Store
+  data and reservation version IDs durably with their bucket, key and
+  ownership evidence. Treat version IDs as opaque, bounded strings and
+  encode them as query values when signing version-specific requests.
+[S3 versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html)
+[Enforcing conditional S3 writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html)
+
+**Create and replace**
+
+1. Send one create-only `PutObject` per sealed part with `If-None-Match: *`.
+   Sign the request with the payload digest and a provider metadata value
+   authenticated by the engine and bound to the operation, key, and sealed
+   digest. Require HTTP `200` and a non-null version ID for an acknowledged
+   upload. Reuse the existing per-document and transfer limits.
+2. A lost response or `412` requires a bounded read of the current version.
+   Adopt a version only after checking its ownership metadata and comparing
+   its bytes against the staged ciphertext. When no object is confirmed,
+   retry the same conditional upload with the same operation. A `409` or
+   transient origin failure leaves the operation pending. If the key
+   contains a foreign version or a cancellation reservation, block
+   publication and preserve the object. An authorization failure never
+   establishes absence.
+3. Confirm every exact version with `GetObject?versionId=…` and compare its
+   bytes and ownership metadata before publishing. An ETag is an opaque
+   S3 concurrency validator. The sealed digest and part MAC provide
+   integrity. In one catalog transaction, compare the expected old revision,
+   publish all version-pinned parts and record the success receipt. Readers
+   of a replacement keep the old registration until that transaction
+   commits. Keep superseded versions available to in-flight readers and
+   retain them until a reconciled cleanup procedure can prove they have no
+   readers, catalog references, or backup retention requirements.
+[S3 conditional write responses](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+[S3 GetObject version and owner checks](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+**Cancel and delete**
+
+1. Serialize cancellation with publication and persist the cleanup intent.
+   For a published delete, verify exclusive catalog references, each pinned
+   version, and each protected part MAC before atomically hiding the
+   document and recording the cleanup inventory. Failed prechecks leave
+   the published document visible.
+2. Reserve each used key permanently with a small, authenticated marker
+   object that identifies the retired operation and key. Attempt a
+   create-only marker for an unconfirmed upload. If a matching data object
+   won the race, read and verify it, persist its exact version and ETag,
+   then install the marker with `PutObject` and `If-Match` using that ETag.
+   A lost marker response or a precondition conflict requires inspecting
+   the current object again. Adopt only the exact authenticated marker,
+   or retry against the verified owned data. Preserve foreign objects and
+   keep the operation pending on unresolved conflicts.
+3. Confirm and persist the current marker version before deleting any data
+   version. Delete only the exact recorded data versions using `versionId`.
+   After a lost response, confirm absence of that exact version through an
+   authenticated check. If the version-specific response is ambiguous, use
+   a recovery identity with prefix-scoped `ListBucketVersions` and compare
+   exact keys and version IDs across the complete bounded listing. An
+   incomplete listing, permission failure, or unexpected version keeps
+   cleanup pending. Preserve the current marker across retries, restores,
+   and retention jobs. S3 accepts create-only uploads after a delete
+   marker, so a bare-key DELETE cannot supply the durable reservation.
+4. Record completion only after every retired data version is gone and each
+   reservation remains current. Return `204` for completed cancellation or
+   deletion and replay the receipt on exact retries. The same document ID
+   may be recreated with fresh part names. Retired names remain reserved.
+   Keep inspected conflicts and incomplete operations recoverable under the
+   same key. Never remove unrelated versions during reconciliation.
+[S3 conditional write and delete-marker behavior](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+[S3 version-specific deletion](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+[S3 version listing and permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+
+**Acceptance before enabling writes**
+
+| Scenario | Required result |
+|---|---|
+| Multipart create and replace | GET returns exact bytes. HEAD verifies every part. A reader started before replacement can finish using the previous versions. |
+| Crash or lost PUT receipt | Restart uses the same key and ciphertext, adopts only the verified version, and publishes one complete registration. A changed action or payload under the same key returns `409`. |
+| Cancel with a delayed PUT | Exercise both orders of the reservation and the upload. The marker remains current and cleanup removes only the previously owned data version. |
+| Crash after reservation or a lost DELETE receipt | Restart confirms the owned marker and removes or confirms absence of each recorded version. Repeating cleanup returns its recorded result. |
+| Wrong account, prefix, version, or credentials | No successful mutation or publication. Existing visible content remains intact on failed prechecks. Conflicts preserve unrelated versions. |
+| Scope changes or competing writes | Reject shared or overlapping write prefixes. Preserve the current registration during competing replacements and verify refetch after credential rotation. Freeze writes on an older ledger restore until reconciliation succeeds. |
+
+Run the fault cases against a loopback TLS fixture and a dedicated AWS
+sandbox. Include restart boundaries after each durable receipt and test
+AWS conditional requests, version encoding and IAM policy in the sandbox.
 
 ##### Read-only Azure Blob archives
 
