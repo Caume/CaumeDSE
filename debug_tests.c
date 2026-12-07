@@ -72,6 +72,9 @@ int main(int argc, char *argv[], char *env[])
     unsigned char *bufOut=NULL;
     char *title=NULL;
     int webServiceMode=0;
+#if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
+    int stageS3=0;
+#endif
     const char *webServiceProtocol=NULL;
     const char *dataDirectory=NULL;
     int result=0;
@@ -107,6 +110,13 @@ int main(int argc, char *argv[], char *env[])
             if (strcmp(webServiceProtocol,"http") && strcmp(webServiceProtocol,"https")) return(2);
             if (argc==5) dataDirectory=argv[4];
         }
+#if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
+        else if (!strcmp(argv[1],"--stage-s3-upload") && argc==9)
+        {
+            stageS3=1;
+            dataDirectory=argv[2];
+        }
+#endif
         else
         {
             fprintf(stderr,"CaumeDSE Error: invalid debug test option.\n");
@@ -154,6 +164,16 @@ int main(int argc, char *argv[], char *env[])
         debugTestsFree();
         return(result);
     }
+#if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
+    if (stageS3)
+    {
+        cmeHTTPSStorageInit();
+        result=cmeS3DebugStageUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],getenv("CDSE_DEBUG_TEST_S3_ORG_KEY"));
+        printf("S3 staging status %d\n",result);
+        debugTestsFree();
+        return(result==202 ? 0 : 1);
+    }
+#endif
 
     testCryptoSymmetricGCM();
     testCryptoSymmetricGCM_ByteString();

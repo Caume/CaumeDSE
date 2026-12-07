@@ -36,7 +36,7 @@ AUTH = dict(userId='EngineAdmin', orgId='EngineOrg', orgKey='fixture-source-key'
 PLAINTEXT = b'archive fixture\0\x93\n'
 
 
-def verify_s3_signature(request, hostname, expected_owner, credentials):
+def verify_s3_signature(request, hostname, expected_owner, credentials, payload=None):
     # Independently canonicalize and verify the request with the current fixture credentials.
     access, secret, token = credentials
     headers = request.headers
@@ -44,18 +44,21 @@ def verify_s3_signature(request, hostname, expected_owner, credentials):
     scope = f'{stamp[:8]}/us-west-2/s3/aws4_request'
     scheme = f'AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders='
     authorization = headers.get('Authorization', '')
+    digest = 'UNSIGNED-PAYLOAD' if payload is None else hashlib.sha256(payload).hexdigest()
     if (not stamp or not authorization.startswith(scheme) or headers.get('Host') != hostname or
         headers.get('x-amz-security-token') != token or headers.get('x-amz-expected-bucket-owner') != expected_owner or
-        headers.get('x-amz-content-sha256') != 'UNSIGNED-PAYLOAD'):
+        headers.get('x-amz-content-sha256') != digest):
         return False
     signed, sep, signature = authorization[len(scheme):].partition(', Signature=')
     names = signed.split(';')
     required = {'host', 'x-amz-date', 'x-amz-expected-bucket-owner', 'x-amz-security-token', 'x-amz-content-sha256'}
+    if payload is not None:
+        required.update(('if-none-match', 'x-amz-meta-cdse-upload'))
     if not sep or not required.issubset(names) or any(name not in headers for name in names):
         return False
     path, _, query = request.path.partition('?')
-    canonical = '\n'.join(('GET', path, query, ''.join(f'{name}:{headers[name]}\n' for name in names),
-                            signed, 'UNSIGNED-PAYLOAD'))
+    canonical = '\n'.join((request.command, path, query, ''.join(f'{name}:{headers[name]}\n' for name in names),
+                            signed, digest))
     message = '\n'.join(('AWS4-HMAC-SHA256', stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()))
     signing_key = ('AWS4' + secret).encode()
     for part in scope.split('/'):
@@ -97,6 +100,9 @@ class ArchiveOrigin(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
+        if self.server.s3_put:
+            self.server.s3_put(self, body)
+            return
         with self.server.write_lock:
             self.server.puts.append((self.path, body))
             attempt = len(self.server.puts)
@@ -188,6 +194,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             server.client_certificates = []
             server.observe = None
             server.authenticate = None
+            server.s3_put = None
             server.delays = {}
             server.puts = []
             server.deletes = []
@@ -726,6 +733,114 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(status, 503)
                 self.assertNotIn(PLAINTEXT, body)
                 self.assertEqual(self.request(port, 'HEAD', content)[0], 503)
+
+    def test_s3_upload_ledger_recovers_a_lost_put_response(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        scope = ('EngineOrg', 'ArchiveStorage', 's3://example-archive/protected/cold/')
+        hostname = 'example-archive.s3.us-west-2.amazonaws.com'
+        owner = '123456789012'
+        credentials = ('ASIATESTUPLOAD', 'fixtureSigningSecret', 'fixtureSession/Upload=')
+        certificate, key = self.cloud_certificate(hostname)
+        manifest = self.root / 'scopes.tsv'
+        credential_path = self.root / 'credentials.tsv'
+        upload = self.root / 'upload'
+        upload.write_bytes(PLAINTEXT * 300)
+        upload.chmod(0o600)
+        operation = 'd' * 32
+        document = DOCUMENTS + '/unpublished'
+        self.write_scopes(credential_path, credentials)
+        self.write_scopes(manifest, (*scope, 'us-west-2', owner, credential_path, 's3'))
+
+        def ledger():
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                rows = db.execute('SELECT p.part,p.name,p.sealed,r.digest,r.tag,r.version FROM archive_write_parts p '
+                                  'JOIN archive_s3_upload_receipts r USING(slot,operation,part) '
+                                  'WHERE p.operation=? ORDER BY p.part', (operation,)).fetchall()
+                state, = db.execute('SELECT state FROM archive_writes WHERE operation=?', (operation,)).fetchone()
+                return rows, state
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port),
+                            CDSE_DEBUG_TEST_S3_CA=str(certificate))
+            origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
+            with self.engine(**settings) as port:
+                self.storage(port, 'POST', 'https-archive', scope[2])
+                self.assertEqual(self.archive_write(port, document + '/content', 'create', operation, PLAINTEXT), 405)
+            self.assertEqual(origin.puts, [])
+            if not enabled:
+                return
+
+            objects = {}
+            observed = []
+
+            def put(handler, body):
+                path = handler.path
+                origin.puts.append((path, body))
+                tag = handler.headers.get('x-amz-meta-cdse-upload')
+                rows, state = ledger()
+                staged = next(row for row in rows if path.endswith('/' + row[1]))
+                observed.append((staged[2] == body, staged[3] == hashlib.sha256(body).hexdigest(), staged[4] == tag,
+                                 state == 0, len(rows) == 2))
+                if (handler.headers.get('If-None-Match') != '*' or not tag or
+                    not verify_s3_signature(handler, hostname, owner, credentials, body)):
+                    status, headers = 403, {}
+                elif path in objects:
+                    status, headers = 412, {}
+                else:
+                    version = f'version/{len(objects) + 1}+&'
+                    headers = {'x-amz-version-id': version, 'x-amz-meta-cdse-upload': tag}
+                    objects[path] = (200, body, headers)
+                    origin.responses[path + '?versionId=' + quote(version, safe='')] = objects[path]
+                    if len(objects) == 2:
+                        origin.responses[path] = (503, b'', {})
+                        handler.close_connection = True
+                        return
+                    origin.responses[path] = objects[path]
+                    status = 200
+                handler.send_response(status)
+                for name, value in headers.items():
+                    handler.send_header(name, value)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+
+            def stage(expected, overrides):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_S3_'))}
+                env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_S3_ORG_KEY=AUTH['orgKey'], **overrides)
+                result = subprocess.run([SERVER, '--stage-s3-upload', self.data, *scope, 'unpublished', operation, upload],
+                                        env=env, capture_output=True, timeout=35)
+                self.assertEqual(result.returncode, int(expected != 202))
+                self.assertIn(f'S3 staging status {expected}\n'.encode(), result.stdout)
+
+            stage(405, {name: value for name, value in settings.items() if name.startswith('CDSE_HTTPS_STORAGE_')})
+            origin.s3_put = put
+            stage(503, settings)
+            first, second = origin.puts
+            rows, state = ledger()
+            self.assertEqual([row[-1] for row in rows], ['version/1+&', None])
+            self.assertEqual(state, 0)
+
+            _, sealed, headers = objects[second[0]]
+            origin.responses[second[0]] = (200, sealed, dict(headers, **{'x-amz-meta-cdse-upload': 'foreign'}))
+            stage(503, settings)
+            self.assertIsNone(ledger()[0][1][-1])
+            origin.responses[second[0]] = objects[second[0]]
+            stage(202, settings)
+            self.assertEqual(origin.puts, [first, second, second, second])
+            rows, state = ledger()
+            self.assertEqual([row[-1] for row in rows], ['version/1+&', 'version/2+&'])
+            self.assertEqual(state, 0)
+            count = len(origin.requests)
+            stage(202, settings)
+            upload.write_bytes(b'different input')
+            stage(409, settings)
+            self.assertEqual(ledger(), (rows, state))
+            self.assertEqual(len(origin.requests), count)
+            self.assertEqual(len(origin.puts), 4)
+            self.assertEqual(observed, [(True, True, True, True, True)] * 4)
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', document + '/content')[0], 404)
+            self.assertEqual(origin.deletes, [])
 
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
