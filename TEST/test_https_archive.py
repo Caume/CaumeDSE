@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import socket
 import sqlite3
@@ -21,7 +22,8 @@ import tempfile
 import threading
 import time
 import unittest
-from urllib.parse import urlencode
+from unittest.mock import patch
+from urllib.parse import quote, urlencode
 import uuid
 
 
@@ -32,6 +34,33 @@ STORAGE = '/organizations/EngineOrg/storage/ArchiveStorage'
 DOCUMENTS = STORAGE + '/documentTypes/file.raw/documents'
 AUTH = dict(userId='EngineAdmin', orgId='EngineOrg', orgKey='fixture-source-key')
 PLAINTEXT = b'archive fixture\0\x93\n'
+
+
+def verify_s3_signature(request, hostname, expected_owner, credentials):
+    # Independently canonicalize and verify the request with the current fixture credentials.
+    access, secret, token = credentials
+    headers = request.headers
+    stamp = headers.get('x-amz-date', '')
+    scope = f'{stamp[:8]}/us-west-2/s3/aws4_request'
+    scheme = f'AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders='
+    authorization = headers.get('Authorization', '')
+    if (not stamp or not authorization.startswith(scheme) or headers.get('Host') != hostname or
+        headers.get('x-amz-security-token') != token or headers.get('x-amz-expected-bucket-owner') != expected_owner or
+        headers.get('x-amz-content-sha256') != 'UNSIGNED-PAYLOAD'):
+        return False
+    signed, sep, signature = authorization[len(scheme):].partition(', Signature=')
+    names = signed.split(';')
+    required = {'host', 'x-amz-date', 'x-amz-expected-bucket-owner', 'x-amz-security-token', 'x-amz-content-sha256'}
+    if not sep or not required.issubset(names) or any(name not in headers for name in names):
+        return False
+    path, _, query = request.path.partition('?')
+    canonical = '\n'.join(('GET', path, query, ''.join(f'{name}:{headers[name]}\n' for name in names),
+                            signed, 'UNSIGNED-PAYLOAD'))
+    message = '\n'.join(('AWS4-HMAC-SHA256', stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()))
+    signing_key = ('AWS4' + secret).encode()
+    for part in scope.split('/'):
+        signing_key = hmac.digest(signing_key, part.encode(), 'sha256')
+    return hmac.compare_digest(signature, hmac.new(signing_key, message.encode(), 'sha256').hexdigest())
 
 
 class ArchiveOrigin(BaseHTTPRequestHandler):
@@ -478,33 +507,8 @@ class HTTPSArchiveTests(unittest.TestCase):
         self.write_scopes(credential_path, credentials)
         self.write_scopes(manifest, ('EngineOrg', 'ArchiveStorage', address, 'us-west-2', owner, credential_path, 's3'))
 
-        def verify_signature(request):
-            # Independently canonicalize and verify the request with the current fixture credentials.
-            access, secret, token = credentials
-            headers = request.headers
-            stamp = headers.get('x-amz-date', '')
-            scope = f'{stamp[:8]}/us-west-2/s3/aws4_request'
-            scheme = f'AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders='
-            authorization = headers.get('Authorization', '')
-            if (not stamp or not authorization.startswith(scheme) or headers.get('Host') != hostname or
-                headers.get('x-amz-security-token') != token or headers.get('x-amz-expected-bucket-owner') != expected_owner or
-                headers.get('x-amz-content-sha256') != 'UNSIGNED-PAYLOAD'):
-                return False
-            signed, sep, signature = authorization[len(scheme):].partition(', Signature=')
-            names = signed.split(';')
-            required = {'host', 'x-amz-date', 'x-amz-expected-bucket-owner', 'x-amz-security-token', 'x-amz-content-sha256'}
-            if not sep or not required.issubset(names) or any(name not in headers for name in names):
-                return False
-            canonical = '\n'.join(('GET', request.path, '', ''.join(f'{name}:{headers[name]}\n' for name in names),
-                                    signed, 'UNSIGNED-PAYLOAD'))
-            message = '\n'.join(('AWS4-HMAC-SHA256', stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()))
-            signing_key = ('AWS4' + secret).encode()
-            for part in scope.split('/'):
-                signing_key = hmac.digest(signing_key, part.encode(), 'sha256')
-            return hmac.compare_digest(signature, hmac.new(signing_key, message.encode(), 'sha256').hexdigest())
-
         with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
-            origin.authenticate = verify_signature
+            origin.authenticate = lambda request: verify_s3_signature(request, hostname, expected_owner, credentials)
             with self.engine(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest),
                              CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port), CDSE_DEBUG_TEST_S3_CA=str(certificate)) as port:
                 content, object_path, sealed = self.archive_document(port, STORAGE, self.local, address, PLAINTEXT)
@@ -548,6 +552,88 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'GET', content)[0], 503)
                 self.assertEqual(origin.requests, [path] * 6)
                 self.assertEqual((origin.puts, origin.deletes), ([], []))
+
+    def test_s3_receipt_recovery_and_version_pinned_reads(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        address = 's3://example-archive/protected/cold/'
+        hostname = 'example-archive.s3.us-west-2.amazonaws.com'
+        owner = '123456789012'
+        version = 'v/+?&#=%-._~'
+        credentials = ('ASIATESTPIN', 'fixtureSigningSecret', 'fixtureSession/Pin=')
+        certificate, key = self.cloud_certificate(hostname)
+        manifest = self.root / 'scopes.tsv'
+        credential_path = self.root / 'credentials.tsv'
+        receipt = self.root / 'receipt.tsv'
+        scope = ('EngineOrg', 'ArchiveStorage', address, 'us-west-2', owner)
+        self.write_scopes(credential_path, credentials)
+        self.write_scopes(manifest, (*scope, credential_path, 's3-pinned', receipt))
+        with self.engine() as port:
+            content, object_path, sealed = self.archive_document(port, STORAGE, self.local, address, PLAINTEXT)
+        name = object_path.rsplit('/', 1)[-1]
+        requests = []
+        pinned_bytes = sealed
+
+        def aws_read(command, **kwargs):
+            self.assertEqual(command[0], '/mock/aws')
+            self.assertEqual(command[command.index('--expected-bucket-owner') + 1], owner)
+            self.assertEqual(command[command.index('--key') + 1], 'protected/cold/' + name)
+            self.assertEqual(command[command.index('--range') + 1], f'bytes=0-{len(sealed)-1}')
+            self.assertEqual(kwargs['env']['AWS_IGNORE_CONFIGURED_ENDPOINT_URLS'], 'true')
+            pin = next((arg for arg in command if arg.startswith('--version-id=')), None)
+            requests.append(pin)
+            Path(command[-1]).write_bytes(pinned_bytes if pin else sealed)
+            metadata = {'VersionId': version, 'ContentRange': f'bytes 0-{len(sealed)-1}/{len(sealed)}'}
+            return subprocess.CompletedProcess(command, 0, json.dumps(metadata).encode(), b'')
+
+        script = CERTS.parent.parent / 'samples' / 's3-archive' / 'confirm_s3_receipts.py'
+        confirm = runpy.run_path(str(script))['confirm_receipts']
+        with patch('subprocess.run', side_effect=aws_read), patch('shutil.which', return_value='/mock/aws'):
+            pinned_bytes = b'wrong'
+            with self.assertRaisesRegex(ValueError, 'could not be verified'):
+                confirm(*scope, self.local, receipt)
+            self.assertFalse(receipt.exists())
+            pinned_bytes = sealed
+            confirm(*scope, self.local, receipt)
+            with self.assertRaisesRegex(ValueError, 'choose a new receipt file'):
+                confirm(*scope, self.local, receipt)
+        self.assertEqual(requests, [None, f'--version-id={version}'] * 2)
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(receipt.read_text(), '\t'.join(('S3-RECEIPTS-1', *scope)) + f'\n{name}\t{version}\n')
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest),
+                            CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port), CDSE_DEBUG_TEST_S3_CA=str(certificate))
+            path = '/protected/cold/' + name
+            pinned_path = path + '?versionId=' + quote(version, safe='')
+            origin.responses[path] = (200, b'new current version', {'x-amz-version-id': 'other'})
+            origin.responses[pinned_path] = (200, sealed, {'x-amz-version-id': version})
+            with self.engine(**settings) as port:
+                if not enabled:
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                    self.assertEqual(origin.requests, [])
+                    return
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(self.archive_write(port, content, 'create', '1' * 32, PLAINTEXT), 405)
+                self.assertEqual(self.request(port, 'DELETE', content, operation='2' * 32)[0], 405)
+                for response in ((200, sealed, {'x-amz-version-id': 'wrong'}), (200, sealed, {}),
+                                 (404, b'', {}), (200, b'corrupt', {'x-amz-version-id': version})):
+                    origin.responses[pinned_path] = response
+                    status, _, body = self.request(port, 'GET', content)
+                    self.assertEqual(status, 503)
+                    self.assertNotIn(PLAINTEXT, body)
+                self.assertEqual(origin.requests, [pinned_path] * 6)
+            origin.responses[pinned_path] = (200, sealed, {'x-amz-version-id': version})
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+            self.write_scopes(receipt, ('S3-RECEIPTS-1', *scope), (name + 'a', version))
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+            self.write_scopes(receipt, ('S3-RECEIPTS-1', *scope[:-1], '987654321098'), (name, version))
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+            self.assertEqual(origin.requests, [pinned_path] * 7)
 
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'

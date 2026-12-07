@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.81.1
+  version: 2.82.0
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -936,7 +936,7 @@ paths:
     get:
       tags: [Document content]
       summary: Return reconstructed document content.
-      description: An opt-in HTTPS archive or a read-only Amazon S3, Azure Blob, or Google Cloud Storage archive reconstructs authorized RAW-compatible files or legacy CSV ColumnFiles within the configured storage scope. Archived CSV returns text/csv.
+      description: An opt-in HTTPS archive or a read-only Amazon S3, Azure Blob, or Google Cloud Storage archive reconstructs authorized RAW-compatible files or legacy CSV ColumnFiles within the configured storage scope. Version-pinned S3 scopes require a matching receipt for each part. Archived CSV returns text/csv.
       parameters:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
