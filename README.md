@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.78.1
+# Caume Data Security Engine (CaumeDSE) version 2.79.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -748,7 +748,7 @@ partId
     Prefixes: match (_) and update (*).
 
     For local storage this is a filesystem directory. For `https-archive`
-    it must match the exact HTTPS object prefix in the server configuration.
+    it must match the exact HTTPS or S3 object prefix in the server configuration.
 
 #### `accessUser`
 
@@ -756,8 +756,8 @@ partId
 
     Prefixes: match (_) and update (*).
 
-    This field stores metadata. The HTTPS archive provider uses the
-    server's TLS configuration for upstream authentication.
+    This field stores metadata. Archive origins use server-managed TLS or
+    S3 credentials.
 
 #### `accessPassword`
 
@@ -850,6 +850,46 @@ Writes and published deletion apply to `file.raw`. Other supported content
 types return `405` for mutations. Parser scripts and context-bound
 `file.csv.cdse-v2` content return `415` on this archive route.
 
+##### Read-only Amazon S3 archives
+
+Build with `--enable-HTTPS-STORAGE` and use libcurl 8.5 or newer for its S3
+Signature Version 4 support. Use a general-purpose bucket on the regional
+`amazonaws.com` endpoint and a dedicated object prefix. An S3 scope uses a
+tab-separated row in `CDSE_HTTPS_STORAGE_SCOPES_FILE` with seven fields in
+this order.
+
+```bash
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    'ExampleOrg' 'ColdArchive' 's3://example-cold-archive/caumedse/cold/' \
+    'us-west-2' '123456789012' '/run/cdse-s3/cold.tsv' 's3'
+```
+
+The fields identify the organization, storage, S3 prefix, region, expected
+bucket owner's 12-digit AWS account ID, credential file, and provider `s3`.
+HTTPS and S3 rows can share a manifest, with one row per organization and
+storage pair. Bucket names must be lowercase DNS labels without dots. The
+prefix must end in `/` and use nonempty segments of letters, digits,
+underscores, or hyphens. Keep the registered `accessPath` equal to this
+exact `s3://` prefix and use the `https-archive` storage type.
+
+Use a dedicated IAM role or session with `s3:GetObject` on the configured
+bucket and prefix. Have the deployment's workload identity or credential
+process obtain short-lived STS credentials and publish a single tab-separated
+line containing the access key ID, secret access key, and session token.
+Use an absolute canonical path to a service-owned `0600` file in a
+service-owned `0700` directory. Limit the file to 16 KiB. Refresh credentials
+before expiry by writing a private replacement file and atomically renaming
+it over the configured path. CaumeDSE reads the file for each object request and does
+not need a restart for rotation. Keep credentials out of storage metadata.
+
+Copy the locally registered sealed parts to the prefix with a provisioning
+identity and preserve their names. Cut over using the storage update and
+GET/HEAD checks below. CaumeDSE signs the exact regional request and includes
+the expected bucket owner. It verifies TLS and the registered MAC for each
+part. Missing, expired, or refused credentials and mismatched registrations
+cause the read to fail. Document uploads and deletion return `405` for S3.
+[AWS GetObject ownership and permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
 ##### RAW archive writes
 
 A write-enabled HTTPS archive uses `POST` on the same `file.raw` content
@@ -927,17 +967,17 @@ the `204` receipt even if a new document now uses the same document ID.
    during cutover. Back up ResourcesDB and the sealed parts together, and
    record the original storage type and `accessPath`.
 2. **Provision origin access.** Give the engine read access to a dedicated
-   HTTPS prefix. Configure the scope and origin CA in the engine service
-   environment. If the origin requires mutual TLS, use a separate origin
-   client certificate and service-readable private key. The certificate on
+   HTTPS or S3 prefix. Configure the scope and its TLS or S3 credentials in
+   the engine service. If an HTTPS origin requires mutual TLS, use a separate
+   origin client certificate and service-readable private key. The certificate on
    an incoming API request still authenticates the API user. Keep the
    origin key in a private directory and out of registration fields and
    logs. Restart the engine and leave archive writes disabled.
 3. **Stage and cut over.** Copy the sealed parts without renaming them and
    compare the origin bytes with the local copies using the configured
    origin identity. Update the storage resource with `PUT`, setting
-   `*type=https-archive` and `*accessPath` to the exact configured prefix.
-   Use the normal storage update credentials and preserve the other
+   `*type=https-archive` and `*accessPath` to the exact configured HTTPS or
+   S3 prefix. Use the normal storage update credentials and preserve the other
    registration fields. Run HEAD for availability and GET to verify the
    checksum through the content route. Keep both sets of sealed parts
    until the verification and rollback drill pass. Repeat for each scope.

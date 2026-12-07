@@ -123,6 +123,11 @@ int main(int argc, char *argv[], char *env[])
             fputs("DEBUG data directory must be an owned private directory, not a link.\n",stderr);
             return(2);
         }
+        if (cmeS3StorageSetTestOrigin(getenv("CDSE_DEBUG_TEST_S3_PORT"),getenv("CDSE_DEBUG_TEST_S3_CA")))
+        {
+            fputs("Invalid DEBUG S3 loopback fixture configuration.\n",stderr);
+            return(2);
+        }
         cmeAdminKeyAutoConfirm=1;
 #else
         fputs("Isolated data directories require a DEBUG build.\n",stderr);

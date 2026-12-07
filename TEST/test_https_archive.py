@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import hmac
 import csv
 import io
 import http.client
@@ -40,6 +41,11 @@ class ArchiveOrigin(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
         self.server.client_certificates.append(self.connection.getpeercert(binary_form=True))
+        if self.server.authenticate and not self.server.authenticate(self):
+            self.send_response(403)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.server.observe:
             self.server.observe()
         delay = self.server.delays.get(self.path)
@@ -149,6 +155,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             server.requests = []
             server.client_certificates = []
             server.observe = None
+            server.authenticate = None
             server.delays = {}
             server.puts = []
             server.deletes = []
@@ -260,6 +267,95 @@ class HTTPSArchiveTests(unittest.TestCase):
         return self.request(port, 'POST', path, {'archiveAction': action}, file=file,
                             operation=operation, timeout=timeout)[0]
 
+    def test_s3_read_only_scope_and_rotating_credentials(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        address = 's3://example-archive/protected/cold/'
+        hostname = 'example-archive.s3.us-west-2.amazonaws.com'
+        owner = '123456789012'
+        expected_owner = owner
+        credentials = ('ASIATESTONE', 'fixtureSigningSecretOne', 'fixtureSession/One=')
+        certificate = self.root / 's3.pem'
+        key = self.root / 's3.key'
+        generated = subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                                    '-subj', f'/CN={hostname}', '-addext', f'subjectAltName=DNS:{hostname}',
+                                    '-keyout', key, '-out', certificate], capture_output=True, timeout=30)
+        self.assertEqual(generated.returncode, 0, 'S3 TLS fixture generation failed')
+        manifest = self.root / 'scopes.tsv'
+        credential_path = self.root / 'credentials.tsv'
+        self.write_scopes(credential_path, credentials)
+        self.write_scopes(manifest, ('EngineOrg', 'ArchiveStorage', address, 'us-west-2', owner, credential_path, 's3'))
+
+        def verify_signature(request):
+            # Independently canonicalize and verify the request with the current fixture credentials.
+            access, secret, token = credentials
+            headers = request.headers
+            stamp = headers.get('x-amz-date', '')
+            scope = f'{stamp[:8]}/us-west-2/s3/aws4_request'
+            scheme = f'AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders='
+            authorization = headers.get('Authorization', '')
+            if (not stamp or not authorization.startswith(scheme) or headers.get('Host') != hostname or
+                headers.get('x-amz-security-token') != token or headers.get('x-amz-expected-bucket-owner') != expected_owner or
+                headers.get('x-amz-content-sha256') != 'UNSIGNED-PAYLOAD'):
+                return False
+            signed, sep, signature = authorization[len(scheme):].partition(', Signature=')
+            names = signed.split(';')
+            required = {'host', 'x-amz-date', 'x-amz-expected-bucket-owner', 'x-amz-security-token', 'x-amz-content-sha256'}
+            if not sep or not required.issubset(names) or any(name not in headers for name in names):
+                return False
+            canonical = '\n'.join(('GET', request.path, '', ''.join(f'{name}:{headers[name]}\n' for name in names),
+                                    signed, 'UNSIGNED-PAYLOAD'))
+            message = '\n'.join(('AWS4-HMAC-SHA256', stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()))
+            signing_key = ('AWS4' + secret).encode()
+            for part in scope.split('/'):
+                signing_key = hmac.digest(signing_key, part.encode(), 'sha256')
+            return hmac.compare_digest(signature, hmac.new(signing_key, message.encode(), 'sha256').hexdigest())
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            origin.authenticate = verify_signature
+            with self.engine(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest),
+                             CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port), CDSE_DEBUG_TEST_S3_CA=str(certificate)) as port:
+                content, object_path, sealed = self.archive_document(port, STORAGE, self.local, address, PLAINTEXT)
+                path = '/protected/cold/' + object_path.rsplit('/', 1)[-1]
+                origin.responses[path] = (200, sealed, {})
+                if not enabled:
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                    self.assertEqual(origin.requests, [])
+                    return
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(origin.requests, [path, path])
+                self.assertEqual(self.archive_write(port, content, 'create', '1' * 32, PLAINTEXT), 405)
+                self.assertEqual(self.request(port, 'DELETE', content, operation='2' * 32)[0], 405)
+                for wrong in ('s3://different-bucket/protected/cold/', 's3://example-archive/protected/other/'):
+                    self.storage(port, 'PUT', 'https-archive', wrong)
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                self.assertEqual(origin.requests, [path, path])
+                self.storage(port, 'PUT', 'https-archive', address)
+
+                expected_owner = '987654321098'
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                expected_owner = owner
+                origin.responses[path] = (302, b'', {'Location': f'https://{hostname}/other/'})
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                self.assertEqual(origin.requests, [path] * 4)
+                origin.responses[path] = (200, sealed, {})
+
+                replacement = self.root / 'credentials.new'
+                credentials = ('ASIATESTTWO', 'fixtureSigningSecretTwo', 'fixtureSession/Two=')
+                self.write_scopes(replacement, credentials)
+                replacement.replace(credential_path)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                origin.responses[path] = (200, sealed[:-1] + bytes([sealed[-1] ^ 1]), {})
+                status, _, body = self.request(port, 'GET', content)
+                self.assertEqual(status, 503)
+                self.assertNotIn(PLAINTEXT, body)
+                credential_path.chmod(0o644)
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                self.write_scopes(credential_path, (*credentials[:2], 'token\r\nX-Extra: invalid'))
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                self.assertEqual(origin.requests, [path] * 6)
+                self.assertEqual((origin.puts, origin.deletes), ([], []))
+
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
         alternate = STORAGE.rsplit('/', 1)[0] + '/AlternateArchive'
@@ -319,6 +415,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                 ('missing field', (valid, ('EngineOrg', 'Other', base, '', '')), {}),
                 ('non-HTTPS prefix', (valid, ('EngineOrg', 'Other', 'http://localhost/', '', '', '')), {}),
                 ('unpaired credentials', (valid, ('EngineOrg', 'Other', base, '', self.chain, '')), {}),
+                ('invalid S3 prefix', (valid, ('EngineOrg', 'Other', 's3://test-bucket/../escape/', 'us-west-2',
+                                               '123456789012', self.root / 'credentials.tsv', 's3')), {}),
+                ('invalid S3 owner', (valid, ('EngineOrg', 'Other', 's3://test-bucket/archive/', 'us-west-2',
+                                              '12345678901', self.root / 'credentials.tsv', 's3')), {}),
                 ('mixed settings', (valid,), {'CDSE_HTTPS_STORAGE_BASE_URL': base}),
             )
             for case, rows, overrides in invalid:
