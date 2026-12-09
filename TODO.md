@@ -1304,7 +1304,8 @@
   - Validation: default DEBUG `make check` passes 3 suites / 49 tests (14 command, 7 migration, 28 manager/proxy/runner). Eight proxy regressions cover documented startup recipes, aliases, distinct endpoints, environment overrides, invalid options and ephemeral listeners. Real web-client HTTP/mTLS HTTPS lifecycles pass on automatic ports and at HTTP 8080 / HTTPS 8443 with proxy 8088, using the unchanged leak-enabled sanitizer engine. The fixed HTTPS check passes after waiting for HTTP socket reuse state to expire. Version 2.4.1 -> 2.4.2, OpenAPI validation and Python syntax checks pass.
   - Boundary: startup address checks reject known self-forwarding configurations, not arbitrary DNS rebinding or every local interface alias. Live checks exercise browser-equivalent requests through the real proxy, not browser JavaScript automation.
 
-- [ ] #147 Bind future Herradura frames to stable storage context.
+- [x] #147 Bind future Herradura frames to stable storage context.
+  - Closed after phase 73 in `2.73.0`. The completed scope covers context-bound frames, witnessed floor-2 migration and readback, and the witness-key cutover workflow. Production custody and broader migration acceptance now have their own entries in #159 and #160.
   - Source: `crypto.c`, `db.c`, `engine_interface.c`, `filehandling.c`, `HERRADURAKEX_AT_REST_PLAN.md`.
   - Goal: complete the documented associated-data design beyond the current domain/algorithm/salt binding.
   - Plan: define immutable database/table/field and resource identifiers available on every encrypt/decrypt path, version the frame/AAD contract without reinterpreting existing frames, and test cross-context substitution plus legacy readback. Preserve current compatibility until the design is reviewed.
@@ -1563,7 +1564,7 @@
   - Phase 72 adds a separately retained witness key-ID file to the checkpoint commands and HTTPS reader. Document the guarded cutover to the staged witness and require configured pins to match before returning data. Advance to 2.72.0. Automated independent custody and broader migration acceptance remain open.
   - Phase 72 validation passed 31 checkpoint and copy tests and all 10 live-reader tests in the current-provider DEBUG build. Twelve ASAN/UBSAN tests passed with leak detection, including live key cutover. The version, OpenAPI and workflow validators passed.
 
-  - Phase 73 adds `context-witness-key-retain` to atomically replace an existing custody file with the approved staged key ID. Confirm the current checkpoint and staged witness before advancing the pin. Confirm exact retries after lost output. Advance to 2.73.0. Rollback-resistant custody deployment and broader migration acceptance remain open.
+  - Phase 73 adds `context-witness-key-retain` to atomically replace an existing custody file with the approved staged key ID. Confirm the current checkpoint and staged witness before advancing the pin. Confirm exact retries after lost output. Advance to 2.73.0.
   - Phase 73 validation passed 32 checkpoint and copy tests and two HTTPS lifecycle tests in the current-provider DEBUG build. Twelve ASAN/UBSAN tests passed with leak detection in the provider-disabled build. The version, OpenAPI and workflow validators passed.
 
 - [x] #148 Design and implement an opt-in remote storage provider.
@@ -1656,6 +1657,18 @@
   - **Support protected table data.** Let the operator select an organization, table, and explicit rows and columns. Require authorization to read and update all affected cells. Preview the target scope and confirm against the current source revision. Verify and unprotect each selected value, apply the approved operation, validate the result against the destination schema, and re-protect it using the existing storage profile and context. Refresh affected integrity metadata and commit the batch atomically. Recover interrupted jobs without applying the transformation twice.
   - **Constrain execution and audit it.** Accept operation IDs and validated parameters with fixed adapter bindings. Use organization-scoped key access, workload limits, and isolated execution where needed. Return table update status and counts, and record the actor, scope, approved operation, and outcome without including plaintext or secrets.
   - **Verify both modes.** Use independent vectors for both providers and compare REST, CLI, and web results. Cover provider-disabled builds, invalid parameters, denied cross-organization requests, stale plans, schema mismatches, tampered storage, and mid-batch failure. Check that committed table results can be read through the normal protected-data path and that interrupted or rejected jobs preserve consistent data and integrity metadata.
+
+- [ ] #159 Deploy rollback-resistant witness custody.
+  - **Define the recovery boundary.** Keep the authoritative witness token and current witness key ID in a recovery domain independent of registry and witness backups. Choose a custody backend that authenticates operators and preserves the latest approved state across restore. Scope records to the deployment and organization.
+  - **Integrate approved advances and cutover.** Use the existing checkpoint, key staging, and retention commands to verify the exact transition. Publish the current pins to the offline verifier and HTTPS reader. Handle interrupted updates and repeated publication while preserving the latest approved state.
+  - **Verify recovery.** Exercise restores with current and older authority backups, unavailable or stale custody records, and interrupted key cutover. Confirm that readers fail closed whenever they cannot verify the current pins. Document provisioning, backup, and recovery for the chosen backend.
+  - **Starting point.** Use the restore, retention, and cutover procedures from #147 phases 67–73 in `HERRADURAKEX_AT_REST_PLAN.md`.
+
+- [ ] #160 Broaden witnessed floor-2 migration and lifecycle acceptance.
+  - **Expand the export cases.** Extend coverage from mixed AES-GCM/CBC single-part CSV exports to multipart registrations and exports with non-CSV siblings. Verify complete inventory, preservation of unselected payloads, and readback of migrated data and metadata. Document any combinations that remain unsupported.
+  - **Broaden provider coverage.** Exercise supported current and historical provider paths and provider-disabled refusal. Verify persisted legacy readback, floor advancement, and recovery after an interrupted migration.
+  - **Cover rename and delete.** Define guarded workflows beyond floor-2 registration retirement and map revocation. Verify that renames preserve stable identities, deletes retain revocation evidence, and interrupted operations preserve consistent catalog and witness state. Confirm behavior through the offline CLI and authorized HTTPS reads where applicable.
+  - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
 - [ ] #161 Integrate native cloud object storage as remote storage providers.
   - Phase 1 adds read-only Amazon S3 in 2.79.0. Bind the registered organization, storage, and `s3://` prefix to a configured region and expected bucket owner. Sign each request with a private, reloadable STS credential file and verify the stored part MAC through the existing archive read path. The loopback TLS fixture verifies the signature, owner and prefix refusal, and credential rotation. Azure Blob, Google Cloud Storage, S3 writes, and real-cloud acceptance remain pending.
