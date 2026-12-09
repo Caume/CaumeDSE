@@ -2,7 +2,7 @@
 # Process this file with autoconf to produce a configure script.
 
 AC_PREREQ([2.68])
-AC_INIT([CaumeDSE], [2.83.4], [0h3rr3r4@gmail.com])
+AC_INIT([CaumeDSE], [2.83.5], [0h3rr3r4@gmail.com])
 AM_INIT_AUTOMAKE([dist-bzip2 color-tests readme-alpha])
 AC_CONFIG_SRCDIR([function_tests.c])
 AC_CONFIG_HEADERS([config.h])
@@ -198,6 +198,13 @@ AC_ARG_ENABLE([DEBUG],
 	[ADDITIONAL_CFLAGS="$RELEASE_CFLAGS" compile_mode="RELEASE" TESTFILES=''])
 AC_SUBST(ADDITIONAL_CFLAGS)
 AC_SUBST(TESTFILES)
+AS_IF([test "$compile_mode" = DEBUG && test "$enable_HTTPS_STORAGE" = yes], [
+    LIBS="-lexpat $LIBS"
+    AC_MSG_CHECKING([for Expat])
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <expat.h>]],
+        [[XML_ParserFree(XML_ParserCreateNS(NULL, '|'));]])],
+        [AC_MSG_RESULT([yes])], [AC_MSG_FAILURE([DEBUG HTTPS storage requires Expat development files])])
+])
 AC_ARG_ENABLE([SANITIZERS],
 	[AS_HELP_STRING([--enable-SANITIZERS@<:@=address,undefined@:>@],
 		[enable AddressSanitizer/UndefinedBehaviorSanitizer DEBUG build flags; accepted values: yes, address, undefined, address,undefined (default: no)])],

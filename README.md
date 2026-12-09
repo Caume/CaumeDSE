@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.4
+# Caume Data Security Engine (CaumeDSE) version 2.83.5
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1025,10 +1025,14 @@ adopt a current marker whose response was lost. The command returns
 `--cleanup-s3-upload` completes that cancellation in the DEBUG loopback
 scope. It verifies the recorded current markers, then checks the exact
 version, ETag, ownership tag, and sealed bytes of each recorded data object
-before sending a version-specific DELETE. Completion requires an
-authenticated exact-version GET with a `NoSuchVersion` response for each
-retired version. This also lets a retry recover a lost DELETE response.
-Ambiguous absence and permission failures leave the operation pending.
+before sending a version-specific DELETE. Cleanup confirms absence through
+an authenticated exact-version GET with a `NoSuchVersion` response or,
+after an ambiguous read, a signed `ListObjectVersions` traversal for the
+exact key and version. The listing uses the configured bucket owner and
+requires `s3:ListBucketVersions` permission. A matching version or delete
+marker, a denied or malformed listing, or a listing that exceeds eight
+pages of at most 32 entries leaves the operation pending. This lets a retry
+recover a lost DELETE response while preserving other versions.
 Successful cleanup records `204`, clears the local staged ciphertext, and
 retains the reservations and retired names. A new upload can then use
 the document ID with fresh part names.
@@ -1336,7 +1340,8 @@ The DEBUG deployment test starts with a fresh catalog and local HTTPS
 origin using test certificates. It exercises staging, cutover, a missing
 origin part, and rollback. The same suite covers TLS refusal and interrupted
 write and delete recovery. Configure with `--enable-DEBUG --enable-TESTDATABASE`
-and `--enable-HTTPS-STORAGE`. Build the engine and fixture with
+and `--enable-HTTPS-STORAGE` with Expat development files installed (for
+example, `libexpat1-dev` on Ubuntu). Build the engine and fixture with
 `make CaumeDSE-debug-tests reprotect-fixture` and run
 `python3 /path/to/source/TEST/test_https_archive.py -v` from the build
 directory. For the default build, omit `--enable-HTTPS-STORAGE` and set

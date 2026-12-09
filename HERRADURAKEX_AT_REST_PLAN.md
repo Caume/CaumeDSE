@@ -6,6 +6,11 @@ encryption at rest for protected values stored in SQLite-backed databases and
 protected file parts. TLS channel encryption, HTTPS certificates, and transport
 authentication remain handled by the existing web/TLS stack.
 
+The context-binding work in TODO #147 closed after phase 73. The phase
+sections preserve the rollout history. Rollback-resistant witness custody
+continues in #159, and broader floor-2 migration and lifecycle acceptance
+continues in #160. [TODO tracker](TODO.md)
+
 ## Local Storage Crypto Baseline
 
 CaumeDSE currently protects stored values through OpenSSL EVP wrappers in
