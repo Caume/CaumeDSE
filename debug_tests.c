@@ -111,8 +111,9 @@ int main(int argc, char *argv[], char *env[])
             if (argc==5) dataDirectory=argv[4];
         }
 #if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
-        else if ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload")) &&
-                 (argc==9 || (argc==10 && !strcmp(argv[9],"replace"))))
+        else if ((!strcmp(argv[1],"--cancel-s3-upload") && argc==8) ||
+                 ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload")) &&
+                  (argc==9 || (argc==10 && !strcmp(argv[9],"replace")))))
         {
             s3Command=argv[1];
             dataDirectory=argv[2];
@@ -172,7 +173,7 @@ int main(int argc, char *argv[], char *env[])
         cmeHTTPSStorageInit();
         result=cmeS3DebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],getenv("CDSE_DEBUG_TEST_S3_ORG_KEY"),
                                 publish,argc==10);
-        printf("S3 %s status %d\n",publish ? "publication" : "staging",result);
+        printf("S3 %s status %d\n",argc==8 ? "reservation" : (publish ? "publication" : "staging"),result);
         debugTestsFree();
         return((publish ? (result==200 || result==201) : result==202) ? 0 : 1);
     }
