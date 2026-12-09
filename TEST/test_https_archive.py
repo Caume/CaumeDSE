@@ -127,6 +127,9 @@ class ArchiveOrigin(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_DELETE(self):
+        if self.server.s3_delete:
+            self.server.s3_delete(self)
+            return
         with self.server.write_lock:
             self.server.deletes.append(self.path)
             attempt = len(self.server.deletes)
@@ -196,6 +199,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             server.observe = None
             server.authenticate = None
             server.s3_put = None
+            server.s3_delete = None
             server.delays = {}
             server.puts = []
             server.deletes = []
@@ -1015,14 +1019,14 @@ class HTTPSArchiveTests(unittest.TestCase):
             settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port),
                             CDSE_DEBUG_TEST_S3_CA=str(certificate))
             origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
-            paths, accepted, attempts, observed = [], {}, [], []
+            paths, attempts, observed = [], [], []
             delayed = None
             lost = None
+            allow_new_uploads = False
 
             def install(path, body, headers):
                 origin.responses[path] = (200, body, headers)
                 origin.responses[path + '?versionId=' + quote(headers['x-amz-version-id'], safe='')] = origin.responses[path]
-                accepted[path] = headers
 
             def put(handler, body):
                 nonlocal delayed, lost
@@ -1036,9 +1040,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                     status = 403
                 elif not reservation:
                     paths.append(path)
-                    headers = {'x-amz-version-id': f'data/{len(paths)}', 'ETag': f'"data-{len(paths)}"',
+                    version = f'data/{len(paths)}' + ('+&' if len(paths) == 2 else '')
+                    headers = {'x-amz-version-id': version, 'ETag': f'"data-{len(paths)}"',
                                'x-amz-meta-cdse-upload': tag}
-                    if len(paths) == 1 and absent == '*':
+                    if (len(paths) == 1 or allow_new_uploads) and absent == '*':
                         install(path, body, headers)
                         status = 200
                     else:
@@ -1076,10 +1081,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_S3_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
                 args = [SERVER, f'--{command}-s3-upload', self.data, *scope, 'cancelled', op]
-                if command != 'cancel':
+                if command in ('stage', 'publish'):
                     args.append(upload)
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = {'cancel': 'reservation', 'stage': 'staging', 'publish': 'publication'}[command]
+                label = {'cancel': 'reservation', 'cleanup': 'cleanup', 'stage': 'staging', 'publish': 'publication'}[command]
                 self.assertIn(f'S3 {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300), result.stderr.decode())
 
@@ -1088,9 +1093,12 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.storage(port, 'POST', 'https-archive', scope[2])
                 self.assertEqual(self.archive_write(port, content, 'cancel', operation), 405)
                 run_upload('cancel', 405, loopback=False)
+                run_upload('cleanup', 405, loopback=False)
+                run_upload('cleanup', 404)
                 run_upload('cancel', 404)
                 self.assertEqual(origin.requests, [])
                 run_upload('stage', 503)
+                run_upload('cleanup', 409)
                 first, second = paths
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
                     third_name, = db.execute('SELECT name FROM archive_write_parts WHERE operation=? AND part=3',
@@ -1101,6 +1109,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(ledger(), (2, [(1, 'data/1', '"data-1"', None)]))
                 self.assertEqual(ledger(), observed[0])
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                run_upload('cleanup', 503)
+                self.assertEqual(origin.deletes, [])
 
                 origin.responses[first] = lost
                 foreign = (200, b'foreign ciphertext', {'x-amz-version-id': 'foreign', 'ETag': '"foreign"',
@@ -1113,9 +1123,9 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(len(origin.requests), start)
                 run_upload('cancel', 503)
                 self.assertEqual(attempts, [(first, None, '"data-1"'), (second, '*', None), (second, None, '"data-2"')])
-                self.assertEqual(observed[-1][1][-1], (2, 'data/2', '"data-2"', None))
+                self.assertEqual(observed[-1][1][-1], (2, 'data/2+&', '"data-2"', None))
                 self.assertEqual(ledger(), (2, [(1, 'data/1', '"data-1"', 'marker/1+&'),
-                                                (2, 'data/2', '"data-2"', 'marker/3+&')]))
+                                                (2, 'data/2+&', '"data-2"', 'marker/3+&')]))
                 self.assertEqual(origin.responses[third], foreign)
                 del origin.responses[third]
                 run_upload('cancel', 202)
@@ -1124,12 +1134,75 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('cancel', 202)
                 self.assertEqual(len(attempts), 4)
                 self.assertEqual(origin.deletes, [])
-                for path, version in ((first, 'data/1'), (second, 'data/2')):
-                    self.assertIn(path + '?versionId=' + quote(version, safe=''), origin.responses)
+                markers = {path: origin.responses[path] for path in (first, second, third)}
+                first_version = first + '?versionId=' + quote('data/1', safe='')
+                second_version = second + '?versionId=' + quote('data/2+&', safe='')
+                first_data = origin.responses[first_version]
+                second_data = origin.responses[second_version]
+                foreign_version = first + '?versionId=foreign-history'
+                origin.responses[foreign_version] = foreign
+                missing = (404, b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                                b'<Error><Code>NoSuchVersion</Code><Message>Version does not exist</Message></Error>', {})
+
+                def delete(handler):
+                    origin.deletes.append(handler.path)
+                    if not verify_s3_signature(handler, hostname, owner, credentials) or handler.path not in (
+                        first_version, second_version
+                    ):
+                        handler.send_response(403)
+                        handler.send_header('Content-Length', '0')
+                        handler.end_headers()
+                        return
+                    if handler.path == first_version:
+                        origin.responses[handler.path] = (503, b'', {})
+                        handler.close_connection = True
+                        return
+                    origin.responses[handler.path] = missing
+                    handler.send_response(204)
+                    handler.send_header('x-amz-version-id', 'data/2+&')
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                origin.s3_delete = delete
                 origin.responses[third] = foreign
                 run_upload('cancel', 503)
+                run_upload('cleanup', 503)
+                self.assertEqual(origin.deletes, [])
                 self.assertEqual(len(attempts), 4)
+                origin.responses[third] = markers[third]
+                origin.responses[first_version] = (404, b'<Error><Code>NoSuchKey</Code></Error>', {})
+                run_upload('cleanup', 503)
+                self.assertEqual(origin.deletes, [])
+                origin.responses[first_version] = first_data
+                run_upload('cleanup', 503)
+                self.assertEqual(origin.deletes, [first_version])
+                self.assertEqual(ledger()[0], 2)
+
+                origin.responses[first_version] = missing
+                origin.responses[second_version] = (403, b'', {})
+                run_upload('cleanup', 503)
+                self.assertEqual(origin.deletes, [first_version])
+                origin.responses[second_version] = (200, b'foreign version bytes', second_data[2])
+                run_upload('cleanup', 503)
+                self.assertEqual(origin.deletes, [first_version])
+                origin.responses[second_version] = second_data
+                run_upload('cleanup', 204)
+                self.assertEqual(origin.deletes, [first_version, second_version])
+                self.assertEqual(ledger()[0], 3)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT name,length(sealed) FROM archive_write_parts '
+                                                'WHERE operation=? ORDER BY part', (operation,)).fetchall(),
+                                     [(path.rsplit('/', 1)[-1], 0) for path in (first, second, third)])
+                self.assertEqual({path: origin.responses[path] for path in markers}, markers)
+                self.assertEqual(origin.responses[foreign_version], foreign)
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                allow_new_uploads = True
+                run_upload('stage', 202, op='f' * 32)
+                self.assertFalse(set(paths[2:]) & markers.keys())
+                start = len(origin.requests)
+                run_upload('cleanup', 204)
+                self.assertEqual(len(origin.requests), start)
+                self.assertEqual(origin.deletes, [first_version, second_version])
 
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'

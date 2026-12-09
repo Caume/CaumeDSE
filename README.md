@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.3
+# Caume Data Security Engine (CaumeDSE) version 2.83.4
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1020,8 +1020,18 @@ operation. It commits cancellation intent before contacting the origin and
 records each verified data version and ETag before conditionally installing
 an authenticated reservation marker. After a restart it can verify and
 adopt a current marker whose response was lost. The command returns
-`202` once every part has a confirmed current marker. The operation stays
-in cancellation until exact-version cleanup is implemented.
+`202` once every part has a confirmed current marker.
+
+`--cleanup-s3-upload` completes that cancellation in the DEBUG loopback
+scope. It verifies the recorded current markers, then checks the exact
+version, ETag, ownership tag, and sealed bytes of each recorded data object
+before sending a version-specific DELETE. Completion requires an
+authenticated exact-version GET with a `NoSuchVersion` response for each
+retired version. This also lets a retry recover a lost DELETE response.
+Ambiguous absence and permission failures leave the operation pending.
+Successful cleanup records `204`, clears the local staged ciphertext, and
+retains the reservations and retired names. A new upload can then use
+the document ID with fresh part names.
 
 The following contract defines the S3 write lifecycle. S3 archive
 routes currently serve only GET and HEAD. The planned write option applies
