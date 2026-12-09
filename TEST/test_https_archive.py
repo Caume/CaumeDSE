@@ -53,7 +53,8 @@ def verify_s3_signature(request, hostname, expected_owner, credentials, payload=
     names = signed.split(';')
     required = {'host', 'x-amz-date', 'x-amz-expected-bucket-owner', 'x-amz-security-token', 'x-amz-content-sha256'}
     if payload is not None:
-        required.update(('if-none-match', 'x-amz-meta-cdse-upload'))
+        condition = 'if-match' if 'If-Match' in headers else 'if-none-match'
+        required.update((condition, 'x-amz-meta-cdse-upload'))
     if not sep or not required.issubset(names) or any(name not in headers for name in names):
         return False
     path, _, query = request.path.partition('?')
@@ -986,6 +987,149 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.deletes, [])
             with self.engine(**settings) as port:
                 self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+
+    def test_s3_cancellation_reservations_survive_lost_response_and_upload_race(self):
+        if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
+            self.skipTest('S3 reservations require HTTPS storage support')
+        scope = ('EngineOrg', 'ArchiveStorage', 's3://example-archive/protected/cold/')
+        hostname, owner = 'example-archive.s3.us-west-2.amazonaws.com', '123456789012'
+        credentials = ('ASIARESERVATION', 'fixtureSigningSecret', 'fixtureSession/Reservation=')
+        certificate, key = self.cloud_certificate(hostname)
+        manifest, credential_path = self.root / 'scopes.tsv', self.root / 'credentials.tsv'
+        self.write_scopes(credential_path, credentials)
+        self.write_scopes(manifest, (*scope, 'us-west-2', owner, credential_path, 's3-managed'))
+        operation = 'e' * 32
+        content = DOCUMENTS + '/cancelled/content'
+        upload = self.root / 'upload'
+        upload.write_bytes(PLAINTEXT * 500)
+        upload.chmod(0o600)
+
+        def ledger():
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                state, = db.execute('SELECT state FROM archive_writes WHERE operation=?', (operation,)).fetchone()
+                rows = db.execute('SELECT part,data_version,data_etag,marker_version FROM archive_s3_reservations '
+                                  'WHERE operation=? ORDER BY part', (operation,)).fetchall()
+                return state, rows
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port),
+                            CDSE_DEBUG_TEST_S3_CA=str(certificate))
+            origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
+            paths, accepted, attempts, observed = [], {}, [], []
+            delayed = None
+            lost = None
+
+            def install(path, body, headers):
+                origin.responses[path] = (200, body, headers)
+                origin.responses[path + '?versionId=' + quote(headers['x-amz-version-id'], safe='')] = origin.responses[path]
+                accepted[path] = headers
+
+            def put(handler, body):
+                nonlocal delayed, lost
+                path = handler.path
+                tag = handler.headers.get('x-amz-meta-cdse-upload')
+                match = handler.headers.get('If-Match')
+                absent = handler.headers.get('If-None-Match')
+                reservation = body.startswith(b'CDSE-S3-RESERVATION-1\n')
+                headers = {}
+                if not tag or not verify_s3_signature(handler, hostname, owner, credentials, body):
+                    status = 403
+                elif not reservation:
+                    paths.append(path)
+                    headers = {'x-amz-version-id': f'data/{len(paths)}', 'ETag': f'"data-{len(paths)}"',
+                               'x-amz-meta-cdse-upload': tag}
+                    if len(paths) == 1 and absent == '*':
+                        install(path, body, headers)
+                        status = 200
+                    else:
+                        delayed = (path, body, headers)
+                        status, headers = 503, {}
+                else:
+                    attempts.append((path, absent, match))
+                    observed.append(ledger())
+                    if delayed and path == delayed[0] and absent == '*':
+                        install(*delayed)
+                        delayed = None
+                    current = origin.responses.get(path)
+                    if not ((absent == '*' and not current) or
+                            (match and current and current[2].get('ETag') == match)):
+                        status = 412
+                    else:
+                        status = 200
+                        headers = {'x-amz-version-id': f'marker/{len(attempts)}+&', 'ETag': '"marker"',
+                                   'x-amz-meta-cdse-upload': tag}
+                        install(path, body, headers)
+                        if lost is None:
+                            lost = origin.responses[path]
+                            origin.responses[path] = (503, b'', {})
+                            handler.close_connection = True
+                            return
+                handler.send_response(status)
+                for name, value in headers.items():
+                    handler.send_header(name, value)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+
+            def run_upload(command, expected, *, op=operation, loopback=True):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_S3_'))}
+                env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_S3_ORG_KEY=AUTH['orgKey'])
+                env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
+                args = [SERVER, f'--{command}-s3-upload', self.data, *scope, 'cancelled', op]
+                if command != 'cancel':
+                    args.append(upload)
+                result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                label = {'cancel': 'reservation', 'stage': 'staging', 'publish': 'publication'}[command]
+                self.assertIn(f'S3 {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
+                self.assertEqual(result.returncode, int(expected >= 300), result.stderr.decode())
+
+            origin.s3_put = put
+            with self.engine(**settings) as port:
+                self.storage(port, 'POST', 'https-archive', scope[2])
+                self.assertEqual(self.archive_write(port, content, 'cancel', operation), 405)
+                run_upload('cancel', 405, loopback=False)
+                run_upload('cancel', 404)
+                self.assertEqual(origin.requests, [])
+                run_upload('stage', 503)
+                first, second = paths
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    third_name, = db.execute('SELECT name FROM archive_write_parts WHERE operation=? AND part=3',
+                                             (operation,)).fetchone()
+                third = first.rsplit('/', 1)[0] + '/' + third_name
+                run_upload('cancel', 503)
+                self.assertEqual(attempts, [(first, None, '"data-1"')])
+                self.assertEqual(ledger(), (2, [(1, 'data/1', '"data-1"', None)]))
+                self.assertEqual(ledger(), observed[0])
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+
+                origin.responses[first] = lost
+                foreign = (200, b'foreign ciphertext', {'x-amz-version-id': 'foreign', 'ETag': '"foreign"',
+                                                       'x-amz-meta-cdse-upload': 'f' * 64})
+                origin.responses[third] = foreign
+                start = len(origin.requests)
+                run_upload('publish', 409)
+                run_upload('stage', 409)
+                run_upload('stage', 409, op='f' * 32)
+                self.assertEqual(len(origin.requests), start)
+                run_upload('cancel', 503)
+                self.assertEqual(attempts, [(first, None, '"data-1"'), (second, '*', None), (second, None, '"data-2"')])
+                self.assertEqual(observed[-1][1][-1], (2, 'data/2', '"data-2"', None))
+                self.assertEqual(ledger(), (2, [(1, 'data/1', '"data-1"', 'marker/1+&'),
+                                                (2, 'data/2', '"data-2"', 'marker/3+&')]))
+                self.assertEqual(origin.responses[third], foreign)
+                del origin.responses[third]
+                run_upload('cancel', 202)
+                self.assertEqual(attempts[-1], (third, '*', None))
+                self.assertEqual(ledger()[1][-1], (3, None, None, 'marker/4+&'))
+                run_upload('cancel', 202)
+                self.assertEqual(len(attempts), 4)
+                self.assertEqual(origin.deletes, [])
+                for path, version in ((first, 'data/1'), (second, 'data/2')):
+                    self.assertIn(path + '?versionId=' + quote(version, safe=''), origin.responses)
+                origin.responses[third] = foreign
+                run_upload('cancel', 503)
+                self.assertEqual(len(attempts), 4)
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
 
     def test_multiple_archive_scopes_isolate_origins_and_credentials(self):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
