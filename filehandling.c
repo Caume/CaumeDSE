@@ -51,6 +51,9 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
 #include <curl/curl.h>
 #include <signal.h>
+#ifdef DEBUG
+#include <expat.h>
+#endif
 #endif
 
 typedef struct
@@ -495,7 +498,7 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 #endif
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-static int cmeS3SignPinnedRequest(const cmeHTTPSStorageScope *scope, const char *url, const char *method,
+static int cmeS3SignQueryRequest(const cmeHTTPSStorageScope *scope, const char *url, const char *method,
                                  const char *id, const char *secret, const char *token, struct curl_slist **headers)
 {
     static const char signedHeaders[]="host;x-amz-content-sha256;x-amz-date;x-amz-expected-bucket-owner;x-amz-security-token";
@@ -565,6 +568,7 @@ done:
 }
 
 enum { cmeS3MaxETagBytes=128 };
+enum { cmeS3ListPageEntries=32 };
 
 static int cmeS3ETagValid(const char *value)
 {
@@ -582,6 +586,7 @@ typedef struct
     int reservation;
     char returnedTag[65],returnedETag[cmeS3MaxETagBytes+1];
     int deleteVersion,checkAbsence,versionAbsent;
+    const char *listPrefix,*listKeyMarker,*listVersionMarker;
 } cmeS3Transfer;
 
 static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers,
@@ -626,7 +631,7 @@ static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scop
     *headers=next;
     if (pinnedUrl)
     {
-        if (cmeS3SignPinnedRequest(scope,pinnedUrl,transfer->deleteVersion ? "DELETE" : "GET",id,secret,token,headers))
+        if (cmeS3SignQueryRequest(scope,pinnedUrl,transfer->deleteVersion ? "DELETE" : "GET",id,secret,token,headers))
             goto done;
     }
     else if (curl_easy_setopt(request,CURLOPT_AWS_SIGV4,signing)!=CURLE_OK ||
@@ -717,11 +722,12 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
                                    long remainingMs, const char *upload, int uploadLength, const char *condition,
                                    cmeS3Transfer *s3)
 {
-    char url[2304+3*cmeS3MaxVersionBytes],*escaped=NULL;
+    char url[2304+6*cmeS3MaxVersionBytes],*escaped=NULL,*escapedKey=NULL;
     CURL *request=NULL;
     struct curl_slist *headers=NULL,*next;
     struct curl_header *header;
     const char *version=s3 ? s3->version : NULL;
+    const char *listPrefix=s3 ? s3->listPrefix : NULL;
     int deleteVersion=s3 && s3->deleteVersion;
 #ifdef DEBUG
     struct curl_slist *connect=NULL;
@@ -737,11 +743,12 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         s3->versionAbsent=0;
     }
     if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name)) return(0);
-    if (deleteVersion)
+    if (deleteVersion || listPrefix)
     {
 #ifdef DEBUG
         if (scope->provider!=cmeArchiveS3 || !scope->managedS3 || !cmeCloudTestOrigins[cmeArchiveS3].ca ||
-            !scope->cloudCredentials || !version || !cmeS3VersionValid(version) || condition || upload) return(0);
+            !scope->cloudCredentials || condition || upload ||
+            (deleteVersion && (!version || !cmeS3VersionValid(version)))) return(0);
 #else
         return(0);
 #endif
@@ -764,7 +771,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         /* Older libcurl releases do not sign custom S3 headers. */
         if (cmeHTTPSStorageCurlVersion<0x080500) return(0);
         urlLength=snprintf(url,sizeof(url),"https://%.*s.s3.%s.amazonaws.com%s%s",
-                           (int)(path-bucket),bucket,scope->s3Region,path,name);
+                           (int)(path-bucket),bucket,scope->s3Region,listPrefix ? "/" : path,listPrefix ? "" : name);
     }
     else if (scope->provider==cmeArchiveAzure)
     {
@@ -788,6 +795,23 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         int written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,"?versionId=%s",escaped);
         if (written<0 || (size_t)written>=sizeof(url)-(size_t)urlLength) goto done;
     }
+    else if (listPrefix)
+    {
+        /* Query parameters are already in SigV4 sort order. The prefix uses unreserved bytes and slashes. */
+        char *prefix=curl_easy_escape(request,listPrefix,0);
+        int written=-1;
+        if (!prefix) goto done;
+        if (!s3->listKeyMarker)
+            written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,
+                             "?max-keys=%d&prefix=%s&versions=",cmeS3ListPageEntries,prefix);
+        else if ((escapedKey=curl_easy_escape(request,s3->listKeyMarker,0)) &&
+                 (escaped=curl_easy_escape(request,s3->listVersionMarker,0)))
+            written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,
+                             "?key-marker=%s&max-keys=%d&prefix=%s&version-id-marker=%s&versions=",
+                             escapedKey,cmeS3ListPageEntries,prefix,escaped);
+        curl_free(prefix);
+        if (written<0 || (size_t)written>=sizeof(url)-(size_t)urlLength) goto done;
+    }
     if (curl_easy_setopt(request,CURLOPT_URL,url)!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_PROTOCOLS_STR,"https")!=CURLE_OK ||
         curl_easy_setopt(request,CURLOPT_DISALLOW_USERNAME_IN_URL,1L)!=CURLE_OK ||
@@ -804,7 +828,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
         (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
                                 curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK))) goto done;
-    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers,version ? url : NULL,s3) :
+    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers,(version || listPrefix) ? url : NULL,s3) :
                                      cmeBearerStorageAuthorize(request,scope,&headers))) goto done;
 #ifdef DEBUG
     testOrigin=&cmeCloudTestOrigins[scope->provider];
@@ -838,7 +862,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (status==404 && version && s3->checkAbsence && !deleteVersion &&
         curl_easy_header(request,"x-amz-delete-marker",0,CURLH_HEADER,-1,&header)==CURLHE_MISSING &&
         cmeS3MissingVersion(buffer)) s3->versionAbsent=1;
-    if (status==200 && s3)
+    if (status==200 && s3 && !listPrefix)
     {
         if (curl_easy_header(request,"x-amz-version-id",0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
             header->amount!=1 || !cmeS3VersionValid(header->value) || (version && strcmp(header->value,version))) goto done;
@@ -858,6 +882,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     }
 done:
     curl_free(escaped);
+    curl_free(escapedKey);
     curl_easy_cleanup(request);
     if (scope->cloudCredentials)
         for (next=headers;next;next=next->next) OPENSSL_cleanse(next->data,strlen(next->data));
@@ -865,7 +890,7 @@ done:
 #ifdef DEBUG
     curl_slist_free_all(connect);
 #endif
-    return(status==200 && s3 && !*s3->returnedVersion ? 502 : (int)status);
+    return(status==200 && s3 && !listPrefix && !*s3->returnedVersion ? 502 : (int)status);
 }
 #endif
 
@@ -1634,6 +1659,196 @@ static int cmeArchiveS3MarkerMatches(const cmeS3Transfer *remote, const cmeHTTPS
     return(buffer->used==length && !strcmp(remote->returnedTag,tag) && !CRYPTO_memcmp(buffer->bytes,marker,length));
 }
 
+enum { cmeS3ListMaxPages=8, cmeS3ListMaxBody=128*1024 };
+typedef struct
+{
+    char key[cmeS3MaxVersionBytes+1],version[cmeS3MaxVersionBytes+1];
+} cmeS3ListCursor;
+
+typedef struct
+{
+    char value[cmeS3MaxVersionBytes+1];
+    int seen;
+} cmeS3ListField;
+
+enum { cmeS3ListBucket, cmeS3ListPrefix, cmeS3ListTruncated, cmeS3ListKey, cmeS3ListVersion,
+       cmeS3ListNextKey, cmeS3ListNextVersion, cmeS3ListMaxKeys, cmeS3ListEntryKey, cmeS3ListEntryVersion,
+       cmeS3ListFieldCount };
+
+typedef struct
+{
+    XML_Parser parser;
+    const char *key,*version;
+    cmeS3ListField fields[cmeS3ListFieldCount],*field;
+    size_t length;
+    int depth,entry,entries,present;
+} cmeS3VersionList;
+
+static int cmeS3ListVersionValid(const char *version)
+{
+    return(!strcmp(version,"null") || cmeS3VersionValid(version));
+}
+
+static void XMLCALL cmeS3ListStart(void *context, const XML_Char *name, const XML_Char **attributes)
+{
+    static const char ns[]="http://s3.amazonaws.com/doc/2006-03-01/|";
+    static const char *const pageFields[]={"Name","Prefix","IsTruncated","KeyMarker","VersionIdMarker",
+                                          "NextKeyMarker","NextVersionIdMarker","MaxKeys"};
+    cmeS3VersionList *list=context;
+    int field=-1;
+
+    if (++list->depth>12 || list->field || strncmp(name,ns,sizeof(ns)-1)) goto invalid;
+    name+=sizeof(ns)-1;
+    if (list->depth==1)
+    {
+        if (strcmp(name,"ListVersionsResult") || *attributes) goto invalid;
+    }
+    else if (list->depth==2)
+    {
+        if (*attributes) goto invalid;
+        if (!strcmp(name,"Version") || !strcmp(name,"DeleteMarker"))
+        {
+            if (++list->entries>cmeS3ListPageEntries) goto invalid;
+            list->entry=1;
+            list->fields[cmeS3ListEntryKey]=(cmeS3ListField){0};
+            list->fields[cmeS3ListEntryVersion]=(cmeS3ListField){0};
+            return;
+        }
+        for (field=0;field<=cmeS3ListMaxKeys;field++)
+            if (!strcmp(name,pageFields[field])) break;
+        if (field>cmeS3ListMaxKeys) goto invalid;
+    }
+    else if (list->depth==3)
+    {
+        if (!list->entry) goto invalid;
+        if (!strcmp(name,"Key")) field=cmeS3ListEntryKey;
+        else if (!strcmp(name,"VersionId")) field=cmeS3ListEntryVersion;
+    }
+    if (field>=0)
+    {
+        if (*attributes || list->fields[field].seen) goto invalid;
+        list->field=&list->fields[field];
+        list->field->seen=1;
+        list->length=0;
+    }
+    return;
+invalid:
+    XML_StopParser(list->parser,XML_FALSE);
+}
+
+static void XMLCALL cmeS3ListText(void *context, const XML_Char *text, int length)
+{
+    cmeS3VersionList *list=context;
+    int i;
+
+    if (list->field)
+    {
+        if ((size_t)length>sizeof(list->field->value)-1-list->length)
+        {
+            XML_StopParser(list->parser,XML_FALSE);
+            return;
+        }
+        memcpy(list->field->value+list->length,text,(size_t)length);
+        list->length+=(size_t)length;
+        list->field->value[list->length]=0;
+    }
+    else if (list->depth<=2)
+    {
+        for (i=0;i<length;i++)
+            if (!isspace((unsigned char)text[i]))
+            {
+                XML_StopParser(list->parser,XML_FALSE);
+                return;
+            }
+    }
+}
+
+static void XMLCALL cmeS3ListEnd(void *context, const XML_Char *name)
+{
+    cmeS3VersionList *list=context;
+    const char *key=list->fields[cmeS3ListEntryKey].value,*version=list->fields[cmeS3ListEntryVersion].value;
+
+    (void)name;
+    list->field=NULL;
+    if (list->depth--==2 && list->entry)
+    {
+        list->entry=0;
+        if (strncmp(key,list->key,strlen(list->key)) || !cmeS3ListVersionValid(version))
+            XML_StopParser(list->parser,XML_FALSE);
+        else if (!strcmp(key,list->key) && !strcmp(version,list->version)) list->present=1;
+    }
+}
+
+static void XMLCALL cmeS3ListDoctype(void *context, const XML_Char *name, const XML_Char *system,
+                                    const XML_Char *publicId, int internal)
+{
+    cmeS3VersionList *list=context;
+    (void)name;
+    (void)system;
+    (void)publicId;
+    (void)internal;
+    XML_StopParser(list->parser,XML_FALSE);
+}
+
+/* A complete, correctly scoped traversal is required to prove absence. */
+static int cmeS3ListPage(const cmeHTTPSStorageBuffer *body, const char *bucket, size_t bucketLength,
+                         const char *key, const char *version, const cmeS3ListCursor *current, cmeS3ListCursor *next)
+{
+    cmeS3VersionList list={.key=key,.version=version};
+    const char *name=list.fields[cmeS3ListBucket].value,*truncated=list.fields[cmeS3ListTruncated].value;
+    const char *nextKey=list.fields[cmeS3ListNextKey].value,*nextVersion=list.fields[cmeS3ListNextVersion].value;
+    int valid;
+
+    if (!(list.parser=XML_ParserCreateNS(NULL,'|'))) return(0);
+    XML_SetUserData(list.parser,&list);
+    XML_SetElementHandler(list.parser,cmeS3ListStart,cmeS3ListEnd);
+    XML_SetCharacterDataHandler(list.parser,cmeS3ListText);
+    XML_SetStartDoctypeDeclHandler(list.parser,cmeS3ListDoctype);
+    valid=(XML_Parse(list.parser,body->bytes,(int)body->used,XML_TRUE)==XML_STATUS_OK);
+    XML_ParserFree(list.parser);
+    if (!valid || list.present || strlen(name)!=bucketLength || memcmp(name,bucket,bucketLength) ||
+        strcmp(list.fields[cmeS3ListPrefix].value,key) || strcmp(list.fields[cmeS3ListKey].value,current->key) ||
+        strcmp(list.fields[cmeS3ListVersion].value,current->version)) return(0);
+    if (!strcmp(truncated,"false")) return(!*nextKey && !*nextVersion);
+    if (strcmp(truncated,"true") || !list.entries || strncmp(nextKey,key,strlen(key)) ||
+        strcmp(nextKey,current->key)<0 || !cmeS3ListVersionValid(nextVersion)) return(0);
+    strcpy(next->key,nextKey);
+    strcpy(next->version,nextVersion);
+    return(1);
+}
+
+static int cmeArchiveS3ListedAbsent(const cmeArchiveWrite *write, const char *name, const char *version, int64_t deadline)
+{
+    const char *bucket=write->scope->base+5,*prefix=strchr(bucket,'/');
+    cmeS3ListCursor cursors[cmeS3ListMaxPages+1]={0};
+    char key[cmeS3MaxVersionBytes+1],*response=malloc(cmeS3ListMaxBody);
+    cmeHTTPSStorageBuffer body={response,cmeS3ListMaxBody,0};
+    cmeS3Transfer list={.listPrefix=key};
+    int page,i,absent=0;
+    int length=snprintf(key,sizeof(key),"%s%s",prefix+1,name);
+
+    if (!response || length<0 || (size_t)length>=sizeof(key)) goto done;
+    for (page=0;page<cmeS3ListMaxPages;page++)
+    {
+        body.used=0;
+        if (cmeHTTPSStorageTransfer(write->scope,name,&body,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&list)!=200 ||
+            !cmeS3ListPage(&body,bucket,(size_t)(prefix-bucket),key,version,&cursors[page],&cursors[page+1])) goto done;
+        if (!*cursors[page+1].key)
+        {
+            absent=1;
+            goto done;
+        }
+        for (i=0;i<=page;i++)
+            if (!strcmp(cursors[i].key,cursors[page+1].key) &&
+                !strcmp(cursors[i].version,cursors[page+1].version)) goto done;
+        list.listKeyMarker=cursors[page+1].key;
+        list.listVersionMarker=cursors[page+1].version;
+    }
+done:
+    free(response);
+    return(absent);
+}
+
 static int cmeArchiveS3RemoveVersion(const cmeArchiveWrite *write, const char *name, const char *version,
                                      const char *etag, const char *tag, const char *sealed, int length, int64_t deadline)
 {
@@ -1643,15 +1858,19 @@ static int cmeArchiveS3RemoveVersion(const cmeArchiveWrite *write, const char *n
     cmeS3Transfer remove={.version=version,.deleteVersion=1};
     int status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read);
 
+    if (status==200)
+    {
+        if (strcmp(read.returnedETag,etag) || strcmp(read.returnedTag,tag) ||
+            buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length)) return(1);
+        buffer.used=0;
+        status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&remove);
+        if (status!=204 && status!=0) return(1);
+        buffer.used=0;
+        status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read);
+    }
     if (read.versionAbsent) return(0);
-    if (status!=200 || strcmp(read.returnedETag,etag) || strcmp(read.returnedTag,tag) ||
-        buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length)) return(1);
-    buffer.used=0;
-    status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&remove);
-    if (status!=204 && status!=0) return(1);
-    buffer.used=0;
-    cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read);
-    return(!read.versionAbsent);
+    if (status!=0 && status!=404 && status!=503) return(1);
+    return(!cmeArchiveS3ListedAbsent(write,name,version,deadline));
 }
 
 static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, int part, int64_t deadline, int action)

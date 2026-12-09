@@ -24,6 +24,7 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote, urlencode
+from xml.sax.saxutils import escape
 import uuid
 
 
@@ -1178,7 +1179,62 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.deletes, [first_version])
                 self.assertEqual(ledger()[0], 2)
 
-                origin.responses[first_version] = missing
+                # A lost DELETE response leaves the exact-version GET ambiguous.
+                # List only the affected key and preserve any neighboring keys and foreign history.
+                key = first.lstrip('/')
+                marker = 'cursor/+&'
+                listing = '/?max-keys=32&prefix=' + quote(key, safe='') + '&versions='
+                next_listing = ('/?key-marker=' + quote(key, safe='') + '&max-keys=32&prefix=' + quote(key, safe='') +
+                                '&version-id-marker=' + quote(marker, safe='') + '&versions=')
+
+                def page(*entries, current='', following='', bucket='example-archive'):
+                    rows = ''.join(f'<{kind}><Key>{escape(row_key)}</Key><VersionId>{escape(version)}</VersionId>'
+                                   f'</{kind}>' for kind, row_key, version in entries)
+                    next_cursor = (f'<NextKeyMarker>{key}</NextKeyMarker>'
+                                   f'<NextVersionIdMarker>{escape(following)}</NextVersionIdMarker>') if following else ''
+                    xml = (f'<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                           f'<Name>{bucket}</Name><Prefix>{key}</Prefix><KeyMarker>{key if current else ""}</KeyMarker>'
+                           f'<VersionIdMarker>{escape(current)}</VersionIdMarker>'
+                           f'<IsTruncated>{str(bool(following)).lower()}</IsTruncated>{next_cursor}{rows}</ListVersionsResult>')
+                    return 200, xml.encode(), {}
+
+                other = ('Version', key + 'neighbor', 'data/1')
+                history = ('Version', key, 'foreign-history')
+                origin.responses[listing] = page(history, following=marker)
+                for unusable in (
+                    (403, b'', {}),
+                    (200, b'<ListVersionsResult>', {}),
+                    (200, b'<!DOCTYPE ListVersionsResult>' + page(other, current=marker)[1], {}),
+                    page(other, current=marker, bucket='wrong-bucket'),
+                    page(other, current='wrong-cursor'),
+                    page(history, current=marker, following=marker),
+                    page(('Version', key, 'data/1'), current=marker),
+                    page(('DeleteMarker', key, 'data/1'), current=marker),
+                ):
+                    with self.subTest(version_listing=unusable):
+                        origin.responses[next_listing] = unusable
+                        start = len(origin.requests)
+                        run_upload('cleanup', 503)
+                        queries = [path for path in origin.requests[start:] if path.endswith('&versions=')]
+                        self.assertEqual(queries, [listing, next_listing])
+                        self.assertEqual(origin.deletes, [first_version])
+                        self.assertEqual(ledger()[0], 2)
+
+                cursors = ['', marker] + [f'page/{index}+&' for index in range(2, 9)]
+                bounded = [listing]
+                for cursor in cursors[1:]:
+                    bounded.append(next_listing.replace(quote(marker, safe=''), quote(cursor, safe='')))
+                for index, (current, following) in enumerate(zip(cursors, cursors[1:])):
+                    origin.responses[bounded[index]] = page(history, current=current, following=following)
+                origin.responses[bounded[-1]] = page(other, current=cursors[-1])
+                start = len(origin.requests)
+                run_upload('cleanup', 503)
+                self.assertEqual([path for path in origin.requests[start:] if path.endswith('&versions=')], bounded[:-1])
+                self.assertEqual(origin.deletes, [first_version])
+                self.assertEqual(ledger()[0], 2)
+
+                # Both pages must be accepted, including the escaped cursor and lookalike key.
+                origin.responses[next_listing] = page(other, current=marker)
                 origin.responses[second_version] = (403, b'', {})
                 run_upload('cleanup', 503)
                 self.assertEqual(origin.deletes, [first_version])
@@ -1186,7 +1242,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('cleanup', 503)
                 self.assertEqual(origin.deletes, [first_version])
                 origin.responses[second_version] = second_data
+                start = len(origin.requests)
                 run_upload('cleanup', 204)
+                self.assertEqual([path for path in origin.requests[start:] if path.endswith('&versions=')],
+                                 [listing, next_listing])
                 self.assertEqual(origin.deletes, [first_version, second_version])
                 self.assertEqual(ledger()[0], 3)
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
