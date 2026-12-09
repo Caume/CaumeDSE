@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.5
+# Caume Data Security Engine (CaumeDSE) version 2.83.6
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1036,6 +1036,18 @@ recover a lost DELETE response while preserving other versions.
 Successful cleanup records `204`, clears the local staged ciphertext, and
 retains the reservations and retired names. A new upload can then use
 the document ID with fresh part names.
+
+`--stage-s3-delete PRIVATE_DIRECTORY ORG STORAGE S3_PREFIX DOCUMENT OPERATION`
+records a published RAW archive deletion in the DEBUG loopback scope.
+It checks exclusive catalog references, verifies the published versions
+against the sealed digests, upload ownership metadata, and protected part
+MACs, and records the exact versions and ETags. The delete intent and cleanup
+inventory commit in the same transaction that hides the document. A failed
+check leaves the registration readable. The command returns `202` on
+acceptance and on an exact retry after restart. Pending deletion keeps the
+document slot reserved. Published version pins and S3 objects are retained
+for readers that started before the commit. Reservation markers and physical
+cleanup for published deletions are still pending.
 
 The following contract defines the S3 write lifecycle. S3 archive
 routes currently serve only GET and HEAD. The planned write option applies
