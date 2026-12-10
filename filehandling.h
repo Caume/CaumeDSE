@@ -65,9 +65,10 @@ typedef enum { cmeArchiveHTTPS, cmeArchiveS3, cmeArchiveAzure, cmeArchiveGCS } c
 #ifdef DEBUG
 int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchiveProvider provider);
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
+typedef enum { cmeS3DebugDeleteNone, cmeS3DebugDeleteStage, cmeS3DebugDeleteReserve } cmeS3DebugDeleteMode;
 int cmeS3DebugUpload(const char *org, const char *storage, const char *base, const char *document,
                     const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
-                    int deleteIntent);
+                    cmeS3DebugDeleteMode deleteMode);
 #endif
 #endif
 const cmeHTTPSStorageScope *cmeHTTPSStorageResolve(const char *organization, const char *storage, const char *path);

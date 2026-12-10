@@ -112,7 +112,7 @@ int main(int argc, char *argv[], char *env[])
         }
 #if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
         else if (((!strcmp(argv[1],"--cancel-s3-upload") || !strcmp(argv[1],"--cleanup-s3-upload") ||
-                   !strcmp(argv[1],"--stage-s3-delete")) && argc==8) ||
+                   !strcmp(argv[1],"--stage-s3-delete") || !strcmp(argv[1],"--reserve-s3-delete")) && argc==8) ||
                  ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload")) &&
                   (argc==9 || (argc==10 && !strcmp(argv[9],"replace")))))
         {
@@ -172,12 +172,13 @@ int main(int argc, char *argv[], char *env[])
     {
         int publish=!strcmp(s3Command,"--publish-s3-upload");
         int cleanup=!strcmp(s3Command,"--cleanup-s3-upload");
-        int deleteIntent=!strcmp(s3Command,"--stage-s3-delete");
-        const char *label=deleteIntent ? "delete intent" : (cleanup ? "cleanup" :
+        cmeS3DebugDeleteMode deleteMode=!strcmp(s3Command,"--stage-s3-delete") ? cmeS3DebugDeleteStage :
+            (!strcmp(s3Command,"--reserve-s3-delete") ? cmeS3DebugDeleteReserve : cmeS3DebugDeleteNone);
+        const char *label=deleteMode==cmeS3DebugDeleteStage ? "delete intent" : (cleanup ? "cleanup" :
                           (argc==8 ? "reservation" : (publish ? "publication" : "staging")));
         cmeHTTPSStorageInit();
         result=cmeS3DebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],getenv("CDSE_DEBUG_TEST_S3_ORG_KEY"),
-                                publish,argc==10,cleanup,deleteIntent);
+                                publish,argc==10,cleanup,deleteMode);
         printf("S3 %s status %d\n",label,result);
         debugTestsFree();
         return((result==204 || (publish ? (result==200 || result==201) : result==202)) ? 0 : 1);
