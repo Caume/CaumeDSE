@@ -892,7 +892,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                 else:
                     status = 200
                     version = f'managed/{len(objects) + 1}+&'
-                    headers = {'x-amz-version-id': version, 'x-amz-meta-cdse-upload': tag}
+                    headers = {'x-amz-version-id': version, 'x-amz-meta-cdse-upload': tag,
+                               'ETag': f'"managed-{len(objects) + 1}"'}
                     exact_path = path + '?versionId=' + quote(version, safe='')
                     objects[path] = exact_path
                     origin.responses[exact_path] = (200, body, headers)
@@ -903,16 +904,21 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def run_upload(command, operation, upload, expected, *, replace=False, loopback=True):
+            def run_upload(command, operation, upload, expected, *, replace=False, loopback=True, scopes=manifest):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_S3_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_S3_ORG_KEY=AUTH['orgKey'])
-                env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
-                args = [SERVER, f'--{command}-s3-upload', self.data, *scope, 'managed', operation, upload]
+                if loopback:
+                    env.update(settings)
+                env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
+                option = '--stage-s3-delete' if command == 'delete' else f'--{command}-s3-upload'
+                args = [SERVER, option, self.data, *scope, 'managed', operation]
+                if upload is not None:
+                    args.append(upload)
                 if replace:
                     args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = 'publication' if command == 'publish' else 'staging'
+                label = {'publish': 'publication', 'stage': 'staging', 'delete': 'delete intent'}[command]
                 self.assertIn(f'S3 {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300), result.stderr.decode())
 
@@ -992,6 +998,67 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.deletes, [])
             with self.engine(**settings) as port:
                 self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+
+                deletion = 'c' * 32
+                self.assertEqual(self.request(port, 'DELETE', content, operation=deletion)[0], 405)
+                run_upload('delete', deletion, None, 405, loopback=False)
+                run_upload('delete', created, None, 409)
+                overlapping = self.root / 'overlapping-scopes.tsv'
+                self.write_scopes(overlapping, (*scope, 'us-west-2', owner, credential_path, 's3-managed'),
+                                  (scope[0], 'OtherArchive', scope[2] + 'subprefix/', 'us-west-2', owner,
+                                   credential_path, 's3'))
+                start = len(origin.requests)
+                run_upload('delete', deletion, None, 409, scopes=overlapping)
+                self.assertEqual(origin.requests[start:], [])
+                active_paths = list(objects.values())[2:]
+                all_pins = pins()
+                second_active = active_paths[-1]
+                good_response = origin.responses[second_active]
+                with self.subTest('failed preflight rolls back the first part and keeps the registration visible'):
+                    origin.responses[second_active] = (200, good_response[1],
+                                                       {**good_response[2], 'x-amz-meta-cdse-upload': 'f' * 64})
+                    start = len(origin.requests)
+                    run_upload('delete', deletion, None, 503)
+                    self.assertEqual(origin.requests[start:], active_paths)
+                    origin.responses[second_active] = good_response
+                    self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                        self.assertIsNone(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                     (deletion,)).fetchone())
+                        self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_s3_delete_parts'")
+                                          .fetchone())
+
+                start = len(origin.requests)
+                run_upload('delete', deletion, None, 202)
+                self.assertEqual(origin.requests[start:], active_paths)
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                self.assertEqual(self.request(port, 'HEAD', content)[0], 404)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (deletion,)).fetchone(), (2,))
+                    inventory = db.execute(
+                        'SELECT p.name,d.source_operation,d.version,d.etag,d.digest,d.tag,p.sealed '
+                        'FROM archive_s3_delete_parts d JOIN archive_write_parts p USING(slot,operation,part) '
+                        'WHERE d.operation=? ORDER BY part', (deletion,)).fetchall()
+                self.assertEqual(inventory, [
+                    (path.split('?')[0].rsplit('/', 1)[1], replacement, headers['x-amz-version-id'],
+                     headers['ETag'], hashlib.sha256(body).hexdigest(), headers['x-amz-meta-cdse-upload'], body)
+                    for path, (_, body, headers) in ((path, origin.responses[path]) for path in active_paths)
+                ])
+                self.assertEqual(pins(), all_pins)
+                self.assertEqual(origin.deletes, [])
+                self.assertEqual(len(origin.puts), 4)
+
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                start = len(origin.requests)
+                run_upload('delete', deletion, None, 202)
+                run_upload('delete', 'd' * 32, None, 404)
+                run_upload('stage', 'd' * 32, first_upload, 409)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(pins(), all_pins)
+                self.assertEqual(len(origin.puts), 4)
+                self.assertEqual(origin.deletes, [])
 
     def test_s3_cancellation_reservations_survive_lost_response_and_upload_race(self):
         if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
