@@ -911,8 +911,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                 if loopback:
                     env.update(settings)
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
-                option = {'delete': '--stage-s3-delete', 'reserve': '--reserve-s3-delete'}.get(
-                    command, f'--{command}-s3-upload')
+                option = {'delete': '--stage-s3-delete', 'reserve': '--reserve-s3-delete',
+                          'cleanup-delete': '--cleanup-s3-delete'}.get(command, f'--{command}-s3-upload')
                 args = [SERVER, option, self.data, *scope, 'managed', operation]
                 if upload is not None:
                     args.append(upload)
@@ -920,7 +920,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                     args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
                 label = {'publish': 'publication', 'stage': 'staging', 'delete': 'delete intent',
-                         'reserve': 'reservation', 'cancel': 'reservation', 'cleanup': 'cleanup'}[command]
+                         'reserve': 'reservation', 'cancel': 'reservation', 'cleanup': 'cleanup',
+                         'cleanup-delete': 'cleanup'}[command]
                 self.assertIn(f'S3 {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300), result.stderr.decode())
 
@@ -1008,6 +1009,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                 start = len(origin.requests)
                 run_upload('reserve', deletion, None, 404)
                 run_upload('reserve', replacement, None, 409)
+                run_upload('cleanup-delete', deletion, None, 404)
+                run_upload('cleanup-delete', replacement, None, 409)
                 self.assertEqual(origin.requests[start:], [])
                 overlapping = self.root / 'overlapping-scopes.tsv'
                 self.write_scopes(overlapping, (*scope, 'us-west-2', owner, credential_path, 's3-managed'),
@@ -1034,6 +1037,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                         self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_s3_delete_parts'")
                                           .fetchone())
 
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    published_rows = db.execute('SELECT * FROM documents').fetchall()
                 start = len(origin.requests)
                 run_upload('delete', deletion, None, 202)
                 self.assertEqual(origin.requests[start:], active_paths)
@@ -1108,6 +1113,7 @@ class HTTPSArchiveTests(unittest.TestCase):
 
                 origin.s3_put = reserve
                 run_upload('reserve', deletion, None, 405, loopback=False)
+                run_upload('cleanup-delete', deletion, None, 405, loopback=False)
                 run_upload('cancel', deletion, None, 409)
                 run_upload('cleanup', deletion, None, 409)
                 run_upload('reserve', deletion, None, 503)
@@ -1146,6 +1152,101 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.deletes, [])
                 self.assertEqual([origin.responses[path] for path in active_paths], list(data.values()))
                 self.assertEqual({path: origin.responses[path] for path in first_paths}, superseded)
+
+                # Refuse a missing or replaced marker before sending any DELETE.
+                run_upload('cleanup-delete', deletion, None, 503)
+                self.assertEqual(origin.deletes, [])
+                origin.responses[first_key] = markers[first_key]
+                foreign_path = first_key + '?versionId=foreign-history'
+                foreign_data = (200, b'unrelated version', {'x-amz-version-id': 'foreign-history'})
+                origin.responses[foreign_path] = foreign_data
+
+                missing = (404, b'<Error><Code>NoSuchVersion</Code></Error>', {})
+
+                def delete_version(handler):
+                    path = handler.path
+                    origin.deletes.append(path)
+                    headers = {}
+                    if path not in active_paths or not verify_s3_signature(handler, hostname, owner, credentials):
+                        status = 403
+                    elif path == active_paths[0]:
+                        origin.responses[path] = (503, b'', {})
+                        handler.close_connection = True
+                        return
+                    else:
+                        _, _, headers = origin.responses[path]
+                        origin.responses[path] = missing
+                        status = 204
+                    handler.send_response(status)
+                    if 'x-amz-version-id' in headers:
+                        handler.send_header('x-amz-version-id', headers['x-amz-version-id'])
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                origin.s3_delete = delete_version
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    placeholders = ','.join('?' for _ in published_rows[0])
+                    db.executemany(f'INSERT INTO documents VALUES ({placeholders})', published_rows)
+                start = len(origin.requests)
+                run_upload('cleanup-delete', deletion, None, 503)
+                self.assertEqual(origin.requests[start:], [])
+
+                # Hold a real GET between parts while its catalog rows disappear.
+                reading.clear()
+                resume.clear()
+                origin.observe = pause_first_read
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    reader = executor.submit(self.request, port, 'GET', content, timeout=15)
+                    try:
+                        self.assertTrue(reading.wait(5), 'reader did not reach the pinned version')
+                        with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                            db.executemany('DELETE FROM documents WHERE id=?', [(row[0],) for row in published_rows])
+                        start = len(origin.requests)
+                        run_upload('cleanup-delete', deletion, None, 503)
+                        self.assertEqual(origin.requests[start:], [])
+                        self.assertEqual(origin.deletes, [])
+                    finally:
+                        origin.observe = None
+                        resume.set()
+                    self.assertEqual(reader.result(timeout=15)[::2], (200, updated))
+
+                run_upload('cleanup-delete', deletion, None, 503)
+                self.assertEqual(origin.deletes, active_paths[:1])
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (deletion,)).fetchone(), (2,))
+
+            with self.engine(**settings) as port:
+                origin.responses[active_paths[0]] = missing
+                run_upload('cleanup-delete', deletion, None, 204)
+                self.assertEqual(origin.deletes, active_paths)
+                self.assertEqual(reservations(), both)
+                self.assertEqual({path: origin.responses[path] for path in markers}, markers)
+                self.assertEqual({path: origin.responses[path] for path in first_paths}, superseded)
+                self.assertEqual(origin.responses[foreign_path], foreign_data)
+                self.assertEqual(pins(), all_pins)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (deletion,)).fetchone(), (3,))
+                    self.assertEqual(db.execute('SELECT length(sealed) FROM archive_write_parts WHERE operation=? '
+                                                'ORDER BY part', (deletion,)).fetchall(), [(0,), (0,)])
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                start = len(origin.requests)
+                run_upload('cleanup-delete', deletion, None, 204)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(origin.deletes, active_paths)
+
+                origin.s3_put = put
+                recreated = 'd' * 32
+                run_upload('stage', recreated, first_upload, 202)
+                run_upload('publish', recreated, first_upload, 201)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, original))
+                new_pins = [row for row in pins() if row[0] == recreated]
+                self.assertEqual(len(new_pins), 2)
+                self.assertTrue({row[1] for row in new_pins}.isdisjoint(row[1] for row in all_pins))
+                run_upload('cleanup-delete', deletion, None, 204)
+                self.assertEqual(origin.deletes, active_paths)
 
     def test_s3_cancellation_reservations_survive_lost_response_and_upload_race(self):
         if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':

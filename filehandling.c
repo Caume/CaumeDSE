@@ -53,6 +53,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 #include <signal.h>
 #ifdef DEBUG
 #include <expat.h>
+#include <sys/file.h>
 #endif
 #endif
 
@@ -909,6 +910,24 @@ static const cmeS3Receipt *cmeS3FindReceipt(const cmeHTTPSStorageScope *scope, c
     return(NULL);
 }
 #ifdef DEBUG
+int cmeS3ArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *fd)
+{
+    int directory;
+
+    *fd=-1;
+    if (!scope->managedS3) return(0);
+    /* Share a lock across the DEBUG web worker and cleanup processes. */
+    directory=open(cmeDefaultFilePath,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (directory<0) return(1);
+    if (flock(directory,(exclusive ? LOCK_EX : LOCK_SH)|LOCK_NB))
+    {
+        close(directory);
+        return(1);
+    }
+    *fd=directory;
+    return(0);
+}
+
 static const char *cmeS3CatalogText(sqlite3_stmt *query, int column, int maxLength)
 {
     const char *value;
@@ -1320,7 +1339,7 @@ static int cmeArchiveExclusivePrefix(const cmeHTTPSStorageScope *scope)
     return(1);
 }
 
-static int cmeArchiveExclusiveParts(sqlite3 *db, const cmeArchiveWrite *write, char ***parts, int count)
+static int cmeArchivePartReferences(sqlite3 *db, const cmeArchiveWrite *write, const char **names, int count, int expected)
 {
     const char *columns[]={"orgResourceId","storageId"};
     const char *values[]={write->scope->organization,write->scope->storage};
@@ -1328,15 +1347,15 @@ static int cmeArchiveExclusiveParts(sqlite3 *db, const cmeArchiveWrite *write, c
     const char *name;
     int i,j,result=1,seen[cmeHTTPSArchiveMaxParts]={0};
     if (cmeArchiveLookup(db,"documents",columns,values,2,write->key,&rows) ||
-        rows.columns!=cmeIDDResourcesDBDocumentsNumCols) goto done;
+        (rows.count && rows.columns!=cmeIDDResourcesDBDocumentsNumCols)) goto done;
     for (i=1;i<=rows.count;i++)
     {
         name=rows.data[i*rows.columns+cmeIDDResourcesDBDocuments_columnFile];
         if (!name) goto done;
         for (j=0;j<count;j++)
-            if (!strcmp(name,parts[j][cmeIDDResourcesDBDocuments_columnFile]) && ++seen[j]>1) goto done;
+            if (!strcmp(name,names[j]) && ++seen[j]>expected) goto done;
     }
-    for (j=0;j<count;j++) if (seen[j]!=1) goto done;
+    for (j=0;j<count;j++) if (seen[j]!=expected) goto done;
     result=0;
 done:
     cmeArchiveRowsFree(&rows);
@@ -1403,6 +1422,7 @@ done:
 static int cmeArchiveStageDeletion(sqlite3 *db, const cmeArchiveWrite *write, const cmeArchiveRows *rows)
 {
     char **parts[cmeHTTPSArchiveMaxParts]={0},ciphertext[cmeHTTPSArchiveMaxPartBytes];
+    const char *names[cmeHTTPSArchiveMaxParts];
     sqlite3_stmt *insert=NULL;
     unsigned char *digest=NULL;
     const char *name,*mac;
@@ -1414,8 +1434,9 @@ static int cmeArchiveStageDeletion(sqlite3 *db, const cmeArchiveWrite *write, co
     if (write->scope->managedS3 && cmeS3ScopeHash(write->scope,scopeHash)) return(1);
 #endif
 
-    if (deadline<0 || cmeHTTPSStorageInventory(rows->data,rows->columns,rows->count,parts,0) ||
-        cmeArchiveExclusiveParts(db,write,parts,rows->count)) return(1);
+    if (deadline<0 || cmeHTTPSStorageInventory(rows->data,rows->columns,rows->count,parts,0)) return(1);
+    for (i=0;i<rows->count;i++) names[i]=parts[i][cmeIDDResourcesDBDocuments_columnFile];
+    if (cmeArchivePartReferences(db,write,names,rows->count,1)) return(1);
     deadline+=cmeArchiveWriteTimeoutMs;
     if (sqlite3_prepare_v2(db,"INSERT INTO archive_write_parts VALUES(?1,?2,?3,?4,?5,?6,?7)",
             -1,&insert,NULL)!=SQLITE_OK || cmeArchiveBindOperation(insert,write)) goto done;
@@ -2100,7 +2121,29 @@ static int cmeArchiveS3Reserve(sqlite3 *db, const cmeArchiveWrite *write)
     return(202);
 }
 
-static int cmeArchiveS3Cleanup(sqlite3 *db, const cmeArchiveWrite *write)
+static int cmeArchiveS3CheckRetiredParts(sqlite3 *db, const cmeArchiveWrite *write, int count)
+{
+    char storedNames[cmeHTTPSArchiveMaxParts][65];
+    const char *names[cmeHTTPSArchiveMaxParts],*name;
+    sqlite3_stmt *query=NULL;
+    int i,result=1;
+
+    if (sqlite3_prepare_v2(db,"SELECT name FROM archive_write_parts WHERE slot=?1 AND operation=?2 ORDER BY part",
+                           -1,&query,NULL)!=SQLITE_OK || cmeArchiveBindOperation(query,write)) goto done;
+    for (i=0;i<count;i++)
+    {
+        if (sqlite3_step(query)!=SQLITE_ROW || !(name=cmeS3CatalogText(query,0,64)) ||
+            !cmeHTTPSStoragePartNameValid(name)) goto done;
+        strcpy(storedNames[i],name);
+        names[i]=storedNames[i];
+    }
+    if (sqlite3_step(query)==SQLITE_DONE) result=cmeArchivePartReferences(db,write,names,count,0);
+done:
+    sqlite3_finalize(query);
+    return(result);
+}
+
+static int cmeArchiveS3Cleanup(sqlite3 *db, const cmeArchiveWrite *write, int *lock)
 {
     sqlite3_stmt *statement=NULL;
     int state,count,part,result;
@@ -2115,6 +2158,8 @@ static int cmeArchiveS3Cleanup(sqlite3 *db, const cmeArchiveWrite *write)
     deadline+=cmeArchiveWriteTimeoutMs;
     count=cmeArchiveS3PartCount(db,write);
     if (!count) return(503);
+    if (write->action==cmeHTTPSArchiveDelete &&
+        (cmeS3ArchiveLock(write->scope,1,lock) || cmeArchiveS3CheckRetiredParts(db,write,count))) return(503);
     // Preflight the complete reservation set before deleting any data.
     for (part=1;part<=count;part++)
         if (cmeArchiveS3ReservePart(db,write,part,deadline,cmeS3VerifyMarker)!=cmeS3Reserved) return(503);
@@ -2145,6 +2190,9 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
     char path[PATH_MAX];
     sqlite3 *db=NULL;
     int length,result;
+#ifdef DEBUG
+    int archiveLock=-1;
+#endif
 
     if (!scope || !cmeHTTPSStorageReady) return(503);
     if (mode==cmeArchiveRunPublic && !scope->write) return(405);
@@ -2161,7 +2209,7 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
 #ifdef DEBUG
     if (mode==cmeArchiveRunS3Cleanup)
     {
-        result=cmeArchiveS3Cleanup(db,&write);
+        result=cmeArchiveS3Cleanup(db,&write,&archiveLock);
         if (result==204 && sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) result=503;
         goto done;
     }
@@ -2228,6 +2276,9 @@ done:
         if (!sqlite3_get_autocommit(db)) sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
         cmeDBClose(db);
     }
+#ifdef DEBUG
+    if (archiveLock>=0) close(archiveLock);
+#endif
     if (write.data) OPENSSL_cleanse(write.data,(size_t)write.length);
     cmeFree(write.data);
     cmeFree(write.slot);
@@ -2248,7 +2299,8 @@ int cmeS3DebugUpload(const char *org, const char *storage, const char *base, con
         strspn(operation,"0123456789abcdef")!=32) return(405);
     if (deleteMode!=cmeS3DebugDeleteNone)
         return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
-            deleteMode==cmeS3DebugDeleteStage ? cmeArchiveRunS3DeleteIntent : cmeArchiveRunS3Reserve));
+            deleteMode==cmeS3DebugDeleteStage ? cmeArchiveRunS3DeleteIntent :
+            (deleteMode==cmeS3DebugDeleteCleanup ? cmeArchiveRunS3Cleanup : cmeArchiveRunS3Reserve)));
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
         cleanup ? cmeArchiveRunS3Cleanup : cmeArchiveRunS3Reserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
