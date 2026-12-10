@@ -2872,6 +2872,9 @@ static int cmeWebServiceHTTPSArchive(char **responseText, char **responseFilePat
     FILE *output=NULL;
     int64_t now,deadline;
     int status=503,ncols=0,nrows=0,i,used,columnFiles;
+#if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
+    int archiveLock=-1;
+#endif
 
     cmeWebServiceSetResponseHeader(responseHeaders,"Cache-Control","no-store");
     if (!cmeWebServiceHTTPSArchiveRoute(elements,count)) return(404);
@@ -2890,6 +2893,9 @@ static int cmeWebServiceHTTPSArchive(char **responseText, char **responseFilePat
     now=cmeHTTPSStorageClockMs();
     if (now<0) return(503);
     deadline=now+(columnFiles ? 30000 : cmeHTTPSArchiveTimeoutMs);
+#if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
+    if (cmeS3ArchiveLock(scope,0,&archiveLock)) goto done;
+#endif
     values[3]=elements[7];
     used=snprintf(dbPath,sizeof(dbPath),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
     if (used<0 || (size_t)used>=sizeof(dbPath) || cmeDBOpen(dbPath,&db)) goto done;
@@ -2943,6 +2949,9 @@ done:
         cmeFree(rows);
     }
     if (db) cmeDBClose(db);
+#if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
+    if (archiveLock>=0) close(archiveLock);
+#endif
     return(status);
 }
 

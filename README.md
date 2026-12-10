@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.7
+# Caume Data Security Engine (CaumeDSE) version 2.83.8
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1056,8 +1056,20 @@ version and ETag. After a lost response, it can authenticate the current
 marker and save its version without another PUT. Missing or foreign
 current objects leave the operation pending. The command returns `202`
 when all marker receipts are confirmed. The published versions remain
-available to existing readers, and physical cleanup is a separate step.
+available to existing readers until cleanup.
 [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
+`--cleanup-s3-delete` takes the same arguments. It acquires an exclusive
+lock on the DEBUG instance's data directory before deleting any S3
+versions. Managed S3 GET and HEAD hold a shared lock from catalog lookup
+through materialization or verification, so cleanup returns `503` while
+those requests use S3. It checks for live catalog references and verifies
+every reservation before deleting the exact recorded data versions.
+Cleanup confirms absence and returns `204` after recording completion.
+An exact retry can reconcile a lost DELETE response or replay completion.
+The command retains reservation markers and historical receipts, clears
+the staged ciphertext, and releases the document slot for reuse with
+fresh part names.
 
 The following contract defines the S3 write lifecycle. S3 archive
 routes currently serve only GET and HEAD. The planned write option applies
