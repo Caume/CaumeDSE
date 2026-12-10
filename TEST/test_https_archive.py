@@ -911,14 +911,16 @@ class HTTPSArchiveTests(unittest.TestCase):
                 if loopback:
                     env.update(settings)
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
-                option = '--stage-s3-delete' if command == 'delete' else f'--{command}-s3-upload'
+                option = {'delete': '--stage-s3-delete', 'reserve': '--reserve-s3-delete'}.get(
+                    command, f'--{command}-s3-upload')
                 args = [SERVER, option, self.data, *scope, 'managed', operation]
                 if upload is not None:
                     args.append(upload)
                 if replace:
                     args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = {'publish': 'publication', 'stage': 'staging', 'delete': 'delete intent'}[command]
+                label = {'publish': 'publication', 'stage': 'staging', 'delete': 'delete intent',
+                         'reserve': 'reservation', 'cancel': 'reservation', 'cleanup': 'cleanup'}[command]
                 self.assertIn(f'S3 {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300), result.stderr.decode())
 
@@ -1003,6 +1005,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'DELETE', content, operation=deletion)[0], 405)
                 run_upload('delete', deletion, None, 405, loopback=False)
                 run_upload('delete', created, None, 409)
+                start = len(origin.requests)
+                run_upload('reserve', deletion, None, 404)
+                run_upload('reserve', replacement, None, 409)
+                self.assertEqual(origin.requests[start:], [])
                 overlapping = self.root / 'overlapping-scopes.tsv'
                 self.write_scopes(overlapping, (*scope, 'us-west-2', owner, credential_path, 's3-managed'),
                                   (scope[0], 'OtherArchive', scope[2] + 'subprefix/', 'us-west-2', owner,
@@ -1059,6 +1065,87 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(pins(), all_pins)
                 self.assertEqual(len(origin.puts), 4)
                 self.assertEqual(origin.deletes, [])
+
+                first_key, second_key = (path.split('?')[0] for path in active_paths)
+                data = dict(zip((first_key, second_key), (origin.responses[path] for path in active_paths)))
+                superseded = {path: origin.responses[path] for path in first_paths}
+                origin.responses.update(data)
+                marker_attempts, markers = [], {}
+
+                def reserve(handler, body):
+                    path = handler.path
+                    tag = handler.headers.get('x-amz-meta-cdse-upload')
+                    match = handler.headers.get('If-Match')
+                    marker_attempts.append((path, match))
+                    if (path not in data or match != data[path][2]['ETag'] or not tag or
+                        handler.headers.get('If-None-Match') or not body.startswith(b'CDSE-S3-RESERVATION-1\n') or
+                        not verify_s3_signature(handler, hostname, owner, credentials, body)):
+                        status, headers = 403, {}
+                    elif path == second_key and len(marker_attempts) == 2:
+                        status, headers = 412, {}
+                    else:
+                        status = 200
+                        headers = {'x-amz-version-id': f'delete-marker/{len(marker_attempts)}+&',
+                                   'x-amz-meta-cdse-upload': tag, 'ETag': '"delete-marker"'}
+                        markers[path] = (200, body, headers)
+                        origin.responses[path] = markers[path]
+                        if path == first_key:
+                            origin.responses[path] = (503, b'', {})
+                            handler.close_connection = True
+                            return
+                    handler.send_response(status)
+                    for name, value in headers.items():
+                        handler.send_header(name, value)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                def reservations():
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_s3_reservations'").fetchone():
+                            return []
+                        return db.execute('SELECT data_version,data_etag,marker_version FROM archive_s3_reservations '
+                                          'WHERE operation=? ORDER BY part', (deletion,)).fetchall()
+
+                origin.s3_put = reserve
+                run_upload('reserve', deletion, None, 405, loopback=False)
+                run_upload('cancel', deletion, None, 409)
+                run_upload('cleanup', deletion, None, 409)
+                run_upload('reserve', deletion, None, 503)
+                self.assertEqual(marker_attempts, [(first_key, data[first_key][2]['ETag'])])
+                self.assertEqual(reservations(), [])
+
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                origin.responses[first_key] = markers[first_key]
+                status, body, headers = data[second_key]
+                origin.responses[second_key] = (status, body, {**headers, 'x-amz-version-id': 'foreign'})
+                run_upload('reserve', deletion, None, 503)
+                first_receipt = (data[first_key][2]['x-amz-version-id'], data[first_key][2]['ETag'],
+                                 markers[first_key][2]['x-amz-version-id'])
+                self.assertEqual(reservations(), [first_receipt])
+                self.assertEqual(len(marker_attempts), 1)
+                self.assertEqual(origin.responses[second_key][2]['x-amz-version-id'], 'foreign')
+
+                del origin.responses[second_key]
+                run_upload('reserve', deletion, None, 503)
+                self.assertEqual(len(marker_attempts), 1)
+                origin.responses[second_key] = data[second_key]
+                run_upload('reserve', deletion, None, 202)
+                run_upload('reserve', deletion, None, 202)
+                self.assertEqual(marker_attempts[1:], [(second_key, headers['ETag'])] * 2)
+                both = [first_receipt, (headers['x-amz-version-id'], headers['ETag'],
+                                        markers[second_key][2]['x-amz-version-id'])]
+                self.assertEqual(reservations(), both)
+
+                status, body, marker_headers = markers[first_key]
+                origin.responses[first_key] = (status, body, {**marker_headers, 'x-amz-version-id': 'copied-marker'})
+                run_upload('reserve', deletion, None, 503)
+                self.assertEqual(len(marker_attempts), 3)
+                self.assertEqual(reservations(), both)
+                self.assertEqual(pins(), all_pins)
+                self.assertEqual(origin.deletes, [])
+                self.assertEqual([origin.responses[path] for path in active_paths], list(data.values()))
+                self.assertEqual({path: origin.responses[path] for path in first_paths}, superseded)
 
     def test_s3_cancellation_reservations_survive_lost_response_and_upload_race(self):
         if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':

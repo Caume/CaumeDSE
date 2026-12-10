@@ -1948,19 +1948,28 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
 {
     static const char markerPrefix[]="CDSE-S3-RESERVATION-1\n";
     char marker[sizeof(markerPrefix)+65],match[10+cmeS3MaxETagBytes+1],digest[65];
-    char *dataTag=NULL,*markerTag=NULL,response[cmeHTTPSArchiveMaxPartBytes];
+    char *dataTag=NULL,*markerTag=NULL,*markerContext=NULL,response[cmeHTTPSArchiveMaxPartBytes];
     unsigned char hash[32];
     unsigned int hashLength;
     const char *name,*sealed,*uploadVersion,*dataVersion,*dataETag,*markerVersion,*storedDigest,*storedTag,*condition;
+    const char *reservationQuery="SELECT p.name,p.sealed,u.version,r.data_version,r.data_etag,r.marker_version,u.digest,u.tag "
+        "FROM archive_write_parts p JOIN archive_s3_upload_receipts u USING(slot,operation,part) "
+        "LEFT JOIN archive_s3_reservations r USING(slot,operation,part) WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3";
+    cmeArchiveWrite source=*write;
     sqlite3_stmt *query=NULL;
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
     cmeS3Transfer remote={.reservation=1},put={.reservation=1};
-    int length,markerLength,status,result=cmeS3ReservationFailed;
+    int length,markerLength,status,result=cmeS3ReservationFailed,deleting=write->action==cmeHTTPSArchiveDelete;
 
-    if (sqlite3_prepare_v2(db,"SELECT p.name,p.sealed,u.version,r.data_version,r.data_etag,r.marker_version,u.digest,u.tag "
-            "FROM archive_write_parts p JOIN archive_s3_upload_receipts u USING(slot,operation,part) "
-            "LEFT JOIN archive_s3_reservations r USING(slot,operation,part) "
-            "WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3",-1,&query,NULL)!=SQLITE_OK ||
+    if (deleting)
+        reservationQuery="SELECT p.name,p.sealed,d.version,d.version,d.etag,r.marker_version,d.digest,d.tag,d.source_operation "
+            "FROM archive_write_parts p JOIN archive_s3_delete_parts d USING(slot,operation,part) "
+            "JOIN archive_s3_published_parts s ON s.slot=p.slot AND s.operation=d.source_operation AND s.part=p.part "
+            "AND s.name=p.name AND s.version=d.version AND s.digest=d.digest "
+            "LEFT JOIN archive_s3_reservations r ON r.slot=p.slot AND r.operation=p.operation AND r.part=p.part "
+            "WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3 "
+            "AND (r.slot IS NULL OR (r.data_version=d.version AND r.data_etag=d.etag AND r.marker_version IS NOT NULL))";
+    if (sqlite3_prepare_v2(db,reservationQuery,-1,&query,NULL)!=SQLITE_OK ||
         cmeArchiveBindOperation(query,write) || sqlite3_bind_int(query,3,part)!=SQLITE_OK ||
         sqlite3_step(query)!=SQLITE_ROW) goto done;
     name=cmeS3CatalogText(query,0,64);
@@ -1972,6 +1981,11 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
     markerVersion=cmeS3CatalogText(query,5,cmeS3MaxVersionBytes);
     storedDigest=cmeS3CatalogText(query,6,64);
     storedTag=cmeS3CatalogText(query,7,64);
+    if (deleting)
+    {
+        source.operation=cmeS3CatalogText(query,8,32);
+        if (!source.operation || strspn(source.operation,"0123456789abcdef")!=32 || !dataVersion || !dataETag) goto done;
+    }
     for (int column=2;column<=5;column++)
     {
         const char *values[]={uploadVersion,dataVersion,dataETag,markerVersion};
@@ -1982,9 +1996,12 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
         (dataVersion && (!cmeS3VersionValid(dataVersion) || (uploadVersion && strcmp(uploadVersion,dataVersion)))) ||
         (dataVersion!=NULL)!=(dataETag!=NULL) || (dataETag && !cmeS3ETagValid(dataETag)) ||
         (markerVersion && (!cmeS3VersionValid(markerVersion) || (dataVersion && !strcmp(markerVersion,dataVersion)))) ||
-        cmeArchiveS3Proof(write,name,sealed,length,digest,&dataTag) || !dataTag ||
-        !storedDigest || !storedTag || strcmp(storedDigest,digest) || strcmp(storedTag,dataTag) ||
-        cmeGetProtectDBLookupValue("archiveS3Reservation",dataTag,write->key,&markerTag) || !markerTag) goto done;
+        cmeArchiveS3Proof(&source,name,sealed,length,digest,&dataTag) || !dataTag ||
+        !storedDigest || !storedTag || strcmp(storedDigest,digest) || strcmp(storedTag,dataTag)) goto done;
+    if (deleting && cmeStrConstrAppend(&markerContext,"%s%s%zu:%s%s",write->operation,dataTag,
+                                      strlen(dataVersion),dataVersion,dataETag)) goto done;
+    if (cmeGetProtectDBLookupValue(deleting ? "archiveS3PublishedReservation" : "archiveS3Reservation",
+            deleting ? markerContext : dataTag,write->key,&markerTag) || !markerTag) goto done;
     if (action!=cmeS3InstallMarker && !markerVersion) goto done;
 
     markerLength=snprintf(marker,sizeof(marker),"%s%s\n",markerPrefix,markerTag);
@@ -1994,7 +2011,7 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
     status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&remote);
     if (status==200 && cmeArchiveS3MarkerMatches(&remote,&buffer,marker,(size_t)markerLength,markerTag))
     {
-        if (uploadVersion && !dataVersion) goto done;
+        if ((uploadVersion && !dataVersion) || (dataVersion && !strcmp(dataVersion,remote.returnedVersion))) goto done;
         if (markerVersion ? strcmp(markerVersion,remote.returnedVersion) :
             cmeArchiveS3RememberReservation(db,write,part,dataVersion,dataETag,remote.returnedVersion)) goto done;
         if (action==cmeS3RetireData && dataVersion)
@@ -2037,6 +2054,7 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
     buffer.used=0;
     if (cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&remote)!=200 ||
         (status==200 && strcmp(put.returnedVersion,remote.returnedVersion)) ||
+        (dataVersion && !strcmp(dataVersion,remote.returnedVersion)) ||
         !cmeArchiveS3MarkerMatches(&remote,&buffer,marker,(size_t)markerLength,markerTag) ||
         cmeArchiveS3RememberReservation(db,write,part,dataVersion,dataETag,remote.returnedVersion)) goto done;
     result=cmeS3Reserved;
@@ -2044,6 +2062,7 @@ done:
     sqlite3_finalize(query);
     cmeFree(dataTag);
     cmeFree(markerTag);
+    cmeFree(markerContext);
     return(result);
 }
 
@@ -2160,6 +2179,14 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
     if (mode==cmeArchiveRunS3Reserve && sqlite3_exec(db,"CREATE TABLE IF NOT EXISTS archive_s3_reservations ("
         "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,data_version TEXT,data_etag TEXT,marker_version TEXT,"
         "PRIMARY KEY(slot,operation,part));",NULL,NULL,NULL)!=SQLITE_OK) goto done;
+    if (mode==cmeArchiveRunS3Reserve && action==cmeHTTPSArchiveDelete)
+    {
+        int state;
+        if (!cmeArchiveStorageMatches(db,&write)) goto done;
+        result=cmeArchiveFindOperation(db,&write,&state,NULL);
+        if (!result) result=(state<0 ? 404 : (state==cmeArchiveCancelling ? cmeArchiveS3Reserve(db,&write) : 409));
+        goto done;
+    }
     if (mode==cmeArchiveRunS3DeleteIntent && sqlite3_exec(db,"CREATE TABLE IF NOT EXISTS archive_s3_delete_parts ("
         "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,source_operation TEXT NOT NULL,"
         "version TEXT NOT NULL,etag TEXT NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
@@ -2212,15 +2239,16 @@ done:
 #ifdef DEBUG
 int cmeS3DebugUpload(const char *org, const char *storage, const char *base, const char *document,
                     const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
-                    int deleteIntent)
+                    cmeS3DebugDeleteMode deleteMode)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
     if (!scope || scope->provider!=cmeArchiveS3 || scope->receipts || ((!filename || publish || replace) && !scope->managedS3) ||
         !cmeCloudTestOrigins[cmeArchiveS3].ca ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
-    if (deleteIntent) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
-        cmeArchiveRunS3DeleteIntent));
+    if (deleteMode!=cmeS3DebugDeleteNone)
+        return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
+            deleteMode==cmeS3DebugDeleteStage ? cmeArchiveRunS3DeleteIntent : cmeArchiveRunS3Reserve));
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
         cleanup ? cmeArchiveRunS3Cleanup : cmeArchiveRunS3Reserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
