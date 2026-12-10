@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.9
+# Caume Data Security Engine (CaumeDSE) version 2.83.10
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -997,6 +997,27 @@ versions. The ordinary archive test suite skips this case until explicitly
 enabled.
 [AWS conditional uploads](https://docs.aws.amazon.com/cli/latest/reference/s3api/put-object.html)
 
+For native write lifecycle acceptance, use the same sandbox bucket and
+profile with `CDSE_TEST_S3_WRITE_SANDBOX=1` and
+`CDSE_TEST_S3_WRITE_ROLE_ARN=arn:aws:iam::123456789012:role/cdse-sandbox-writer`.
+Run `HTTPSArchiveTests.test_s3_aws_write_sandbox` instead of the read test
+in the command above. The provisioning profile needs bucket versioning,
+version listing under `caumedse-acceptance/*`, exact-version delete for
+test teardown, and permission to assume the write role. The write role
+needs `s3:GetBucketVersioning`, prefix-scoped `s3:ListBucketVersions`,
+and `s3:GetObject`, `s3:GetObjectVersion`, `s3:PutObject`, and
+`s3:DeleteObjectVersion` under the acceptance prefix. The temporary
+session policy restricts that role to the individual run prefix.
+
+The test opts the isolated DEBUG executable into one randomly generated
+`caumedse-acceptance/<run-id>/` scope. It runs native conditional staging,
+version-pinned publication and readback, delete intent and reservation,
+and exact-version cleanup after restart. It compares catalog receipts
+with AWS version listings and checks that reservation markers survive
+engine cleanup. Test teardown removes the remaining exact versions from
+the run prefix, including reservation markers.
+[S3 version listing permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+
 ###### S3 write and recovery contract for #161
 
 The DEBUG loopback fixture exercises engine-managed upload receipts. The
@@ -1006,8 +1027,10 @@ verified version independently. A restart can resume the remaining parts
 and recover a lost PUT response by comparing the current and exact versions
 with the staged bytes and ownership tag.
 
-The DEBUG-only `s3-managed` scope uses a loopback TLS origin to exercise
-publication. `--publish-s3-upload` rechecks the expected catalog revision,
+The DEBUG-only `s3-managed` scope supports a loopback TLS origin or an
+explicit AWS acceptance scope. The latter requires
+`CDSE_DEBUG_TEST_S3_AWS_SCOPE` to match the full configured `s3://` address
+under `caumedse-acceptance/<run-id>/`. `--publish-s3-upload` rechecks the expected catalog revision,
 part MACs, and exact S3 versions against the staged receipts. It commits the
 document registration, all version pins, and the success receipt in one
 transaction. GET and HEAD use those pins and verify the sealed digests.
@@ -1022,7 +1045,7 @@ an authenticated reservation marker. After a restart it can verify and
 adopt a current marker whose response was lost. The command returns
 `202` once every part has a confirmed current marker.
 
-`--cleanup-s3-upload` completes that cancellation in the DEBUG loopback
+`--cleanup-s3-upload` completes that cancellation in the DEBUG
 scope. It verifies the recorded current markers, then checks the exact
 version, ETag, ownership tag, and sealed bytes of each recorded data object
 before sending a version-specific DELETE. Cleanup confirms absence through
@@ -1038,7 +1061,7 @@ retains the reservations and retired names. A new upload can then use
 the document ID with fresh part names.
 
 `--stage-s3-delete PRIVATE_DIRECTORY ORG STORAGE S3_PREFIX DOCUMENT OPERATION`
-records a published RAW archive deletion in the DEBUG loopback scope.
+records a published RAW archive deletion in the DEBUG scope.
 It checks exclusive catalog references, verifies the published versions
 against the sealed digests, upload ownership metadata, and protected part
 MACs, and records the exact versions and ETags. The delete intent and cleanup
@@ -1071,7 +1094,7 @@ The command retains reservation markers and historical receipts, clears
 the staged ciphertext, and releases the document slot for reuse with
 fresh part names.
 
-The DEBUG loopback S3 mutation commands require a fresh, SigV4-signed
+The DEBUG S3 mutation commands require a fresh, SigV4-signed
 `GetBucketVersioning` response with the configured expected bucket owner
 and a status of `Enabled` before starting or resuming work. The identity
 needs `s3:GetBucketVersioning` on the bucket. A suspended, unversioned,
