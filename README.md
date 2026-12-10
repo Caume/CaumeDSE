@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.8
+# Caume Data Security Engine (CaumeDSE) version 2.83.9
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1070,6 +1070,15 @@ An exact retry can reconcile a lost DELETE response or replay completion.
 The command retains reservation markers and historical receipts, clears
 the staged ciphertext, and releases the document slot for reuse with
 fresh part names.
+
+The DEBUG loopback S3 mutation commands require a fresh, SigV4-signed
+`GetBucketVersioning` response with the configured expected bucket owner
+and a status of `Enabled` before starting or resuming work. The identity
+needs `s3:GetBucketVersioning` on the bucket. A suspended, unversioned,
+inaccessible, or malformed response returns `503` before changing the
+catalog or issuing object operations. GET, HEAD, and replay of committed
+local receipts continue to work without this permission.
+[S3 GetBucketVersioning](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html)
 
 The following contract defines the S3 write lifecycle. S3 archive
 routes currently serve only GET and HEAD. The planned write option applies
