@@ -35,6 +35,15 @@ STORAGE = '/organizations/EngineOrg/storage/ArchiveStorage'
 DOCUMENTS = STORAGE + '/documentTypes/file.raw/documents'
 AUTH = dict(userId='EngineAdmin', orgId='EngineOrg', orgKey='fixture-source-key')
 PLAINTEXT = b'archive fixture\0\x93\n'
+S3_VERSIONING_PATH = '/?versioning='
+
+
+def s3_versioning_response(contents):
+    return (200, (f'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                  f'{contents}</VersioningConfiguration>').encode(), {})
+
+
+S3_VERSIONING_ENABLED = s3_versioning_response('<Status>Enabled</Status><MfaDelete>Disabled</MfaDelete>')
 
 
 def verify_s3_signature(request, hostname, expected_owner, credentials, payload=None):
@@ -76,14 +85,17 @@ class ArchiveOrigin(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self):
-        self.server.requests.append(self.path)
+        if self.path == S3_VERSIONING_PATH:
+            self.server.versioning_requests.append(self.headers.get('x-amz-expected-bucket-owner'))
+        else:
+            self.server.requests.append(self.path)
         self.server.client_certificates.append(self.connection.getpeercert(binary_form=True))
         if self.server.authenticate and not self.server.authenticate(self):
             self.send_response(403)
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
-        if self.server.observe:
+        if self.server.observe and self.path != S3_VERSIONING_PATH:
             self.server.observe()
         delay = self.server.delays.get(self.path)
         if delay:
@@ -196,6 +208,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             server.socket = context.wrap_socket(server.socket, server_side=True)
             server.responses = {}
             server.requests = []
+            server.versioning_requests = []
             server.client_certificates = []
             server.observe = None
             server.authenticate = None
@@ -820,6 +833,7 @@ class HTTPSArchiveTests(unittest.TestCase):
 
             stage(405, {name: value for name, value in settings.items() if name.startswith('CDSE_HTTPS_STORAGE_')})
             origin.s3_put = put
+            origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
             stage(503, settings)
             first, second = origin.puts
             rows, state = ledger()
@@ -877,6 +891,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port),
                             CDSE_DEBUG_TEST_S3_CA=str(certificate))
             origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
+            origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
             objects = {}
 
             def put(handler, body):
@@ -932,11 +947,45 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('publish', created, first_upload, 405, loopback=False)
                 run_upload('publish', created, first_upload, 409)
                 self.assertEqual((origin.requests, origin.puts), ([], []))
+                for unavailable in (
+                    s3_versioning_response('<Status>Suspended</Status>'),
+                    s3_versioning_response(''),
+                    s3_versioning_response('<Status>Enabled</Status><Status>Enabled</Status>'),
+                    s3_versioning_response('<Status><Nested>Enabled</Nested></Status>'),
+                    (200, b'<!DOCTYPE VersioningConfiguration>' + S3_VERSIONING_ENABLED[1], {}),
+                    (200, S3_VERSIONING_ENABLED[1] + b'\0', {}),
+                    (200, b' ' * 4097, {}),
+                    (403, b'', {}),
+                    (302, b'', {'Location': 'https://example.invalid/'}),
+                ):
+                    with self.subTest(versioning_status=unavailable[0], body=unavailable[1][:120]):
+                        start = len(origin.versioning_requests)
+                        origin.responses[S3_VERSIONING_PATH] = unavailable
+                        run_upload('stage', created, first_upload, 503)
+                        self.assertEqual(origin.versioning_requests[start:], [owner])
+                        self.assertEqual((origin.requests, origin.puts), ([], []))
+                origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
+                wrong_owner = '123456789013'
+                wrong_scope = self.root / 'wrong-owner.tsv'
+                self.write_scopes(wrong_scope, (*scope, 'us-west-2', wrong_owner, credential_path, 's3-managed'))
+                run_upload('stage', created, first_upload, 503, scopes=wrong_scope)
+                self.assertEqual(origin.versioning_requests[-1], wrong_owner)
+                self.assertEqual((origin.requests, origin.puts), ([], []))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_writes'").fetchone())
+
                 run_upload('stage', created, first_upload, 202)
                 first_paths = list(objects.values())
                 self.assertEqual(len(first_paths), 2)
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
 
+                origin.responses[S3_VERSIONING_PATH] = s3_versioning_response('<Status>Suspended</Status>')
+                start = len(origin.requests)
+                run_upload('stage', created, first_upload, 503)
+                run_upload('publish', created, first_upload, 503)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(pins(), [])
+                origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
                 second_part = first_paths[-1]
                 response = origin.responses[second_part]
                 origin.responses[second_part] = (503, b'', {})
@@ -1039,6 +1088,15 @@ class HTTPSArchiveTests(unittest.TestCase):
 
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
                     published_rows = db.execute('SELECT * FROM documents').fetchall()
+                origin.responses[S3_VERSIONING_PATH] = (403, b'', {})
+                start = len(origin.requests)
+                run_upload('delete', deletion, None, 503)
+                self.assertEqual(origin.requests[start:], [])
+                bucket_checks = len(origin.versioning_requests)
+                run_upload('publish', replacement, second_upload, 200, replace=True)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                self.assertEqual(len(origin.versioning_requests), bucket_checks)
+                origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
                 start = len(origin.requests)
                 run_upload('delete', deletion, None, 202)
                 self.assertEqual(origin.requests[start:], active_paths)
@@ -1116,6 +1174,12 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('cleanup-delete', deletion, None, 405, loopback=False)
                 run_upload('cancel', deletion, None, 409)
                 run_upload('cleanup', deletion, None, 409)
+                origin.responses[S3_VERSIONING_PATH] = s3_versioning_response('<Status>Suspended</Status>')
+                start = len(origin.requests)
+                run_upload('reserve', deletion, None, 503)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(marker_attempts, [])
+                origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
                 run_upload('reserve', deletion, None, 503)
                 self.assertEqual(marker_attempts, [(first_key, data[first_key][2]['ETag'])])
                 self.assertEqual(reservations(), [])
@@ -1157,6 +1221,12 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('cleanup-delete', deletion, None, 503)
                 self.assertEqual(origin.deletes, [])
                 origin.responses[first_key] = markers[first_key]
+                origin.responses[S3_VERSIONING_PATH] = (403, b'', {})
+                start = len(origin.requests)
+                run_upload('cleanup-delete', deletion, None, 503)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(origin.deletes, [])
+                origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
                 foreign_path = first_key + '?versionId=foreign-history'
                 foreign_data = (200, b'unrelated version', {'x-amz-version-id': 'foreign-history'})
                 origin.responses[foreign_path] = foreign_data
@@ -1233,10 +1303,14 @@ class HTTPSArchiveTests(unittest.TestCase):
                                                 'ORDER BY part', (deletion,)).fetchall(), [(0,), (0,)])
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
                 start = len(origin.requests)
+                bucket_checks = len(origin.versioning_requests)
+                origin.responses[S3_VERSIONING_PATH] = (403, b'', {})
                 run_upload('cleanup-delete', deletion, None, 204)
                 self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(len(origin.versioning_requests), bucket_checks)
                 self.assertEqual(origin.deletes, active_paths)
 
+                origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
                 origin.s3_put = put
                 recreated = 'd' * 32
                 run_upload('stage', recreated, first_upload, 202)
@@ -1275,6 +1349,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_S3_PORT=str(origin.server_port),
                             CDSE_DEBUG_TEST_S3_CA=str(certificate))
             origin.authenticate = lambda request: verify_s3_signature(request, hostname, owner, credentials)
+            origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
             paths, attempts, observed = [], [], []
             delayed = None
             lost = None
@@ -1355,6 +1430,16 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.requests, [])
                 run_upload('stage', 503)
                 run_upload('cleanup', 409)
+                origin.responses[S3_VERSIONING_PATH] = (403, b'', {})
+                start = len(origin.requests)
+                run_upload('cancel', 503)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (operation,)).fetchone(), (0,))
+                    self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_s3_reservations'")
+                                      .fetchone())
+                origin.responses[S3_VERSIONING_PATH] = S3_VERSIONING_ENABLED
                 first, second = paths
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
                     third_name, = db.execute('SELECT name FROM archive_write_parts WHERE operation=? AND part=3',

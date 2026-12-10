@@ -586,7 +586,7 @@ typedef struct
     char returnedVersion[cmeS3MaxVersionBytes+1];
     int reservation;
     char returnedTag[65],returnedETag[cmeS3MaxETagBytes+1];
-    int deleteVersion,checkAbsence,versionAbsent;
+    int deleteVersion,checkAbsence,versionAbsent,bucketVersioning;
     const char *listPrefix,*listKeyMarker,*listVersionMarker;
 } cmeS3Transfer;
 
@@ -729,6 +729,8 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     struct curl_header *header;
     const char *version=s3 ? s3->version : NULL;
     const char *listPrefix=s3 ? s3->listPrefix : NULL;
+    int bucketVersioning=s3 && s3->bucketVersioning;
+    int bucketQuery=listPrefix || bucketVersioning;
     int deleteVersion=s3 && s3->deleteVersion;
 #ifdef DEBUG
     struct curl_slist *connect=NULL;
@@ -743,11 +745,12 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         s3->returnedVersion[0]=s3->returnedTag[0]=s3->returnedETag[0]=0;
         s3->versionAbsent=0;
     }
-    if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 || !cmeHTTPSStoragePartNameValid(name)) return(0);
-    if (deleteVersion || listPrefix)
+    if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 ||
+        (!bucketVersioning && !cmeHTTPSStoragePartNameValid(name))) return(0);
+    if (deleteVersion || bucketQuery)
     {
 #ifdef DEBUG
-        if (scope->provider!=cmeArchiveS3 || !scope->managedS3 || !cmeCloudTestOrigins[cmeArchiveS3].ca ||
+        if (scope->provider!=cmeArchiveS3 || (!bucketVersioning && !scope->managedS3) || !cmeCloudTestOrigins[cmeArchiveS3].ca ||
             !scope->cloudCredentials || condition || upload ||
             (deleteVersion && (!version || !cmeS3VersionValid(version)))) return(0);
 #else
@@ -772,7 +775,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         /* Older libcurl releases do not sign custom S3 headers. */
         if (cmeHTTPSStorageCurlVersion<0x080500) return(0);
         urlLength=snprintf(url,sizeof(url),"https://%.*s.s3.%s.amazonaws.com%s%s",
-                           (int)(path-bucket),bucket,scope->s3Region,listPrefix ? "/" : path,listPrefix ? "" : name);
+                           (int)(path-bucket),bucket,scope->s3Region,bucketQuery ? "/" : path,bucketQuery ? "" : name);
     }
     else if (scope->provider==cmeArchiveAzure)
     {
@@ -794,6 +797,11 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     {
         if (!(escaped=curl_easy_escape(request,version,0))) goto done;
         int written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,"?versionId=%s",escaped);
+        if (written<0 || (size_t)written>=sizeof(url)-(size_t)urlLength) goto done;
+    }
+    else if (bucketVersioning)
+    {
+        int written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,"?versioning=");
         if (written<0 || (size_t)written>=sizeof(url)-(size_t)urlLength) goto done;
     }
     else if (listPrefix)
@@ -829,7 +837,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         (scope->ca && curl_easy_setopt(request,CURLOPT_CAINFO,scope->ca)!=CURLE_OK) ||
         (scope->certificate && (curl_easy_setopt(request,CURLOPT_SSLCERT,scope->certificate)!=CURLE_OK ||
                                 curl_easy_setopt(request,CURLOPT_SSLKEY,scope->key)!=CURLE_OK))) goto done;
-    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers,(version || listPrefix) ? url : NULL,s3) :
+    if (scope->cloudCredentials && (scope->provider==cmeArchiveS3 ? cmeS3StorageAuthorize(request,scope,&headers,(version || bucketQuery) ? url : NULL,s3) :
                                      cmeBearerStorageAuthorize(request,scope,&headers))) goto done;
 #ifdef DEBUG
     testOrigin=&cmeCloudTestOrigins[scope->provider];
@@ -863,7 +871,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (status==404 && version && s3->checkAbsence && !deleteVersion &&
         curl_easy_header(request,"x-amz-delete-marker",0,CURLH_HEADER,-1,&header)==CURLHE_MISSING &&
         cmeS3MissingVersion(buffer)) s3->versionAbsent=1;
-    if (status==200 && s3 && !listPrefix)
+    if (status==200 && s3 && !bucketQuery)
     {
         if (curl_easy_header(request,"x-amz-version-id",0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
             header->amount!=1 || !cmeS3VersionValid(header->value) || (version && strcmp(header->value,version))) goto done;
@@ -891,8 +899,100 @@ done:
 #ifdef DEBUG
     curl_slist_free_all(connect);
 #endif
-    return(status==200 && s3 && !listPrefix && !*s3->returnedVersion ? 502 : (int)status);
+    return(status==200 && s3 && !bucketQuery && !*s3->returnedVersion ? 502 : (int)status);
 }
+
+#ifdef DEBUG
+#define CME_S3_XML_NS "http://s3.amazonaws.com/doc/2006-03-01/|"
+enum { cmeS3VersioningStatus=1, cmeS3VersioningMFA=2 };
+
+typedef struct
+{
+    int depth,field,seen;
+    char value[sizeof("Disabled")];
+    size_t length;
+} cmeS3VersioningResponse;
+
+static void XMLCALL cmeS3RejectDoctype(void *context, const XML_Char *name, const XML_Char *system,
+                                       const XML_Char *publicId, int internal)
+{
+    (void)name;
+    (void)system;
+    (void)publicId;
+    (void)internal;
+    XML_StopParser(context,XML_FALSE);
+}
+
+static void XMLCALL cmeS3VersioningStart(void *context, const XML_Char *name, const XML_Char **attributes)
+{
+    cmeS3VersioningResponse *reply=XML_GetUserData(context);
+    if (*attributes || ++reply->depth>2) goto invalid;
+    if (reply->depth==1 && !strcmp(name,CME_S3_XML_NS "VersioningConfiguration")) return;
+    if (reply->depth!=2) goto invalid;
+    if (!strcmp(name,CME_S3_XML_NS "Status")) reply->field=cmeS3VersioningStatus;
+    else if (!strcmp(name,CME_S3_XML_NS "MfaDelete") || !strcmp(name,CME_S3_XML_NS "MFADelete"))
+        reply->field=cmeS3VersioningMFA;
+    else goto invalid;
+    if (reply->seen&reply->field) goto invalid;
+    reply->seen|=reply->field;
+    reply->length=0;
+    reply->value[0]=0;
+    return;
+invalid:
+    XML_StopParser(context,XML_FALSE);
+}
+
+static void XMLCALL cmeS3VersioningText(void *context, const XML_Char *bytes, int length)
+{
+    cmeS3VersioningResponse *reply=XML_GetUserData(context);
+    int i;
+
+    if (reply->depth==2)
+    {
+        if ((size_t)length>=sizeof(reply->value)-reply->length) goto invalid;
+        memcpy(reply->value+reply->length,bytes,(size_t)length);
+        reply->length+=(size_t)length;
+        reply->value[reply->length]=0;
+        return;
+    }
+    for (i=0;i<length;i++)
+        if (!isspace((unsigned char)bytes[i])) goto invalid;
+    return;
+invalid:
+    XML_StopParser(context,XML_FALSE);
+}
+
+static void XMLCALL cmeS3VersioningEnd(void *context, const XML_Char *name)
+{
+    cmeS3VersioningResponse *reply=XML_GetUserData(context);
+
+    if (reply->depth--==2 && strcmp(reply->value,"Enabled") &&
+        (reply->field==cmeS3VersioningStatus || strcmp(reply->value,"Disabled"))) XML_StopParser(context,XML_FALSE);
+    (void)name;
+}
+
+static int cmeArchiveS3VersioningEnabled(const cmeHTTPSStorageScope *scope, long remainingMs)
+{
+    char bytes[4096];
+    cmeHTTPSStorageBuffer buffer={bytes,sizeof(bytes),0};
+    cmeS3VersioningResponse reply={0};
+    cmeS3Transfer request={.bucketVersioning=1};
+    XML_Parser parser;
+    int enabled;
+
+    if (scope->provider!=cmeArchiveS3) return(1);
+    if (cmeHTTPSStorageTransfer(scope,NULL,&buffer,remainingMs,NULL,0,NULL,&request)!=200 ||
+        !(parser=XML_ParserCreateNS(NULL,'|'))) return(0);
+    XML_SetUserData(parser,&reply);
+    XML_UseParserAsHandlerArg(parser);
+    XML_SetElementHandler(parser,cmeS3VersioningStart,cmeS3VersioningEnd);
+    XML_SetCharacterDataHandler(parser,cmeS3VersioningText);
+    XML_SetStartDoctypeDeclHandler(parser,cmeS3RejectDoctype);
+    enabled=XML_Parse(parser,bytes,(int)buffer.used,XML_TRUE)==XML_STATUS_OK && (reply.seen&cmeS3VersioningStatus);
+    XML_ParserFree(parser);
+    return(enabled);
+}
+#endif
 #endif
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
@@ -1285,11 +1385,20 @@ static int cmeArchiveStart(sqlite3 *db, const cmeArchiveWrite *write)
         if (state<0) return(404);
         if (state==cmeArchivePublished) return(409);
         if (state==cmeArchiveCancelled) return(204);
+#ifdef DEBUG
+        if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveWriteTimeoutMs)) return(503);
+#endif
         return(cmeArchiveChangeState(db,write,cmeArchiveCancelling,0) ? 503 : 0);
     }
     if (deleting && state>=0) return(state==cmeArchiveCancelled ? 204 : (state==cmeArchiveCancelling ? 0 : 409));
     if (state==cmeArchivePublished) return(write->action==cmeHTTPSArchiveCreate ? 201 : 200);
-    if (state==cmeArchivePending) return(0);
+    if (state==cmeArchivePending)
+    {
+#ifdef DEBUG
+        if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveWriteTimeoutMs)) return(503);
+#endif
+        return(0);
+    }
     if (state>=0) return(409);
 
     result=503;
@@ -1299,6 +1408,9 @@ static int cmeArchiveStart(sqlite3 *db, const cmeArchiveWrite *write)
         result=rows.count ? 409 : 404;
         goto done;
     }
+#ifdef DEBUG
+    if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveWriteTimeoutMs)) goto done;
+#endif
     if (sqlite3_prepare_v2(db,"INSERT OR IGNORE INTO archive_writes "
         "SELECT ?1,?2,?3,?4,?5,?6 WHERE (SELECT count(*) FROM archive_writes WHERE state IN (0,2))<32",
         -1,&statement,NULL)!=SQLITE_OK || cmeArchiveBindOperation(statement,write) ||
@@ -1580,7 +1692,8 @@ static int cmeArchiveFinish(sqlite3 *db, const cmeArchiveWrite *write)
         partsQuery="SELECT p.part,p.name,p.salt,p.mac,p.sealed,r.digest,r.tag,r.version "
                    "FROM archive_write_parts p LEFT JOIN archive_s3_upload_receipts r USING(slot,operation,part) "
                    "WHERE p.slot=?1 AND p.operation=?2 ORDER BY p.part";
-        if (cmeS3ScopeHash(write->scope,scopeHash) ||
+        if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline)) ||
+            cmeS3ScopeHash(write->scope,scopeHash) ||
             sqlite3_prepare_v2(db,"INSERT INTO archive_s3_published_parts (slot,operation,scope,name,version,digest,part) "
                                "VALUES(?1,?2,?3,?4,?5,?6,?7)",-1,&pins,NULL)!=SQLITE_OK ||
             cmeArchiveBindOperation(pins,write) || sqlite3_bind_text(pins,3,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK) goto done;
@@ -2103,8 +2216,11 @@ static int cmeArchiveS3Reserve(sqlite3 *db, const cmeArchiveWrite *write)
     int count=cmeArchiveS3PartCount(db,write),part,attempt,state,result;
     int64_t deadline=cmeHTTPSStorageClockMs();
 
-    if (!count || deadline<0 || sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) return(503);
+    if (!count || deadline<0) return(503);
     deadline+=cmeArchiveWriteTimeoutMs;
+    if (write->action==cmeHTTPSArchiveDelete &&
+        !cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline))) return(503);
+    if (sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) return(503);
     for (part=1;part<=count;part++)
     {
         for (attempt=0;attempt<3;attempt++)
@@ -2160,6 +2276,7 @@ static int cmeArchiveS3Cleanup(sqlite3 *db, const cmeArchiveWrite *write, int *l
     if (!count) return(503);
     if (write->action==cmeHTTPSArchiveDelete &&
         (cmeS3ArchiveLock(write->scope,1,lock) || cmeArchiveS3CheckRetiredParts(db,write,count))) return(503);
+    if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline))) return(503);
     // Preflight the complete reservation set before deleting any data.
     for (part=1;part<=count;part++)
         if (cmeArchiveS3ReservePart(db,write,part,deadline,cmeS3VerifyMarker)!=cmeS3Reserved) return(503);
