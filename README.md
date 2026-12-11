@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.11
+# Caume Data Security Engine (CaumeDSE) version 2.84.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1270,6 +1270,28 @@ GET and HEAD verify every registered part. A mismatched registration,
 unavailable token, or rejected origin request fails closed. Archive uploads
 and deletion return `405` for Azure scopes.
 [Azure Get Blob request and permissions](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
+
+###### Pin Azure reads to verified blob versions
+
+For a versioning-enabled Azure scope, set field seven to `azure-pinned`
+and field eight to the absolute path of a private receipt file. The receipt
+is tab-separated. Its first line contains `AZURE-RECEIPTS-1`, the
+organization, the storage ID, and the exact registered `azblob://` prefix.
+Each following line contains a sealed part filename, its exact Azure version
+ID, and the lowercase SHA-256 digest of the sealed bytes. Sort entries by
+filename using byte order and include one entry per registered part.
+
+Record the version IDs when provisioning the blobs. Verify each recorded
+version against the local sealed bytes before installing the receipt file.
+Use a service-owned `0600` file of at most 256 KiB in a service-owned
+`0700` directory. Install the complete receipt file atomically and restart
+the engine. Keep the receipt file and the corresponding blob versions with
+the archive's recovery records.
+
+GET and HEAD request the recorded `versionid` and require the response
+version header, sealed digest, and existing part MAC to match. A missing pin
+or unavailable version returns `503`, even when a current blob exists.
+[Azure Get Blob version selection](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
 
 ##### Read-only Google Cloud Storage archives
 

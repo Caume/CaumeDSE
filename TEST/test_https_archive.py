@@ -547,6 +547,91 @@ class HTTPSArchiveTests(unittest.TestCase):
         self.check_bearer_archive('gcs', 'gs://cdse-cold-bucket/protected/cold/', 'cdse-cold-bucket.storage.googleapis.com',
                                   '/protected/cold/', ('gs://other-bucket/protected/cold/',))
 
+    def test_azure_version_pinned_reads(self):
+        enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
+        address = 'azblob://cdsearchive/cold-blobs/protected/cold/'
+        hostname = 'cdsearchive.blob.core.windows.net'
+        version = '2026-12-11T12:15:30.1234567Z'
+        newer = '2026-12-11T12:16:30.1234567Z'
+        scope = ('EngineOrg', 'ArchiveStorage', address)
+        certificate, key = self.cloud_certificate(hostname)
+        token_file, manifest, receipt = (self.root / name for name in ('token', 'scopes.tsv', 'receipt.tsv'))
+        self.write_scopes(token_file, ('fixture.Azure.Token',))
+        self.write_scopes(manifest, (*scope, '', '', token_file, 'azure-pinned', receipt))
+        with self.engine() as port:
+            content, object_path, sealed = self.archive_document(port, STORAGE, self.local, address, PLAINTEXT)
+        name = object_path.rsplit('/', 1)[-1]
+        path = '/cold-blobs/protected/cold/' + name
+        pinned = path + '?versionid=' + quote(version, safe='')
+        digest = hashlib.sha256(sealed).hexdigest()
+        self.write_scopes(receipt, ('AZURE-RECEIPTS-1', *scope), (name, version, digest))
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            origin.authenticate = lambda request: (
+                request.headers.get('Host') == hostname and
+                request.headers.get('Authorization') == 'Bearer fixture.Azure.Token' and
+                request.headers.get('x-ms-version') == '2023-11-03' and
+                bool(request.headers.get('x-ms-date')) and 'x-amz-date' not in request.headers
+            )
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_AZURE_PORT=str(origin.server_port),
+                            CDSE_DEBUG_TEST_AZURE_CA=str(certificate))
+            correct = (200, sealed, {'x-ms-version-id': version})
+            origin.responses[path] = correct
+            origin.responses[pinned] = correct
+            with self.engine(**settings) as port:
+                if not enabled:
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                    self.assertEqual(origin.requests, [])
+                    return
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                origin.responses[path] = (200, b'replaced', {'x-ms-version-id': newer})
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(self.archive_write(port, content, 'create', '1' * 32, PLAINTEXT), 405)
+                self.assertEqual(self.request(port, 'DELETE', content, operation='2' * 32)[0], 405)
+                failures = (
+                    (200, sealed, {'x-ms-version-id': newer}),
+                    (200, sealed, {}),
+                    (200, sealed, {'x-ms-version-id': version, 'X-MS-Version-ID': version}),
+                    (200, b'wrong sealed bytes', {'x-ms-version-id': version}),
+                    (404, b'', {}),
+                )
+                for response in failures:
+                    origin.responses[pinned] = response
+                    status, _, body = self.request(port, 'GET', content)
+                    self.assertEqual(status, 503)
+                    self.assertNotIn(PLAINTEXT, body)
+                self.assertEqual(origin.requests, [pinned] * (3 + len(failures)))
+            origin.responses[pinned] = correct
+
+            # A valid version and intact ciphertext still require the provisioned digest.
+            self.write_scopes(receipt, ('AZURE-RECEIPTS-1', *scope), (name, version, '0' * 64))
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'HEAD', content)[0], 503)
+            self.assertEqual(origin.requests[-1], pinned)
+            changed = sealed[:-1] + bytes([sealed[-1] ^ 1])
+            self.write_scopes(receipt, ('AZURE-RECEIPTS-1', *scope),
+                              (name, version, hashlib.sha256(changed).hexdigest()))
+            origin.responses[pinned] = (200, changed, correct[2])
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+            origin.responses[pinned] = correct
+            start = len(origin.requests)
+            for header, parts in (
+                (('AZURE-RECEIPTS-1', scope[0], scope[1], address + 'other/'), ((name, version, digest),)),
+                (('AZURE-RECEIPTS-1', *scope), ((name, version),)),
+                (('AZURE-RECEIPTS-1', *scope), ((name + 'a', version, digest),)),
+            ):
+                self.write_scopes(receipt, header, *parts)
+                with self.engine(**settings) as port:
+                    self.assertEqual(self.request(port, 'GET', content)[0], 503)
+            self.assertEqual(origin.requests[start:], [])
+            self.write_scopes(receipt, ('AZURE-RECEIPTS-1', *scope), (name, version, digest))
+            with self.engine(**settings) as port:
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+            self.assertEqual(origin.requests[start:], [pinned])
+            self.assertEqual((origin.puts, origin.deletes), ([], []))
+
     def check_bearer_archive(self, provider, address, hostname, object_prefix, wrong_scopes):
         enabled = os.environ.get('CDSE_TEST_HTTPS_ARCHIVE', 'enabled') == 'enabled'
         certificate, key = self.cloud_certificate(hostname)
