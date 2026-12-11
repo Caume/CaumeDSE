@@ -60,7 +60,7 @@ Copyright 2010-2026 by Omar Alejandro Herrera Reyna
 typedef struct
 {
     const char *name,*version,*sealedDigest;
-} cmeS3Receipt;
+} cmeArchiveReceipt;
 
 struct cmeHTTPSStorageScope
 {
@@ -70,12 +70,12 @@ struct cmeHTTPSStorageScope
     cmeArchiveProvider provider;
     int managedS3;
     char *receiptBody;
-    cmeS3Receipt *receipts;
+    cmeArchiveReceipt *receipts;
     size_t receiptCount;
 };
 
 enum { cmeHTTPSStorageMaxScopes=64, cmeHTTPSStorageMaxConfigBytes=128*1024,
-       cmeS3MaxReceiptBytes=256*1024, cmeS3MaxReceipts=4096, cmeS3MaxVersionBytes=1024 };
+       cmeArchiveMaxReceiptBytes=256*1024, cmeArchiveMaxReceipts=4096, cmeArchiveMaxVersionBytes=1024 };
 static cmeHTTPSStorageScope cmeHTTPSStorageScopes[cmeHTTPSStorageMaxScopes];
 static size_t cmeHTTPSStorageScopeCount;
 static pthread_once_t cmeHTTPSStorageOnce=PTHREAD_ONCE_INIT;
@@ -92,19 +92,19 @@ static void cmeS3FormatSHA256(const unsigned char *bytes, char *hex)
     hex[64]=0;
 }
 
-static int cmeS3VersionValid(const char *version)
+static int cmeArchiveVersionValid(const char *version)
 {
     size_t length=strlen(version),i;
-    if (!length || length>cmeS3MaxVersionBytes || !strcmp(version,"null")) return(0);
+    if (!length || length>cmeArchiveMaxVersionBytes || !strcmp(version,"null")) return(0);
     for (i=0;i<length;i++) if ((unsigned char)version[i]<33 || (unsigned char)version[i]>126) return(0);
     return(1);
 }
 
-static int cmeS3ParseReceipts(cmeHTTPSStorageScope *scope, char *body,
-                              const char *const *expected, size_t fields, int catalog)
+static int cmeArchiveParseReceipts(cmeHTTPSStorageScope *scope, char *body,
+                                  const char *const *expected, size_t fields, int requireDigest)
 {
     char *cursor=body,*line,*field,*name,*version,*digest;
-    cmeS3Receipt *receipts=NULL;
+    cmeArchiveReceipt *receipts=NULL;
     size_t i,count=0;
 
     line=strsep(&cursor,"\n");
@@ -113,17 +113,17 @@ static int cmeS3ParseReceipts(cmeHTTPSStorageScope *scope, char *body,
         field=strsep(&line,"\t");
         if (!field || strcmp(field,expected[i])) goto invalid;
     }
-    if (line || !cursor || !(receipts=calloc(cmeS3MaxReceipts,sizeof(*receipts)))) goto invalid;
+    if (line || !cursor || !(receipts=calloc(cmeArchiveMaxReceipts,sizeof(*receipts)))) goto invalid;
     while (cursor && *cursor)
     {
         line=strsep(&cursor,"\n");
         name=strsep(&line,"\t");
-        version=catalog ? strsep(&line,"\t") : line;
-        digest=catalog ? line : NULL;
-        if (count==cmeS3MaxReceipts || !cmeHTTPSStoragePartNameValid(name) || !version || !cmeS3VersionValid(version) ||
-            (catalog && (!digest || strlen(digest)!=64 || strspn(digest,"0123456789abcdef")!=64)) ||
+        version=requireDigest ? strsep(&line,"\t") : line;
+        digest=requireDigest ? line : NULL;
+        if (count==cmeArchiveMaxReceipts || !cmeHTTPSStoragePartNameValid(name) || !version || !cmeArchiveVersionValid(version) ||
+            (requireDigest && (!digest || strlen(digest)!=64 || strspn(digest,"0123456789abcdef")!=64)) ||
             (count && strcmp(receipts[count-1].name,name)>=0)) goto invalid;
-        receipts[count++]=(cmeS3Receipt){name,version,digest};
+        receipts[count++]=(cmeArchiveReceipt){name,version,digest};
     }
     if (!count) goto invalid;
     scope->receiptBody=body;
@@ -136,12 +136,15 @@ invalid:
     return(1);
 }
 
-static int cmeS3LoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
+static int cmeArchiveLoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
 {
-    const char *expected[]={"S3-RECEIPTS-1",scope->organization,scope->storage,scope->base,scope->s3Region,scope->s3Owner};
+    const char *s3[]={"S3-RECEIPTS-1",scope->organization,scope->storage,scope->base,scope->s3Region,scope->s3Owner};
+    const char *azure[]={"AZURE-RECEIPTS-1",scope->organization,scope->storage,scope->base};
     char *body=NULL;
-    if (cmeOfflineReadPrivate(path,cmeS3MaxReceiptBytes,&body,NULL,cmeOfflineTextFile)) return(1);
-    return(cmeS3ParseReceipts(scope,body,expected,sizeof(expected)/sizeof(expected[0]),0));
+    if (cmeOfflineReadPrivate(path,cmeArchiveMaxReceiptBytes,&body,NULL,cmeOfflineTextFile)) return(1);
+    if (scope->provider==cmeArchiveAzure)
+        return(cmeArchiveParseReceipts(scope,body,azure,sizeof(azure)/sizeof(azure[0]),1));
+    return(cmeArchiveParseReceipts(scope,body,s3,sizeof(s3)/sizeof(s3[0]),0));
 }
 
 static int cmeS3ScopeHash(const cmeHTTPSStorageScope *scope, char *hash)
@@ -182,12 +185,12 @@ static int cmeS3LoadCatalogReceipts(cmeHTTPSStorageScope *scope, const char *ope
         sqlite3_column_type(query,0)!=SQLITE_BLOB) goto done;
     stored=sqlite3_column_blob(query,0);
     length=sqlite3_column_bytes(query,0);
-    if (!stored || length<1 || length>cmeS3MaxReceiptBytes || memchr(stored,0,(size_t)length) ||
+    if (!stored || length<1 || length>cmeArchiveMaxReceiptBytes || memchr(stored,0,(size_t)length) ||
         !(body=malloc((size_t)length+1))) goto done;
     memcpy(body,stored,(size_t)length);
     body[length]=0;
     if (sqlite3_step(query)!=SQLITE_DONE) goto done;
-    result=cmeS3ParseReceipts(scope,body,expected,sizeof(expected)/sizeof(expected[0]),1);
+    result=cmeArchiveParseReceipts(scope,body,expected,sizeof(expected)/sizeof(expected[0]),1);
     body=NULL; /* The parser owns the buffer on both outcomes. */
 done:
     free(body);
@@ -305,11 +308,16 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
                 .s3Region=fields[3],.s3Owner=fields[4],.cloudCredentials=fields[5],.provider=cmeArchiveS3,.managedS3=managedS3};
         }
-        else if (line && (!strcmp(line,"azure") || !strcmp(line,"gcs")))
+        else if (line && (!strcmp(line,"azure") || !strncmp(line,"azure-pinned\t",13) || !strcmp(line,"gcs")))
         {
             if (*fields[3] || *fields[4]) goto invalid;
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
-                .cloudCredentials=fields[5],.provider=!strcmp(line,"azure") ? cmeArchiveAzure : cmeArchiveGCS};
+                .cloudCredentials=fields[5],.provider=!strcmp(line,"gcs") ? cmeArchiveGCS : cmeArchiveAzure};
+            if (!strncmp(line,"azure-pinned\t",13))
+            {
+                receiptPath=line+13;
+                if (*receiptPath!='/' || strchr(receiptPath,'\t')) goto invalid;
+            }
         }
         else
         {
@@ -325,7 +333,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
         if (!cmeHTTPSStorageScopeValid(&scopes[count])) goto invalid;
         for (i=0;i<count;i++)
             if (!strcmp(scopes[i].organization,fields[0]) && !strcmp(scopes[i].storage,fields[1])) goto invalid;
-        if (receiptPath && cmeS3LoadReceipts(&scopes[count],receiptPath)) goto invalid;
+        if (receiptPath && cmeArchiveLoadReceipts(&scopes[count],receiptPath)) goto invalid;
         if (catalogOperation && cmeS3LoadCatalogReceipts(&scopes[count],catalogOperation)) goto invalid;
         count++;
     }
@@ -607,15 +615,15 @@ static int cmeS3ETagValid(const char *value)
 typedef struct
 {
     const char *version,*digest,*tag;
-    char returnedVersion[cmeS3MaxVersionBytes+1];
+    char returnedVersion[cmeArchiveMaxVersionBytes+1];
     int reservation;
     char returnedTag[65],returnedETag[cmeS3MaxETagBytes+1];
     int deleteVersion,checkAbsence,versionAbsent,bucketVersioning;
     const char *listPrefix,*listKeyMarker,*listVersionMarker;
-} cmeS3Transfer;
+} cmeArchiveTransfer;
 
 static int cmeS3StorageAuthorize(CURL *request, const cmeHTTPSStorageScope *scope, struct curl_slist **headers,
-                                 const char *pinnedUrl, const cmeS3Transfer *transfer)
+                                 const char *pinnedUrl, const cmeArchiveTransfer *transfer)
 {
     enum { maxCredentials=16384 };
     static const char tokenPrefix[]="x-amz-security-token: ";
@@ -745,9 +753,9 @@ static int cmeS3MissingVersion(const cmeHTTPSStorageBuffer *buffer)
 
 static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char *name, cmeHTTPSStorageBuffer *buffer,
                                    long remainingMs, const char *upload, int uploadLength, const char *condition,
-                                   cmeS3Transfer *s3)
+                                   cmeArchiveTransfer *s3)
 {
-    char url[2304+6*cmeS3MaxVersionBytes],*escaped=NULL,*escapedKey=NULL;
+    char url[2304+6*cmeArchiveMaxVersionBytes],*escaped=NULL,*escapedKey=NULL;
     CURL *request=NULL;
     struct curl_slist *headers=NULL,*next;
     struct curl_header *header;
@@ -776,7 +784,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
 #ifdef DEBUG
         if (!cmeS3DebugScopeAllowed(scope) || (!bucketVersioning && !scope->managedS3) ||
             !scope->cloudCredentials || condition || upload ||
-            (deleteVersion && (!version || !cmeS3VersionValid(version)))) return(0);
+            (deleteVersion && (!version || !cmeArchiveVersionValid(version)))) return(0);
 #else
         return(0);
 #endif
@@ -820,7 +828,8 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (version)
     {
         if (!(escaped=curl_easy_escape(request,version,0))) goto done;
-        int written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,"?versionId=%s",escaped);
+        int written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,"?%s=%s",
+                             scope->provider==cmeArchiveAzure ? "versionid" : "versionId",escaped);
         if (written<0 || (size_t)written>=sizeof(url)-(size_t)urlLength) goto done;
     }
     else if (bucketVersioning)
@@ -897,8 +906,9 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         cmeS3MissingVersion(buffer)) s3->versionAbsent=1;
     if (status==200 && s3 && !bucketQuery)
     {
-        if (curl_easy_header(request,"x-amz-version-id",0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
-            header->amount!=1 || !cmeS3VersionValid(header->value) || (version && strcmp(header->value,version))) goto done;
+        const char *versionHeader=scope->provider==cmeArchiveAzure ? "x-ms-version-id" : "x-amz-version-id";
+        if (curl_easy_header(request,versionHeader,0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
+            header->amount!=1 || !cmeArchiveVersionValid(header->value) || (version && strcmp(header->value,version))) goto done;
         strcpy(s3->returnedVersion,header->value);
         if (s3->tag && !upload &&
             (curl_easy_header(request,"x-amz-meta-cdse-upload",0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
@@ -1000,7 +1010,7 @@ static int cmeArchiveS3VersioningEnabled(const cmeHTTPSStorageScope *scope, long
     char bytes[4096];
     cmeHTTPSStorageBuffer buffer={bytes,sizeof(bytes),0};
     cmeS3VersioningResponse reply={0};
-    cmeS3Transfer request={.bucketVersioning=1};
+    cmeArchiveTransfer request={.bucketVersioning=1};
     XML_Parser parser;
     int enabled;
 
@@ -1020,7 +1030,7 @@ static int cmeArchiveS3VersioningEnabled(const cmeHTTPSStorageScope *scope, long
 #endif
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
-static const cmeS3Receipt *cmeS3FindReceipt(const cmeHTTPSStorageScope *scope, const char *name)
+static const cmeArchiveReceipt *cmeArchiveFindReceipt(const cmeHTTPSStorageScope *scope, const char *name)
 {
     size_t first=0,end=scope->receiptCount;
     while (first<end)
@@ -1077,9 +1087,9 @@ static int cmeS3LoadPublishedPart(const cmeHTTPSStorageScope *scope, const char 
         sqlite3_bind_text(query,1,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK ||
         sqlite3_bind_text(query,2,name,-1,SQLITE_STATIC)!=SQLITE_OK ||
         sqlite3_step(query)!=SQLITE_ROW) goto done;
-    storedVersion=cmeS3CatalogText(query,0,cmeS3MaxVersionBytes);
+    storedVersion=cmeS3CatalogText(query,0,cmeArchiveMaxVersionBytes);
     storedDigest=cmeS3CatalogText(query,1,64);
-    if (!storedVersion || !cmeS3VersionValid(storedVersion) || !storedDigest ||
+    if (!storedVersion || !cmeArchiveVersionValid(storedVersion) || !storedDigest ||
         strspn(storedDigest,"0123456789abcdef")!=64) goto done;
     strcpy(version,storedVersion);
     strcpy(digest,storedDigest);
@@ -1098,17 +1108,17 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
     *length=0;
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
     cmeHTTPSStorageBuffer buffer={bytes,capacity,0};
-    const cmeS3Receipt *receipt=NULL;
+    const cmeArchiveReceipt *receipt=NULL;
     unsigned char digest[32];
     unsigned int digestLength;
     char hex[65];
-    cmeS3Transfer s3={0};
+    cmeArchiveTransfer s3={0};
 #ifdef DEBUG
-    char managedVersion[cmeS3MaxVersionBytes+1],managedDigest[65];
-    cmeS3Receipt managedReceipt={name,managedVersion,managedDigest};
+    char managedVersion[cmeArchiveMaxVersionBytes+1],managedDigest[65];
+    cmeArchiveReceipt managedReceipt={name,managedVersion,managedDigest};
 #endif
     if (!scope || !capacity || capacity>INT_MAX || !cmeHTTPSStoragePartNameValid(name)) return(1);
-    if (scope->receipts && !(receipt=cmeS3FindReceipt(scope,name))) return(1);
+    if (scope->receipts && !(receipt=cmeArchiveFindReceipt(scope,name))) return(1);
 #ifdef DEBUG
     if (scope->managedS3)
     {
@@ -1507,7 +1517,7 @@ static int cmeArchiveS3StageDeletePart(sqlite3 *db, const cmeArchiveWrite *write
     cmeArchiveWrite source=*write;
     const char *version,*digest,*tag;
     char calculatedDigest[65],*calculatedTag=NULL;
-    cmeS3Transfer read={.reservation=1};
+    cmeArchiveTransfer read={.reservation=1};
     int result=1;
 
     if (sqlite3_prepare_v2(db,"SELECT p.operation,p.version,p.digest,u.tag "
@@ -1524,12 +1534,12 @@ static int cmeArchiveS3StageDeletePart(sqlite3 *db, const cmeArchiveWrite *write
         sqlite3_bind_int(pin,6,cmeArchivePublished)!=SQLITE_OK ||
         sqlite3_bind_int(pin,7,count)!=SQLITE_OK || sqlite3_step(pin)!=SQLITE_ROW) goto done;
     source.operation=cmeS3CatalogText(pin,0,32);
-    version=cmeS3CatalogText(pin,1,cmeS3MaxVersionBytes);
+    version=cmeS3CatalogText(pin,1,cmeArchiveMaxVersionBytes);
     digest=cmeS3CatalogText(pin,2,64);
     tag=cmeS3CatalogText(pin,3,64);
     if (!source.operation || strspn(source.operation,"0123456789abcdef")!=32 ||
         (*sourceOperation && strcmp(sourceOperation,source.operation)) ||
-        !version || !cmeS3VersionValid(version) || !digest || strlen(digest)!=64 || !tag || strlen(tag)!=64) goto done;
+        !version || !cmeArchiveVersionValid(version) || !digest || strlen(digest)!=64 || !tag || strlen(tag)!=64) goto done;
     read.version=version;
     read.tag=tag;
     if (cmeHTTPSStorageTransfer(write->scope,name,buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read)!=200 ||
@@ -1654,13 +1664,13 @@ static int cmeArchiveS3PublishPart(sqlite3_stmt *query, sqlite3_stmt *insert, co
                                   const char *name, const char *sealed, int length, int64_t deadline)
 {
     const char *digest=cmeS3CatalogText(query,5,64),*tag=cmeS3CatalogText(query,6,64);
-    const char *version=cmeS3CatalogText(query,7,cmeS3MaxVersionBytes);
+    const char *version=cmeS3CatalogText(query,7,cmeArchiveMaxVersionBytes);
     char expectedDigest[65],*expectedTag=NULL,response[cmeHTTPSArchiveMaxPartBytes];
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
-    cmeS3Transfer confirm={.version=version,.tag=tag};
+    cmeArchiveTransfer confirm={.version=version,.tag=tag};
     int result=1;
 
-    if (!digest || strlen(digest)!=64 || !tag || strlen(tag)!=64 || !version || !cmeS3VersionValid(version) ||
+    if (!digest || strlen(digest)!=64 || !tag || strlen(tag)!=64 || !version || !cmeArchiveVersionValid(version) ||
         cmeArchiveS3Proof(write,name,sealed,length,expectedDigest,&expectedTag) || !expectedTag ||
         CRYPTO_memcmp(digest,expectedDigest,64) || CRYPTO_memcmp(tag,expectedTag,64) ||
         cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&confirm)!=200 ||
@@ -1792,7 +1802,7 @@ static int cmeArchiveS3ConfirmPart(sqlite3 *db, const cmeArchiveWrite *write, in
     const char *name,*sealed,*digest,*tag,*version;
     char *expectedTag=NULL,expectedDigest[65],response[cmeHTTPSArchiveMaxPartBytes];
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
-    cmeS3Transfer upload={0},confirm={0};
+    cmeArchiveTransfer upload={0},confirm={0};
     int length,status,result=1;
 
     if (sqlite3_prepare_v2(db,"SELECT p.name,p.sealed,r.digest,r.tag,r.version FROM archive_write_parts p "
@@ -1812,7 +1822,7 @@ static int cmeArchiveS3ConfirmPart(sqlite3 *db, const cmeArchiveWrite *write, in
         CRYPTO_memcmp(digest,expectedDigest,64) || CRYPTO_memcmp(tag,expectedTag,64)) goto done;
     if (version)
     {
-        result=!cmeS3VersionValid(version);
+        result=!cmeArchiveVersionValid(version);
         goto done;
     }
     upload.digest=digest;
@@ -1882,7 +1892,7 @@ static int cmeArchiveS3RememberReservation(sqlite3 *db, const cmeArchiveWrite *w
     return(result);
 }
 
-static int cmeArchiveS3MarkerMatches(const cmeS3Transfer *remote, const cmeHTTPSStorageBuffer *buffer,
+static int cmeArchiveS3MarkerMatches(const cmeArchiveTransfer *remote, const cmeHTTPSStorageBuffer *buffer,
                                      const char *marker, size_t length, const char *tag)
 {
     return(buffer->used==length && !strcmp(remote->returnedTag,tag) && !CRYPTO_memcmp(buffer->bytes,marker,length));
@@ -1891,12 +1901,12 @@ static int cmeArchiveS3MarkerMatches(const cmeS3Transfer *remote, const cmeHTTPS
 enum { cmeS3ListMaxPages=8, cmeS3ListMaxBody=128*1024 };
 typedef struct
 {
-    char key[cmeS3MaxVersionBytes+1],version[cmeS3MaxVersionBytes+1];
+    char key[cmeArchiveMaxVersionBytes+1],version[cmeArchiveMaxVersionBytes+1];
 } cmeS3ListCursor;
 
 typedef struct
 {
-    char value[cmeS3MaxVersionBytes+1];
+    char value[cmeArchiveMaxVersionBytes+1];
     int seen;
 } cmeS3ListField;
 
@@ -1915,7 +1925,7 @@ typedef struct
 
 static int cmeS3ListVersionValid(const char *version)
 {
-    return(!strcmp(version,"null") || cmeS3VersionValid(version));
+    return(!strcmp(version,"null") || cmeArchiveVersionValid(version));
 }
 
 static void XMLCALL cmeS3ListStart(void *context, const XML_Char *name, const XML_Char **attributes)
@@ -2050,9 +2060,9 @@ static int cmeArchiveS3ListedAbsent(const cmeArchiveWrite *write, const char *na
 {
     const char *bucket=write->scope->base+5,*prefix=strchr(bucket,'/');
     cmeS3ListCursor cursors[cmeS3ListMaxPages+1]={0};
-    char key[cmeS3MaxVersionBytes+1],*response=malloc(cmeS3ListMaxBody);
+    char key[cmeArchiveMaxVersionBytes+1],*response=malloc(cmeS3ListMaxBody);
     cmeHTTPSStorageBuffer body={response,cmeS3ListMaxBody,0};
-    cmeS3Transfer list={.listPrefix=key};
+    cmeArchiveTransfer list={.listPrefix=key};
     int page,i,absent=0;
     int length=snprintf(key,sizeof(key),"%s%s",prefix+1,name);
 
@@ -2083,8 +2093,8 @@ static int cmeArchiveS3RemoveVersion(const cmeArchiveWrite *write, const char *n
 {
     char response[cmeHTTPSArchiveMaxPartBytes];
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
-    cmeS3Transfer read={.version=version,.reservation=1,.checkAbsence=1};
-    cmeS3Transfer remove={.version=version,.deleteVersion=1};
+    cmeArchiveTransfer read={.version=version,.reservation=1,.checkAbsence=1};
+    cmeArchiveTransfer remove={.version=version,.deleteVersion=1};
     int status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read);
 
     if (status==200)
@@ -2116,7 +2126,7 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
     cmeArchiveWrite source=*write;
     sqlite3_stmt *query=NULL;
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
-    cmeS3Transfer remote={.reservation=1},put={.reservation=1};
+    cmeArchiveTransfer remote={.reservation=1},put={.reservation=1};
     int length,markerLength,status,result=cmeS3ReservationFailed,deleting=write->action==cmeHTTPSArchiveDelete;
 
     if (deleting)
@@ -2133,10 +2143,10 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
     name=cmeS3CatalogText(query,0,64);
     sealed=sqlite3_column_blob(query,1);
     length=sqlite3_column_bytes(query,1);
-    uploadVersion=cmeS3CatalogText(query,2,cmeS3MaxVersionBytes);
-    dataVersion=cmeS3CatalogText(query,3,cmeS3MaxVersionBytes);
+    uploadVersion=cmeS3CatalogText(query,2,cmeArchiveMaxVersionBytes);
+    dataVersion=cmeS3CatalogText(query,3,cmeArchiveMaxVersionBytes);
     dataETag=cmeS3CatalogText(query,4,cmeS3MaxETagBytes);
-    markerVersion=cmeS3CatalogText(query,5,cmeS3MaxVersionBytes);
+    markerVersion=cmeS3CatalogText(query,5,cmeArchiveMaxVersionBytes);
     storedDigest=cmeS3CatalogText(query,6,64);
     storedTag=cmeS3CatalogText(query,7,64);
     if (deleting)
@@ -2150,10 +2160,10 @@ static int cmeArchiveS3ReservePart(sqlite3 *db, const cmeArchiveWrite *write, in
         if (!values[column-2] && sqlite3_column_type(query,column)!=SQLITE_NULL) goto done;
     }
     if (!cmeHTTPSStoragePartNameValid(name) || strlen(name)!=64 || !sealed || length<1 ||
-        length>cmeHTTPSArchiveMaxPartBytes || (uploadVersion && !cmeS3VersionValid(uploadVersion)) ||
-        (dataVersion && (!cmeS3VersionValid(dataVersion) || (uploadVersion && strcmp(uploadVersion,dataVersion)))) ||
+        length>cmeHTTPSArchiveMaxPartBytes || (uploadVersion && !cmeArchiveVersionValid(uploadVersion)) ||
+        (dataVersion && (!cmeArchiveVersionValid(dataVersion) || (uploadVersion && strcmp(uploadVersion,dataVersion)))) ||
         (dataVersion!=NULL)!=(dataETag!=NULL) || (dataETag && !cmeS3ETagValid(dataETag)) ||
-        (markerVersion && (!cmeS3VersionValid(markerVersion) || (dataVersion && !strcmp(markerVersion,dataVersion)))) ||
+        (markerVersion && (!cmeArchiveVersionValid(markerVersion) || (dataVersion && !strcmp(markerVersion,dataVersion)))) ||
         cmeArchiveS3Proof(&source,name,sealed,length,digest,&dataTag) || !dataTag ||
         !storedDigest || !storedTag || strcmp(storedDigest,digest) || strcmp(storedTag,dataTag)) goto done;
     if (deleting && cmeStrConstrAppend(&markerContext,"%s%s%zu:%s%s",write->operation,dataTag,
