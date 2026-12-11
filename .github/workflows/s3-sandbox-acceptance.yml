@@ -1,0 +1,77 @@
+name: S3 Sandbox Write Acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s3-sandbox-write-acceptance
+  cancel-in-progress: false
+
+jobs:
+  write-acceptance:
+    if: github.repository == 'Caume/CaumeDSE' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: aws-s3-sandbox
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CDSE_TEST_S3_BUCKET: ${{ vars.CDSE_TEST_S3_BUCKET }}
+      CDSE_TEST_S3_REGION: ${{ vars.CDSE_TEST_S3_REGION }}
+      CDSE_TEST_S3_OWNER: ${{ vars.CDSE_TEST_S3_OWNER }}
+      CDSE_TEST_S3_WRITE_ROLE_ARN: ${{ vars.CDSE_TEST_S3_WRITE_ROLE_ARN }}
+      CDSE_TEST_S3_PROVISION_ROLE_ARN: ${{ vars.CDSE_TEST_S3_PROVISION_ROLE_ARN }}
+    steps:
+      - name: Validate sandbox configuration
+        run: |
+          set -eu
+          for variable in CDSE_TEST_S3_BUCKET CDSE_TEST_S3_REGION CDSE_TEST_S3_OWNER \
+            CDSE_TEST_S3_WRITE_ROLE_ARN CDSE_TEST_S3_PROVISION_ROLE_ARN; do
+            if [[ -z "${!variable}" ]]; then
+              printf 'Missing sandbox environment variable %s\n' "$variable" >&2
+              exit 1
+            fi
+          done
+          if ! [[ "$(aws --version)" == aws-cli/2.* ]]; then
+            printf 'The runner must provide AWS CLI v2\n' >&2
+            exit 1
+          fi
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake build-essential ca-certificates gawk \
+            libcrypt-dev libcurl4-openssl-dev libexpat1-dev libgnutls28-dev libmicrohttpd-dev \
+            libnsl-dev libperl-dev libsqlite3-dev libssl-dev libtool openssl perl pkg-config python3
+
+      - name: Build the HTTPS-enabled DEBUG engine
+        run: |
+          autoreconf -fi
+          ./configure --enable-DEBUG --enable-TESTDATABASE --enable-HTTPS-STORAGE
+          make -j2 CaumeDSE-debug-tests reprotect-fixture
+
+      - name: Obtain sandbox provisioning credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.CDSE_TEST_S3_PROVISION_ROLE_ARN }}
+          aws-region: ${{ vars.CDSE_TEST_S3_REGION }}
+          allowed-account-ids: ${{ vars.CDSE_TEST_S3_OWNER }}
+          role-session-name: caumedse-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 1800
+          unset-current-credentials: true
+          mask-aws-account-id: true
+
+      - name: Run native write acceptance
+        env:
+          CDSE_TEST_S3_WRITE_SANDBOX: "1"
+        run: python3 TEST/test_https_archive.py -v HTTPSArchiveTests.test_s3_aws_write_sandbox

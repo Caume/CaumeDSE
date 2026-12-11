@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.10
+# Caume Data Security Engine (CaumeDSE) version 2.83.11
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1018,6 +1018,25 @@ engine cleanup. Test teardown removes the remaining exact versions from
 the run prefix, including reservation markers.
 [S3 version listing permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
 
+To run the same write test through GitHub Actions, configure the
+`aws-s3-sandbox` environment with deployment access limited to `master`
+and protection rules appropriate for the sandbox. Set environment
+variables `CDSE_TEST_S3_BUCKET`, `CDSE_TEST_S3_REGION`,
+`CDSE_TEST_S3_OWNER`, `CDSE_TEST_S3_WRITE_ROLE_ARN`, and
+`CDSE_TEST_S3_PROVISION_ROLE_ARN`. The provisioning role must belong to
+the sandbox account and trust GitHub OIDC with audience `sts.amazonaws.com`
+and the exact repository and environment subject. For CaumeDSE's legacy
+subject format, use `repo:Caume/CaumeDSE:environment:aws-s3-sandbox`.
+For immutable subject claims, use the corresponding owner and repository
+IDs. Give the provisioning role the sandbox permissions listed above and
+configure the write role to trust it.
+
+Dispatch **S3 Sandbox Write Acceptance** on `master`. The workflow builds
+the DEBUG engine, obtains short-lived provisioning credentials through
+OIDC, then runs the opt-in native S3 write test. The test logs the random
+run prefix for inspection if workflow interruption prevents teardown.
+[GitHub Actions OIDC in AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
+
 ###### S3 write and recovery contract for #161
 
 The DEBUG loopback fixture exercises engine-managed upload receipts. The
@@ -1287,6 +1306,60 @@ Stage the sealed parts with a provisioning identity and preserve their
 filenames. After cutover, GET and HEAD verify all registered parts over
 TLS. A mismatched registration, rejected token or corrupt part causes
 the request to fail. Archive uploads and deletion return `405` for GCS scopes.
+
+##### Planned Azure Blob and Google Cloud Storage write contracts for #161
+
+The first write profiles will cover RAW archives in dedicated containers or
+buckets with exclusive writer access to the configured prefix. Keep the
+existing organization, storage, endpoint, and prefix binding. Limit short-lived
+writer and recovery identities to the provider permissions and resources used
+by their operations. Allow writes only after confirming versioning, compatible
+retention settings, and exclusive access. Keep the scope closed to mutations
+if those settings change or the ledger is restored from an older backup until
+reconciliation confirms the current state.
+
+| Operation | Azure Blob Storage | Google Cloud Storage |
+|---|---|---|
+| Supported bucket or account | Use a versioning-enabled account and block blobs. Exclude hierarchical namespace accounts from this profile. | Use a dedicated bucket with Object Versioning. Check its soft-delete and retention configuration as part of admission. |
+| Create a sealed part | Send `Put Blob` with `x-ms-blob-type: BlockBlob` and `If-None-Match: *`. Persist the returned `x-ms-version-id` and ETag. | Use the JSON API with `ifGenerationMatch=0` on object insertion. Persist the returned generation and metageneration as decimal strings. |
+| Verify and read a part | Use `versionid` on GET. Verify the returned identity, ownership metadata, sealed digest, and part MAC. | Use `generation` on the JSON media GET. Confirm ownership metadata for that same generation and use the recorded metageneration when checking metadata. Verify the sealed digest and part MAC. |
+| Reserve a retired key | Write an authenticated marker with `If-None-Match: *` if the current blob is absent. For verified owned data, require `If-Match` with the recorded current ETag. Persist the marker's version ID and confirm it is current. | Write an authenticated marker with `ifGenerationMatch=0` if no live object exists. For verified owned data, use both `ifGenerationMatch` and `ifMetagenerationMatch`. Persist the marker's generation and confirm it is current. |
+| Remove retired data | Specify the exact `versionid` in DELETE. Preserve the current marker, other versions, and snapshots. | Specify the exact `generation` and matching `ifGenerationMatch` in DELETE. Preserve the current marker and all other generations. |
+
+[Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
+[Azure blob versioning](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview)
+[Azure Delete Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-blob)
+[Cloud Storage request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
+[Cloud Storage object insertion](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/insert)
+[Cloud Storage object deletion](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete)
+
+Commit the operation, expected catalog revision, part names, sealed bytes,
+digests, and ownership tags before the first upload. After a timeout or
+precondition conflict, inspect the current object and then verify the exact
+version or generation before adopting it. Keep the operation pending if the
+provider reports a foreign object or the evidence is ambiguous. Publish the
+complete verified receipt set with the catalog registration in one transaction.
+Keep superseded versions available for readers that already hold pins. Legacy
+registrations need verified pins before participating in write cleanup.
+
+For deletion of a published document, first verify exclusive catalog references
+and commit the cleanup inventory in the transaction that hides the document.
+Confirm all reservation markers and wait for in-flight readers before removing
+any recorded data. Reconcile a lost DELETE response through an authenticated
+exact-version read or a complete, bounded listing for the exact key. Denied,
+ambiguous, and incomplete checks leave cleanup pending. The first cleanup
+profiles require sandbox policies that let the engine verify removal of the
+recorded data. Soft-deleted or policy-retained data is a separate state and
+cannot satisfy a claim of physical removal. Keep the reservation and historical
+receipts after completion.
+[Cloud Storage soft delete](https://docs.cloud.google.com/storage/docs/soft-delete)
+
+Before enabling either provider, verify lost upload and DELETE responses,
+restart between durable receipts, wrong-account or wrong-prefix refusal,
+stale conditional requests, and partial progress. Confirm pinned reads and
+replacement during an in-flight read, marker survival after cleanup, and
+preservation of unrelated versions. Run these cases against a loopback TLS
+fixture and each provider's isolated sandbox.
 
 ##### RAW archive writes
 
