@@ -325,17 +325,16 @@ class HTTPSArchiveTests(unittest.TestCase):
         return self.request(port, 'POST', path, {'archiveAction': action}, file=file,
                             operation=operation, timeout=timeout)[0]
 
-    @unittest.skipUnless(os.environ.get('CDSE_TEST_S3_SANDBOX') == '1', 'AWS sandbox acceptance is opt-in')
-    def test_s3_aws_sandbox(self):
+    def s3_sandbox(self, role_variable):
         bucket = os.environ.get('CDSE_TEST_S3_BUCKET', '')
         region = os.environ.get('CDSE_TEST_S3_REGION', '')
         owner = os.environ.get('CDSE_TEST_S3_OWNER', '')
-        role = os.environ.get('CDSE_TEST_S3_READ_ROLE_ARN', '')
+        role = os.environ.get(role_variable, '')
         self.assertTrue(re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', bucket), 'invalid S3 sandbox bucket')
         self.assertTrue(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,30}[a-z0-9]', region), 'invalid S3 sandbox region')
         self.assertTrue(re.fullmatch(r'[0-9]{12}', owner), 'invalid S3 sandbox account')
         self.assertTrue(re.fullmatch(rf'arn:aws:iam::{owner}:role/[A-Za-z0-9_+=,.@/-]+', role),
-                        'expected a read role in the sandbox account')
+                        'expected a role in the sandbox account')
         self.assertNotEqual(os.environ.get('CDSE_TEST_HTTPS_ARCHIVE'), 'disabled', 'an enabled build is required')
         aws = shutil.which('aws')
         self.assertIsNotNone(aws, 'AWS CLI v2 is required')
@@ -354,6 +353,11 @@ class HTTPSArchiveTests(unittest.TestCase):
 
         self.assertEqual(aws_json('s3api', 'get-bucket-versioning', *bucket_args).get('Status'), 'Enabled',
                          'use a versioned sandbox bucket so cleanup can delete only the test versions')
+        return bucket, region, owner, role, bucket_args, aws_json
+
+    @unittest.skipUnless(os.environ.get('CDSE_TEST_S3_SANDBOX') == '1', 'AWS sandbox acceptance is opt-in')
+    def test_s3_aws_sandbox(self):
+        bucket, region, owner, role, bucket_args, aws_json = self.s3_sandbox('CDSE_TEST_S3_READ_ROLE_ARN')
         run_id = uuid.uuid4().hex
         prefix = f'caumedse-acceptance/{run_id}/'
         address = f's3://{bucket}/{prefix}'
@@ -361,7 +365,8 @@ class HTTPSArchiveTests(unittest.TestCase):
         scopes = self.root / 'scopes.tsv'
         credentials = self.root / 'credentials.tsv'
         local_settings = dict.fromkeys(name for name in os.environ if name.startswith('AWS_'))
-        local_settings.update(CDSE_DEBUG_TEST_S3_PORT=None, CDSE_DEBUG_TEST_S3_CA=None)
+        local_settings.update(CDSE_DEBUG_TEST_S3_PORT=None, CDSE_DEBUG_TEST_S3_CA=None,
+                              CDSE_DEBUG_TEST_S3_AWS_SCOPE=None)
         engine_settings = dict(local_settings, CDSE_HTTPS_STORAGE_SCOPES_FILE=str(scopes))
 
         def assume(label, effect):
@@ -431,6 +436,97 @@ class HTTPSArchiveTests(unittest.TestCase):
         configure_scope(owner)
         with self.engine(**engine_settings) as port:
             self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+
+    @unittest.skipUnless(os.environ.get('CDSE_TEST_S3_WRITE_SANDBOX') == '1', 'AWS write acceptance is opt-in')
+    def test_s3_aws_write_sandbox(self):
+        bucket, region, owner, role, bucket_args, aws_json = self.s3_sandbox('CDSE_TEST_S3_WRITE_ROLE_ARN')
+        run_id = uuid.uuid4().hex
+        prefix = f'caumedse-acceptance/{run_id}/'
+        address = f's3://{bucket}/{prefix}'
+        scope = ('EngineOrg', 'ArchiveStorage', address)
+        print(f'AWS sandbox write canary uses {address}', flush=True)
+        bucket_arn = f'arn:aws:s3:::{bucket}'
+
+        def list_versions():
+            result = aws_json('s3api', 'list-object-versions', *bucket_args, '--prefix', prefix, location=address)
+            self.assertFalse(result.get('IsTruncated') or result.get('NextToken'), 'incomplete AWS CLI listing')
+            entries = result.get('Versions', []) + result.get('DeleteMarkers', [])
+            for entry in entries:
+                self.assertRegex(entry['Key'], rf'^{re.escape(prefix)}[0-9a-f]{{64}}$')
+                self.assertTrue(entry.get('VersionId'), 'missing exact S3 version ID')
+            return entries
+
+        def clean_versions():
+            for entry in list_versions():
+                aws_json('s3api', 'delete-object', *bucket_args, '--key', entry['Key'],
+                         f"--version-id={entry['VersionId']}", location=address)
+            self.assertEqual(list_versions(), [], f'leftover S3 versions under {address}')
+
+        self.assertEqual(list_versions(), [], 'sandbox run prefix must be empty')
+        self.addCleanup(clean_versions)
+        policy = json.dumps({'Version': '2012-10-17', 'Statement': [
+            {'Effect': 'Allow', 'Action': 's3:GetBucketVersioning', 'Resource': bucket_arn},
+            {'Effect': 'Allow', 'Action': 's3:ListBucketVersions', 'Resource': bucket_arn,
+             'Condition': {'StringLike': {'s3:prefix': prefix + '*'}}},
+            {'Effect': 'Allow', 'Action': ['s3:GetObject', 's3:GetObjectVersion', 's3:PutObject',
+                                           's3:DeleteObjectVersion'], 'Resource': f'{bucket_arn}/{prefix}*'},
+        ]}, separators=(',', ':'))
+        issued = aws_json('sts', 'assume-role', '--role-arn', role, '--role-session-name',
+                          f'cdse-write-{run_id}', '--duration-seconds', '900', '--policy', policy)['Credentials']
+        credentials, manifest = self.root / 'credentials.tsv', self.root / 'scopes.tsv'
+        self.write_scopes(credentials, tuple(issued[field] for field in ('AccessKeyId', 'SecretAccessKey', 'SessionToken')))
+        self.write_scopes(manifest, (*scope, region, owner, credentials, 's3-managed'))
+        settings = dict.fromkeys(name for name in os.environ if name.startswith(('AWS_', 'CDSE_DEBUG_TEST_S3_')))
+        settings.update(CDSE_DEBUG_TEST_S3_AWS_SCOPE=address, CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest))
+        upload, plaintext = self.root / 'upload', PLAINTEXT * 300
+        upload.write_bytes(plaintext)
+        upload.chmod(0o600)
+        document, upload_id, delete_id = 'sandbox-write-canary', uuid.uuid4().hex, uuid.uuid4().hex
+        content = DOCUMENTS + f'/{document}/content'
+
+        def run(command, label, operation, status, *args):
+            env = {name: value for name, value in os.environ.items() if not name.startswith(('AWS_', 'CDSE_HTTPS_STORAGE_',
+                                                                                              'CDSE_DEBUG_TEST_S3_'))}
+            env.update({name: value for name, value in settings.items() if value is not None},
+                       CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_S3_ORG_KEY=AUTH['orgKey'])
+            result = subprocess.run([SERVER, command, self.data, *scope, document, operation, *args],
+                                    env=env, capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, f'{command} failed for {address} with code {result.returncode}')
+            self.assertIn(f'S3 {label} status {status}\n'.encode(), result.stdout)
+
+        with self.engine(**settings) as port:
+            self.storage(port, 'POST', 'https-archive', address)
+            run('--stage-s3-upload', 'staging', upload_id, 202, upload)
+            run('--stage-s3-upload', 'staging', upload_id, 202, upload)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            run('--publish-s3-upload', 'publication', upload_id, 201, upload)
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                pins = db.execute('SELECT name,version FROM archive_s3_published_parts WHERE operation=?',
+                                  (upload_id,)).fetchall()
+            versions = {(prefix + name, version) for name, version in pins}
+            self.assertGreater(len(versions), 1, 'the AWS canary must span multiple parts')
+            self.assertEqual({(entry['Key'], entry['VersionId']) for entry in list_versions()}, versions)
+            self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+            self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+            run('--stage-s3-delete', 'delete intent', delete_id, 202)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            run('--reserve-s3-delete', 'reservation', delete_id, 202)
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                receipts = db.execute('SELECT p.name,r.marker_version FROM archive_s3_reservations r '
+                                      'JOIN archive_write_parts p USING(slot,operation,part) WHERE r.operation=?',
+                                      (delete_id,)).fetchall()
+            markers = {(prefix + name, version) for name, version in receipts}
+            self.assertEqual({key for key, _ in markers}, {key for key, _ in versions})
+            self.assertTrue(versions.isdisjoint(markers))
+            remote = list_versions()
+            self.assertEqual({(entry['Key'], entry['VersionId']) for entry in remote}, versions | markers)
+            self.assertEqual({(entry['Key'], entry['VersionId']) for entry in remote if entry['IsLatest']}, markers)
+
+        with self.engine(**settings) as port:
+            run('--cleanup-s3-delete', 'cleanup', delete_id, 204)
+            run('--cleanup-s3-delete', 'cleanup', delete_id, 204)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            self.assertEqual({(entry['Key'], entry['VersionId']) for entry in list_versions()}, markers)
 
     def cloud_certificate(self, hostname):
         certificate = self.root / 'cloud-origin.pem'
@@ -919,13 +1015,16 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def run_upload(command, operation, upload, expected, *, replace=False, loopback=True, scopes=manifest):
+            def run_upload(command, operation, upload, expected, *, replace=False, loopback=True, scopes=manifest,
+                           sandbox=None):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_S3_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_S3_ORG_KEY=AUTH['orgKey'])
                 if loopback:
                     env.update(settings)
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
+                if sandbox is not None:
+                    env['CDSE_DEBUG_TEST_S3_AWS_SCOPE'] = sandbox
                 option = {'delete': '--stage-s3-delete', 'reserve': '--reserve-s3-delete',
                           'cleanup-delete': '--cleanup-s3-delete'}.get(command, f'--{command}-s3-upload')
                 args = [SERVER, option, self.data, *scope, 'managed', operation]
@@ -934,6 +1033,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                 if replace:
                     args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                if expected == 2:
+                    self.assertEqual(result.returncode, 2, result.stderr.decode())
+                    self.assertIn(b'Invalid DEBUG AWS archive sandbox scope', result.stderr)
+                    return
                 label = {'publish': 'publication', 'stage': 'staging', 'delete': 'delete intent',
                          'reserve': 'reservation', 'cancel': 'reservation', 'cleanup': 'cleanup',
                          'cleanup-delete': 'cleanup'}[command]
@@ -945,6 +1048,10 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.storage(port, 'POST', 'https-archive', scope[2])
                 self.assertEqual(self.archive_write(port, content, 'create', created, original), 405)
                 run_upload('publish', created, first_upload, 405, loopback=False)
+                sandbox = f's3://example-archive/caumedse-acceptance/{"e" * 32}/'
+                run_upload('stage', created, first_upload, 405, loopback=False, sandbox=sandbox)
+                run_upload('stage', created, first_upload, 2, loopback=False, sandbox=scope[2])
+                run_upload('stage', created, first_upload, 2, sandbox=sandbox)
                 run_upload('publish', created, first_upload, 409)
                 self.assertEqual((origin.requests, origin.puts), ([], []))
                 for unavailable in (

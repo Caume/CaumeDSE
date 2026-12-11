@@ -144,6 +144,13 @@ int main(int argc, char *argv[], char *env[])
             fputs("Invalid DEBUG cloud archive loopback fixture configuration.\n",stderr);
             return(2);
         }
+#ifdef CDSE_ENABLE_HTTPS_STORAGE
+        if (cmeCloudStorageSetS3Sandbox(getenv("CDSE_DEBUG_TEST_S3_AWS_SCOPE")))
+        {
+            fputs("Invalid DEBUG AWS archive sandbox scope.\n",stderr);
+            return(2);
+        }
+#endif
         cmeAdminKeyAutoConfirm=1;
 #else
         fputs("Isolated data directories require a DEBUG build.\n",stderr);

@@ -499,6 +499,30 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 #endif
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
+#ifdef DEBUG
+static const char *cmeS3SandboxScope;
+
+int cmeCloudStorageSetS3Sandbox(const char *base)
+{
+    static const char prefix[]="/caumedse-acceptance/";
+    const char *path,*run;
+
+    if (!base) return(0);
+    if (cmeCloudTestOrigins[cmeArchiveS3].ca || strncmp(base,"s3://",5) ||
+        !(path=strchr(base+5,'/')) || strncmp(path,prefix,sizeof(prefix)-1)) return(1);
+    run=path+sizeof(prefix)-1;
+    if (strlen(run)!=33 || run[32]!='/' || strspn(run,"0123456789abcdef")!=32) return(1);
+    cmeS3SandboxScope=base;
+    return(0);
+}
+
+static int cmeS3DebugScopeAllowed(const cmeHTTPSStorageScope *scope)
+{
+    return(scope->provider==cmeArchiveS3 && (cmeCloudTestOrigins[cmeArchiveS3].ca ||
+        (scope->managedS3 && cmeS3SandboxScope && !strcmp(cmeS3SandboxScope,scope->base))));
+}
+#endif
+
 static int cmeS3SignQueryRequest(const cmeHTTPSStorageScope *scope, const char *url, const char *method,
                                  const char *id, const char *secret, const char *token, struct curl_slist **headers)
 {
@@ -750,7 +774,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (deleteVersion || bucketQuery)
     {
 #ifdef DEBUG
-        if (scope->provider!=cmeArchiveS3 || (!bucketVersioning && !scope->managedS3) || !cmeCloudTestOrigins[cmeArchiveS3].ca ||
+        if (!cmeS3DebugScopeAllowed(scope) || (!bucketVersioning && !scope->managedS3) ||
             !scope->cloudCredentials || condition || upload ||
             (deleteVersion && (!version || !cmeS3VersionValid(version)))) return(0);
 #else
@@ -760,7 +784,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (scope->cloudCredentials && (condition || upload))
     {
 #ifdef DEBUG
-        if (scope->provider!=cmeArchiveS3 || !cmeCloudTestOrigins[cmeArchiveS3].ca || !upload || !s3 ||
+        if (!cmeS3DebugScopeAllowed(scope) || !upload || !s3 ||
             !s3->digest || !s3->tag || !condition || version ||
             (strcmp(condition,"If-None-Match: *") &&
              (!scope->managedS3 || !s3->reservation || strncmp(condition,"If-Match: ",10) ||
@@ -1047,7 +1071,7 @@ static int cmeS3LoadPublishedPart(const cmeHTTPSStorageScope *scope, const char 
     sqlite3_stmt *query=NULL;
     int result=1;
 
-    if (!cmeCloudTestOrigins[cmeArchiveS3].ca || cmeS3ScopeHash(scope,scopeHash) || cmeS3OpenCatalog(&db) ||
+    if (!cmeS3DebugScopeAllowed(scope) || cmeS3ScopeHash(scope,scopeHash) || cmeS3OpenCatalog(&db) ||
         sqlite3_prepare_v2(db,"SELECT version,digest FROM archive_s3_published_parts WHERE scope=?1 AND name=?2",
                            -1,&query,NULL)!=SQLITE_OK ||
         sqlite3_bind_text(query,1,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK ||
@@ -2410,8 +2434,7 @@ int cmeS3DebugUpload(const char *org, const char *storage, const char *base, con
                     cmeS3DebugDeleteMode deleteMode)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
-    if (!scope || scope->provider!=cmeArchiveS3 || scope->receipts || ((!filename || publish || replace) && !scope->managedS3) ||
-        !cmeCloudTestOrigins[cmeArchiveS3].ca ||
+    if (!scope || !cmeS3DebugScopeAllowed(scope) || scope->receipts || ((!filename || publish || replace) && !scope->managedS3) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
     if (deleteMode!=cmeS3DebugDeleteNone)
