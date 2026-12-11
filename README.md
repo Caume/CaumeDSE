@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.83.10
+# Caume Data Security Engine (CaumeDSE) version 2.83.11
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1017,6 +1017,25 @@ with AWS version listings and checks that reservation markers survive
 engine cleanup. Test teardown removes the remaining exact versions from
 the run prefix, including reservation markers.
 [S3 version listing permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+
+To run the same write test through GitHub Actions, configure the
+`aws-s3-sandbox` environment with deployment access limited to `master`
+and protection rules appropriate for the sandbox. Set environment
+variables `CDSE_TEST_S3_BUCKET`, `CDSE_TEST_S3_REGION`,
+`CDSE_TEST_S3_OWNER`, `CDSE_TEST_S3_WRITE_ROLE_ARN`, and
+`CDSE_TEST_S3_PROVISION_ROLE_ARN`. The provisioning role must belong to
+the sandbox account and trust GitHub OIDC with audience `sts.amazonaws.com`
+and the exact repository and environment subject. For CaumeDSE's legacy
+subject format, use `repo:Caume/CaumeDSE:environment:aws-s3-sandbox`.
+For immutable subject claims, use the corresponding owner and repository
+IDs. Give the provisioning role the sandbox permissions listed above and
+configure the write role to trust it.
+
+Dispatch **S3 Sandbox Write Acceptance** on `master`. The workflow builds
+the DEBUG engine, obtains short-lived provisioning credentials through
+OIDC, then runs the opt-in native S3 write test. The test logs the random
+run prefix for inspection if workflow interruption prevents teardown.
+[GitHub Actions OIDC in AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
 
 ###### S3 write and recovery contract for #161
 
