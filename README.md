@@ -1307,6 +1307,60 @@ filenames. After cutover, GET and HEAD verify all registered parts over
 TLS. A mismatched registration, rejected token or corrupt part causes
 the request to fail. Archive uploads and deletion return `405` for GCS scopes.
 
+##### Planned Azure Blob and Google Cloud Storage write contracts for #161
+
+The first write profiles will cover RAW archives in dedicated containers or
+buckets with exclusive writer access to the configured prefix. Keep the
+existing organization, storage, endpoint, and prefix binding. Limit short-lived
+writer and recovery identities to the provider permissions and resources used
+by their operations. Allow writes only after confirming versioning, compatible
+retention settings, and exclusive access. Keep the scope closed to mutations
+if those settings change or the ledger is restored from an older backup until
+reconciliation confirms the current state.
+
+| Operation | Azure Blob Storage | Google Cloud Storage |
+|---|---|---|
+| Supported bucket or account | Use a versioning-enabled account and block blobs. Exclude hierarchical namespace accounts from this profile. | Use a dedicated bucket with Object Versioning. Check its soft-delete and retention configuration as part of admission. |
+| Create a sealed part | Send `Put Blob` with `x-ms-blob-type: BlockBlob` and `If-None-Match: *`. Persist the returned `x-ms-version-id` and ETag. | Use the JSON API with `ifGenerationMatch=0` on object insertion. Persist the returned generation and metageneration as decimal strings. |
+| Verify and read a part | Use `versionid` on GET. Verify the returned identity, ownership metadata, sealed digest, and part MAC. | Use `generation` on the JSON media GET. Confirm ownership metadata for that same generation and use the recorded metageneration when checking metadata. Verify the sealed digest and part MAC. |
+| Reserve a retired key | Write an authenticated marker with `If-None-Match: *` if the current blob is absent. For verified owned data, require `If-Match` with the recorded current ETag. Persist the marker's version ID and confirm it is current. | Write an authenticated marker with `ifGenerationMatch=0` if no live object exists. For verified owned data, use both `ifGenerationMatch` and `ifMetagenerationMatch`. Persist the marker's generation and confirm it is current. |
+| Remove retired data | Specify the exact `versionid` in DELETE. Preserve the current marker, other versions, and snapshots. | Specify the exact `generation` and matching `ifGenerationMatch` in DELETE. Preserve the current marker and all other generations. |
+
+[Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
+[Azure blob versioning](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview)
+[Azure Delete Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-blob)
+[Cloud Storage request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
+[Cloud Storage object insertion](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/insert)
+[Cloud Storage object deletion](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete)
+
+Commit the operation, expected catalog revision, part names, sealed bytes,
+digests, and ownership tags before the first upload. After a timeout or
+precondition conflict, inspect the current object and then verify the exact
+version or generation before adopting it. Keep the operation pending if the
+provider reports a foreign object or the evidence is ambiguous. Publish the
+complete verified receipt set with the catalog registration in one transaction.
+Keep superseded versions available for readers that already hold pins. Legacy
+registrations need verified pins before participating in write cleanup.
+
+For deletion of a published document, first verify exclusive catalog references
+and commit the cleanup inventory in the transaction that hides the document.
+Confirm all reservation markers and wait for in-flight readers before removing
+any recorded data. Reconcile a lost DELETE response through an authenticated
+exact-version read or a complete, bounded listing for the exact key. Denied,
+ambiguous, and incomplete checks leave cleanup pending. The first cleanup
+profiles require sandbox policies that let the engine verify removal of the
+recorded data. Soft-deleted or policy-retained data is a separate state and
+cannot satisfy a claim of physical removal. Keep the reservation and historical
+receipts after completion.
+[Cloud Storage soft delete](https://docs.cloud.google.com/storage/docs/soft-delete)
+
+Before enabling either provider, verify lost upload and DELETE responses,
+restart between durable receipts, wrong-account or wrong-prefix refusal,
+stale conditional requests, and partial progress. Confirm pinned reads and
+replacement during an in-flight read, marker survival after cleanup, and
+preservation of unrelated versions. Run these cases against a loopback TLS
+fixture and each provider's isolated sandbox.
+
 ##### RAW archive writes
 
 A write-enabled HTTPS archive uses `POST` on the same `file.raw` content
