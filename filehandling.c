@@ -68,7 +68,7 @@ struct cmeHTTPSStorageScope
     int write;
     const char *s3Region,*s3Owner,*cloudCredentials;
     cmeArchiveProvider provider;
-    int managedS3;
+    int managedS3,managedAzure;
     char *receiptBody;
     cmeArchiveReceipt *receipts;
     size_t receiptCount;
@@ -159,20 +159,21 @@ static int cmeArchiveLoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
     return(cmeArchiveParseReceipts(scope,body,s3,sizeof(s3)/sizeof(s3[0]),0));
 }
 
-static int cmeS3ScopeHash(const cmeHTTPSStorageScope *scope, char *hash)
+static int cmeArchiveScopeHash(const cmeHTTPSStorageScope *scope, char *hash)
 {
     char *identity=NULL;
     unsigned char digest[32];
     unsigned int length;
     int result=cmeStrConstrAppend(&identity,"%s\t%s\t%s\t%s\t%s",scope->organization,scope->storage,
-                                 scope->base,scope->s3Region,scope->s3Owner) ||
+                                 scope->base,scope->s3Region ? scope->s3Region : "",
+                                 scope->s3Owner ? scope->s3Owner : "") ||
         !EVP_Digest(identity,strlen(identity),digest,&length,EVP_sha256(),NULL) || length!=32;
     if (!result) cmeS3FormatSHA256(digest,hash);
     cmeFree(identity);
     return(result);
 }
 
-static int cmeS3OpenCatalog(sqlite3 **db)
+static int cmeArchiveOpenCatalog(sqlite3 **db)
 {
     char path[PATH_MAX];
     int length=snprintf(path,sizeof(path),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);
@@ -190,7 +191,7 @@ static int cmeS3LoadCatalogReceipts(cmeHTTPSStorageScope *scope, const char *ope
     int length,result=1;
 
     if (strlen(operation)!=32 || strspn(operation,"0123456789abcdef")!=32 ||
-        cmeS3ScopeHash(scope,scopeHash) || cmeS3OpenCatalog(&db) ||
+        cmeArchiveScopeHash(scope,scopeHash) || cmeArchiveOpenCatalog(&db) ||
         sqlite3_prepare_v2(db,"SELECT receipts FROM archive_s3_receipt_batches WHERE scope=?1 AND operation=?2",
                            -1,&query,NULL)!=SQLITE_OK || sqlite3_bind_text(query,1,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK ||
         sqlite3_bind_text(query,2,operation,-1,SQLITE_STATIC)!=SQLITE_OK || sqlite3_step(query)!=SQLITE_ROW ||
@@ -289,7 +290,7 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
     char *body=NULL,*cursor,*line,*fields[6];
     const char *receiptPath,*catalogOperation;
     size_t count=0,i;
-    int managedS3;
+    int managedS3,managedAzure;
 
     if (cmeOfflineReadPrivate(path,cmeHTTPSStorageMaxConfigBytes,&body,NULL,cmeOfflineTextFile)) return(1);
     cursor=body;
@@ -305,9 +306,10 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             if (!fields[i]) goto invalid;
         }
         if (strchr(fields[0],'/') || strchr(fields[1],'/')) goto invalid;
-        managedS3=0;
+        managedS3=managedAzure=0;
 #if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
         managedS3=line && !strcmp(line,"s3-managed");
+        managedAzure=line && !strcmp(line,"azure-managed");
 #endif
         if (line && (managedS3 || !strcmp(line,"s3") || !strncmp(line,"s3-pinned\t",10) || !strncmp(line,"s3-catalog\t",11)))
         {
@@ -320,12 +322,13 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
                 .s3Region=fields[3],.s3Owner=fields[4],.cloudCredentials=fields[5],.provider=cmeArchiveS3,.managedS3=managedS3};
         }
-        else if (line && (!strcmp(line,"azure") || !strncmp(line,"azure-pinned\t",13) ||
+        else if (line && (managedAzure || !strcmp(line,"azure") || !strncmp(line,"azure-pinned\t",13) ||
                          !strcmp(line,"gcs") || !strncmp(line,"gcs-pinned\t",11)))
         {
             if (*fields[3] || *fields[4]) goto invalid;
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
-                .cloudCredentials=fields[5],.provider=line[0]=='g' ? cmeArchiveGCS : cmeArchiveAzure};
+                .cloudCredentials=fields[5],.provider=line[0]=='g' ? cmeArchiveGCS : cmeArchiveAzure,
+                .managedAzure=managedAzure};
             receiptPath=strchr(line,'\t');
             if (receiptPath)
             {
@@ -1104,16 +1107,20 @@ static const char *cmeS3CatalogText(sqlite3_stmt *query, int column, int maxLeng
     return(value);
 }
 
-static int cmeS3LoadPublishedPart(const cmeHTTPSStorageScope *scope, const char *name, char *version, char *digest)
+static int cmeArchiveLoadPublishedPart(const cmeHTTPSStorageScope *scope, const char *name,
+                                       char *version, char *digest, char *etag)
 {
     char scopeHash[65];
-    const char *storedVersion,*storedDigest;
+    const char *storedVersion,*storedDigest,*storedETag;
     sqlite3 *db=NULL;
     sqlite3_stmt *query=NULL;
     int result=1;
 
-    if (!cmeS3DebugScopeAllowed(scope) || cmeS3ScopeHash(scope,scopeHash) || cmeS3OpenCatalog(&db) ||
-        sqlite3_prepare_v2(db,"SELECT version,digest FROM archive_s3_published_parts WHERE scope=?1 AND name=?2",
+    if (!(scope->managedAzure ? cmeCloudTestOrigins[cmeArchiveAzure].ca!=NULL : cmeS3DebugScopeAllowed(scope)) ||
+        cmeArchiveScopeHash(scope,scopeHash) || cmeArchiveOpenCatalog(&db) ||
+        sqlite3_prepare_v2(db,scope->managedAzure ?
+                           "SELECT version,digest,etag FROM archive_azure_published_parts WHERE scope=?1 AND name=?2" :
+                           "SELECT version,digest FROM archive_s3_published_parts WHERE scope=?1 AND name=?2",
                            -1,&query,NULL)!=SQLITE_OK ||
         sqlite3_bind_text(query,1,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK ||
         sqlite3_bind_text(query,2,name,-1,SQLITE_STATIC)!=SQLITE_OK ||
@@ -1122,6 +1129,12 @@ static int cmeS3LoadPublishedPart(const cmeHTTPSStorageScope *scope, const char 
     storedDigest=cmeS3CatalogText(query,1,64);
     if (!storedVersion || !cmeArchiveVersionValid(storedVersion) || !storedDigest ||
         strspn(storedDigest,"0123456789abcdef")!=64) goto done;
+    if (scope->managedAzure)
+    {
+        storedETag=cmeS3CatalogText(query,2,cmeS3MaxETagBytes);
+        if (!storedETag || !cmeS3ETagValid(storedETag)) goto done;
+        strcpy(etag,storedETag);
+    }
     strcpy(version,storedVersion);
     strcpy(digest,storedDigest);
     result=0;
@@ -1145,21 +1158,24 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
     char hex[65];
     cmeArchiveTransfer s3={0};
 #ifdef DEBUG
-    char managedVersion[cmeArchiveMaxVersionBytes+1],managedDigest[65];
+    char managedVersion[cmeArchiveMaxVersionBytes+1],managedDigest[65],managedETag[cmeS3MaxETagBytes+1];
     cmeArchiveReceipt managedReceipt={name,managedVersion,managedDigest};
 #endif
     if (!scope || !capacity || capacity>INT_MAX || !cmeHTTPSStoragePartNameValid(name)) return(1);
     if (scope->receipts && !(receipt=cmeArchiveFindReceipt(scope,name))) return(1);
 #ifdef DEBUG
-    if (scope->managedS3)
+    if (scope->managedS3 || scope->managedAzure)
     {
-        if (cmeS3LoadPublishedPart(scope,name,managedVersion,managedDigest)) return(1);
+        if (cmeArchiveLoadPublishedPart(scope,name,managedVersion,managedDigest,managedETag)) return(1);
         receipt=&managedReceipt;
     }
 #endif
     if (receipt) s3.version=receipt->version;
     if (cmeHTTPSStorageTransfer(scope,name,&buffer,remainingMs,NULL,0,NULL,receipt ? &s3 : NULL)!=200 ||
         !buffer.used) return(1);
+#ifdef DEBUG
+    if (scope->managedAzure && strcmp(s3.returnedETag,managedETag)) return(1);
+#endif
     if (receipt && receipt->sealedDigest)
     {
         if (!EVP_Digest(bytes,buffer.used,digest,&digestLength,EVP_sha256(),NULL) || digestLength!=32) return(1);
@@ -1178,7 +1194,7 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
 
 enum { cmeArchivePending, cmeArchivePublished, cmeArchiveCancelling, cmeArchiveCancelled };
 enum { cmeArchiveWriteTimeoutMs=20000 };
-enum { cmeArchiveRunPublic, cmeArchiveRunCloudStage, cmeArchiveRunS3Publish, cmeArchiveRunS3Reserve,
+enum { cmeArchiveRunPublic, cmeArchiveRunCloudStage, cmeArchiveRunCloudPublish, cmeArchiveRunS3Reserve,
        cmeArchiveRunS3Cleanup, cmeArchiveRunS3DeleteIntent };
 
 typedef struct
@@ -1611,7 +1627,7 @@ static int cmeArchiveStageDeletion(sqlite3 *db, const cmeArchiveWrite *write, co
     int i,size,length,result=1;
 #ifdef DEBUG
     char scopeHash[65],sourceOperation[33]={0};
-    if (write->scope->managedS3 && cmeS3ScopeHash(write->scope,scopeHash)) return(1);
+    if (write->scope->managedS3 && cmeArchiveScopeHash(write->scope,scopeHash)) return(1);
 #endif
 
     if (deadline<0 || cmeHTTPSStorageInventory(rows->data,rows->columns,rows->count,parts,0)) return(1);
@@ -1694,25 +1710,30 @@ done:
 }
 
 #ifdef DEBUG
-static int cmeArchiveS3PublishPart(sqlite3_stmt *query, sqlite3_stmt *insert, const cmeArchiveWrite *write,
+static int cmeArchivePublishCloudPart(sqlite3_stmt *query, sqlite3_stmt *insert, const cmeArchiveWrite *write,
                                   const char *name, const char *sealed, int length, int64_t deadline)
 {
     const char *digest=cmeS3CatalogText(query,5,64),*tag=cmeS3CatalogText(query,6,64);
     const char *version=cmeS3CatalogText(query,7,cmeArchiveMaxVersionBytes);
+    int azure=write->scope->managedAzure;
+    const char *etag=azure ? cmeS3CatalogText(query,8,cmeS3MaxETagBytes) : NULL;
     char expectedDigest[65],*expectedTag=NULL,response[cmeHTTPSArchiveMaxPartBytes];
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
     cmeArchiveTransfer confirm={.version=version,.tag=tag};
     int result=1;
 
     if (!digest || strlen(digest)!=64 || !tag || strlen(tag)!=64 || !version || !cmeArchiveVersionValid(version) ||
+        (azure && (!etag || !cmeS3ETagValid(etag))) ||
         cmeArchiveCloudProof(write,name,sealed,length,expectedDigest,&expectedTag) || !expectedTag ||
         CRYPTO_memcmp(digest,expectedDigest,64) || CRYPTO_memcmp(tag,expectedTag,64) ||
         cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&confirm)!=200 ||
         buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length) ||
+        (azure && strcmp(etag,confirm.returnedETag)) ||
         sqlite3_bind_text(insert,4,name,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
         sqlite3_bind_text(insert,5,version,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
         sqlite3_bind_text(insert,6,digest,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
-        sqlite3_bind_int(insert,7,sqlite3_column_int(query,0))!=SQLITE_OK || sqlite3_step(insert)!=SQLITE_DONE ||
+        sqlite3_bind_int(insert,7,sqlite3_column_int(query,0))!=SQLITE_OK ||
+        (azure && sqlite3_bind_text(insert,8,etag,-1,SQLITE_TRANSIENT)!=SQLITE_OK) || sqlite3_step(insert)!=SQLITE_DONE ||
         sqlite3_reset(insert)!=SQLITE_OK) goto done;
     result=0;
 done:
@@ -1755,14 +1776,21 @@ static int cmeArchiveFinish(sqlite3 *db, const cmeArchiveWrite *write)
         if (strcmp(previous,revision)) { result=409; goto done; }
     }
 #ifdef DEBUG
-    if (write->scope->managedS3)
+    if (write->scope->managedS3 || write->scope->managedAzure)
     {
-        partsQuery="SELECT p.part,p.name,p.salt,p.mac,p.sealed,r.digest,r.tag,r.version "
-                   "FROM archive_write_parts p LEFT JOIN archive_s3_upload_receipts r USING(slot,operation,part) "
-                   "WHERE p.slot=?1 AND p.operation=?2 ORDER BY p.part";
-        if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline)) ||
-            cmeS3ScopeHash(write->scope,scopeHash) ||
-            sqlite3_prepare_v2(db,"INSERT INTO archive_s3_published_parts (slot,operation,scope,name,version,digest,part) "
+        int azure=write->scope->managedAzure;
+        partsQuery=azure ? "SELECT p.part,p.name,p.salt,p.mac,p.sealed,r.digest,r.tag,r.version,r.etag "
+                           "FROM archive_write_parts p LEFT JOIN archive_azure_upload_receipts r USING(slot,operation,part) "
+                           "WHERE p.slot=?1 AND p.operation=?2 ORDER BY p.part" :
+                           "SELECT p.part,p.name,p.salt,p.mac,p.sealed,r.digest,r.tag,r.version "
+                           "FROM archive_write_parts p LEFT JOIN archive_s3_upload_receipts r USING(slot,operation,part) "
+                           "WHERE p.slot=?1 AND p.operation=?2 ORDER BY p.part";
+        if ((!azure && !cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline))) ||
+            cmeArchiveScopeHash(write->scope,scopeHash) ||
+            sqlite3_prepare_v2(db,azure ?
+                               "INSERT INTO archive_azure_published_parts (slot,operation,scope,name,version,digest,part,etag) "
+                               "VALUES(?1,?2,?3,?4,?5,?6,?7,?8)" :
+                               "INSERT INTO archive_s3_published_parts (slot,operation,scope,name,version,digest,part) "
                                "VALUES(?1,?2,?3,?4,?5,?6,?7)",-1,&pins,NULL)!=SQLITE_OK ||
             cmeArchiveBindOperation(pins,write) || sqlite3_bind_text(pins,3,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK) goto done;
     }
@@ -1781,7 +1809,7 @@ static int cmeArchiveFinish(sqlite3 *db, const cmeArchiveWrite *write)
             !salt || strlen(salt)!=cmeDefaultValueSaltCharLen || !cmeIsHexString(salt) ||
             !mac || strlen(mac)!=64 || !cmeIsHexString(mac) || !sealed ||
             length<1 || length>cmeHTTPSArchiveMaxPartBytes) goto done;
-        if (write->action==cmeHTTPSArchiveDelete || write->scope->managedS3)
+        if (write->action==cmeHTTPSArchiveDelete || write->scope->managedS3 || write->scope->managedAzure)
         {
             partSalt=(char *)salt;
             if (cmeHMACByteString((const unsigned char *)sealed,&verified,length,&macLength,cmeDefaultHshAlg,
@@ -1791,7 +1819,7 @@ static int cmeArchiveFinish(sqlite3 *db, const cmeArchiveWrite *write)
 #ifdef DEBUG
         if (pins)
         {
-            if (cmeArchiveS3PublishPart(query,pins,write,name,sealed,length,deadline)) goto done;
+            if (cmeArchivePublishCloudPart(query,pins,write,name,sealed,length,deadline)) goto done;
         }
         else
 #endif
@@ -2409,9 +2437,12 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
         if (result==204 && sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) result=503;
         goto done;
     }
-    if (mode==cmeArchiveRunS3Publish)
+    if (mode==cmeArchiveRunCloudPublish)
     {
-        if (sqlite3_exec(db,"CREATE TABLE IF NOT EXISTS archive_s3_published_parts ("
+        if (sqlite3_exec(db,scope->managedAzure ? "CREATE TABLE IF NOT EXISTS archive_azure_published_parts ("
+            "slot TEXT NOT NULL,operation TEXT NOT NULL,scope TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,"
+            "digest TEXT NOT NULL,part INTEGER NOT NULL,etag TEXT NOT NULL,PRIMARY KEY(scope,name),UNIQUE(slot,operation,part));" :
+            "CREATE TABLE IF NOT EXISTS archive_s3_published_parts ("
             "slot TEXT NOT NULL,operation TEXT NOT NULL,scope TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,"
             "digest TEXT NOT NULL,part INTEGER NOT NULL,PRIMARY KEY(scope,name),UNIQUE(slot,operation,part));",
             NULL,NULL,NULL)!=SQLITE_OK) goto done;
@@ -2488,14 +2519,16 @@ done:
 }
 
 #ifdef DEBUG
-int cmeAzureDebugStageUpload(const char *org, const char *storage, const char *base, const char *document,
-                             const char *operation, const char *filename, const char *key)
+int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,
+                             const char *operation, const char *filename, const char *key, int publish)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
     if (!scope || scope->provider!=cmeArchiveAzure || scope->receipts || !cmeCloudTestOrigins[cmeArchiveAzure].ca ||
+        (publish && !scope->managedAzure) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
-    return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCreate,filename,cmeArchiveRunCloudStage));
+    return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCreate,filename,
+        publish ? cmeArchiveRunCloudPublish : cmeArchiveRunCloudStage));
 }
 
 int cmeS3DebugUpload(const char *org, const char *storage, const char *base, const char *document,
@@ -2513,7 +2546,7 @@ int cmeS3DebugUpload(const char *org, const char *storage, const char *base, con
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
         cleanup ? cmeArchiveRunS3Cleanup : cmeArchiveRunS3Reserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
-        replace ? cmeHTTPSArchiveReplace : cmeHTTPSArchiveCreate,filename,publish ? cmeArchiveRunS3Publish : cmeArchiveRunCloudStage));
+        replace ? cmeHTTPSArchiveReplace : cmeHTTPSArchiveCreate,filename,publish ? cmeArchiveRunCloudPublish : cmeArchiveRunCloudStage));
 }
 #endif
 #endif

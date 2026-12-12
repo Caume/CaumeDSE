@@ -554,9 +554,9 @@ class HTTPSArchiveTests(unittest.TestCase):
             '2026-12-11T12:15:30.1234567Z', '2026-12-11T12:16:30.1234567Z',
         )
 
-    def test_azure_conditional_staging_recovers_lost_response(self):
+    def test_azure_conditional_staging_and_atomic_publication(self):
         if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
-            self.skipTest('Azure staging requires HTTPS storage support')
+            self.skipTest('Azure staging and publication require HTTPS storage support')
         address = 'azblob://cdsearchive/cold-blobs/protected/cold/'
         hostname = 'cdsearchive.blob.core.windows.net'
         scope = ('EngineOrg', 'ArchiveStorage', address)
@@ -575,6 +575,14 @@ class HTTPSArchiveTests(unittest.TestCase):
                 return db.execute('SELECT p.name,p.sealed,r.digest,r.tag,r.version,r.etag FROM archive_write_parts p '
                                   'JOIN archive_azure_upload_receipts r USING(slot,operation,part) '
                                   'WHERE p.operation=? ORDER BY p.part', (operation,)).fetchall()
+
+        def published():
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                state, = db.execute('SELECT state FROM archive_writes WHERE operation=?', (operation,)).fetchone()
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_azure_published_parts'").fetchone():
+                    return state, []
+                return state, db.execute('SELECT name,version,digest,etag FROM archive_azure_published_parts '
+                                         'WHERE operation=? ORDER BY part', (operation,)).fetchall()
 
         with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
             settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_AZURE_PORT=str(origin.server_port),
@@ -617,51 +625,122 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def stage(expected, loopback=True):
+            def run_upload(action, expected, loopback=True):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_AZURE_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_AZURE_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
-                result = subprocess.run([SERVER, '--stage-azure-upload', self.data, *scope, 'azure-stage', operation, upload],
-                                        env=env, capture_output=True, timeout=35)
-                self.assertIn(f'Azure staging status {expected}\n'.encode(), result.stdout, result.stderr.decode())
-                self.assertEqual(result.returncode, int(expected != 202))
+                result = subprocess.run([SERVER, f'--{action}-azure-upload', self.data, *scope, 'azure-stage',
+                                         operation, upload], env=env, capture_output=True, timeout=35)
+                label = 'staging' if action == 'stage' else 'publication'
+                self.assertIn(f'Azure {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
+                self.assertEqual(result.returncode, int(expected >= 300))
 
             origin.authenticate = authorize
             origin.s3_put = put
             with self.engine(**settings) as port:
                 self.storage(port, 'POST', 'https-archive', address)
                 self.assertEqual(self.archive_write(port, content, 'create', operation, plaintext), 405)
-                stage(405, loopback=False)
+                run_upload('stage', 405, loopback=False)
                 self.assertEqual(uploads, [])
-                stage(503)
+                run_upload('stage', 503)
                 first, second = blobs
                 self.assertEqual(uploads, [(first, True), (second, True)])
                 self.assertEqual([row[-1] for row in ledger()], ['"blob-1"', None])
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                run_upload('publish', 405)
 
+            self.write_scopes(manifest, (*scope, '', '', token_file, 'azure-managed'))
             with self.engine(**settings) as port:
+                run_upload('publish', 405, loopback=False)
+                run_upload('publish', 503)
+                self.assertEqual(published(), (0, []))
                 status, body, headers = blobs[second]
                 origin.responses[second] = (status, body, {**headers, 'x-ms-meta-cdse-upload': 'f' * 64})
-                stage(503)
+                run_upload('stage', 503)
                 self.assertEqual(ledger()[1][-2:], (None, None))
                 origin.responses[second] = blobs[second]
                 pin = second + '?versionid=' + quote(headers['x-ms-version-id'], safe='')
                 origin.responses[pin] = (status, body, {**headers, 'ETag': '"different"'})
-                stage(503)
+                run_upload('stage', 503)
                 self.assertEqual(ledger()[1][-2:], (None, None))
                 origin.responses[pin] = blobs[second]
-                stage(202)
+                run_upload('stage', 202)
                 self.assertEqual([row[-2:] for row in ledger()],
                                  [(record[2]['x-ms-version-id'], record[2]['ETag']) for record in blobs.values()])
                 self.assertEqual(uploads, [(first, True)] + [(second, True)] * 4)
                 start = len(origin.requests)
-                stage(202)
+                run_upload('stage', 202)
                 upload.write_bytes(b'changed request')
-                stage(409)
+                run_upload('stage', 409)
                 self.assertEqual(origin.requests[start:], [])
                 self.assertEqual(origin.deletes, [])
                 self.assertEqual(self.request(port, 'HEAD', content)[0], 404)
+                run_upload('publish', 409)
+                upload.write_bytes(plaintext)
+                expected_pins = [(name, version, digest, etag) for name, _, digest, _, version, etag in ledger()]
+                first_pin = first + '?versionid=' + quote(blobs[first][2]['x-ms-version-id'], safe='')
+
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    previous, = db.execute('SELECT previous FROM archive_writes WHERE operation=?', (operation,)).fetchone()
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', ('0' * 64, operation))
+                start = len(origin.requests)
+                run_upload('publish', 409)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', (previous, operation))
+
+                for table, column in (('archive_write_parts', 'mac'), ('archive_azure_upload_receipts', 'digest')):
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                        original, = db.execute(f'SELECT {column} FROM {table} WHERE operation=? AND part=2',
+                                               (operation,)).fetchone()
+                        db.execute(f'UPDATE {table} SET {column}=? WHERE operation=? AND part=2', ('0' * 64, operation))
+                    start = len(origin.requests)
+                    run_upload('publish', 503)
+                    self.assertEqual(origin.requests[start:], [first_pin])
+                    self.assertEqual(published(), (0, []))
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                        db.execute(f'UPDATE {table} SET {column}=? WHERE operation=? AND part=2', (original, operation))
+
+                for invalid in ((404, b'', {}), (200, b'corrupt', headers),
+                                (200, body, {**headers, 'x-ms-version-id': 'wrong-version'}),
+                                (200, body, {**headers, 'x-ms-meta-cdse-upload': 'f' * 64}),
+                                (200, body, {**headers, 'ETag': '"different"'})):
+                    origin.responses[pin] = invalid
+                    start = len(origin.requests)
+                    run_upload('publish', 503)
+                    self.assertEqual(origin.requests[start:], [first_pin, pin])
+                    self.assertEqual(published(), (0, []))
+                    self.assertEqual(self.request(port, 'GET', content)[0], 404)
+
+                origin.responses[pin] = blobs[second]
+                run_upload('publish', 201)
+                self.assertEqual(published(), (1, expected_pins))
+
+            with self.engine(**settings) as port:
+                origin.responses[second] = (200, b'new current blob', {})
+                start = len(origin.requests)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(origin.requests[start:], [first_pin, pin] * 2)
+
+                origin.responses[pin] = (200, body, {**headers, 'ETag': '"different"'})
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                start = len(origin.requests)
+                run_upload('publish', 201)
+                upload.write_bytes(b'changed request')
+                run_upload('publish', 409)
+                self.assertEqual(published(), (1, expected_pins))
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(uploads, [(first, True)] + [(second, True)] * 4)
+                self.assertEqual(origin.deletes, [])
+                self.assertEqual(self.archive_write(port, content, 'replace', 'b' * 32, plaintext), 405)
+
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('DELETE FROM archive_azure_published_parts WHERE operation=? AND part=2', (operation,))
+                start = len(origin.requests)
+                self.assertEqual(self.request(port, 'HEAD', content)[0], 503)
+                self.assertEqual(origin.requests[start:], [first_pin])
 
     def test_gcs_generation_pinned_reads(self):
         self.check_pinned_bearer_archive(
