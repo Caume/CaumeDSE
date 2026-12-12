@@ -100,6 +100,16 @@ static int cmeArchiveVersionValid(const char *version)
     return(1);
 }
 
+static int cmeGCSGenerationValid(const char *version)
+{
+    static const char maxGeneration[]="9223372036854775807";
+    size_t length=strspn(version,"0123456789");
+
+    return(length && *version!='0' && !version[length] &&
+        (length<sizeof(maxGeneration)-1 ||
+         (length==sizeof(maxGeneration)-1 && strcmp(version,maxGeneration)<=0)));
+}
+
 static int cmeArchiveParseReceipts(cmeHTTPSStorageScope *scope, char *body,
                                   const char *const *expected, size_t fields, int requireDigest)
 {
@@ -121,6 +131,7 @@ static int cmeArchiveParseReceipts(cmeHTTPSStorageScope *scope, char *body,
         version=requireDigest ? strsep(&line,"\t") : line;
         digest=requireDigest ? line : NULL;
         if (count==cmeArchiveMaxReceipts || !cmeHTTPSStoragePartNameValid(name) || !version || !cmeArchiveVersionValid(version) ||
+            (scope->provider==cmeArchiveGCS && !cmeGCSGenerationValid(version)) ||
             (requireDigest && (!digest || strlen(digest)!=64 || strspn(digest,"0123456789abcdef")!=64)) ||
             (count && strcmp(receipts[count-1].name,name)>=0)) goto invalid;
         receipts[count++]=(cmeArchiveReceipt){name,version,digest};
@@ -139,11 +150,12 @@ invalid:
 static int cmeArchiveLoadReceipts(cmeHTTPSStorageScope *scope, const char *path)
 {
     const char *s3[]={"S3-RECEIPTS-1",scope->organization,scope->storage,scope->base,scope->s3Region,scope->s3Owner};
-    const char *azure[]={"AZURE-RECEIPTS-1",scope->organization,scope->storage,scope->base};
+    const char *bearer[]={scope->provider==cmeArchiveAzure ? "AZURE-RECEIPTS-1" : "GCS-RECEIPTS-1",
+                          scope->organization,scope->storage,scope->base};
     char *body=NULL;
     if (cmeOfflineReadPrivate(path,cmeArchiveMaxReceiptBytes,&body,NULL,cmeOfflineTextFile)) return(1);
-    if (scope->provider==cmeArchiveAzure)
-        return(cmeArchiveParseReceipts(scope,body,azure,sizeof(azure)/sizeof(azure[0]),1));
+    if (scope->provider!=cmeArchiveS3)
+        return(cmeArchiveParseReceipts(scope,body,bearer,sizeof(bearer)/sizeof(bearer[0]),1));
     return(cmeArchiveParseReceipts(scope,body,s3,sizeof(s3)/sizeof(s3[0]),0));
 }
 
@@ -308,14 +320,16 @@ static int cmeHTTPSStorageLoadScopes(const char *path)
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
                 .s3Region=fields[3],.s3Owner=fields[4],.cloudCredentials=fields[5],.provider=cmeArchiveS3,.managedS3=managedS3};
         }
-        else if (line && (!strcmp(line,"azure") || !strncmp(line,"azure-pinned\t",13) || !strcmp(line,"gcs")))
+        else if (line && (!strcmp(line,"azure") || !strncmp(line,"azure-pinned\t",13) ||
+                         !strcmp(line,"gcs") || !strncmp(line,"gcs-pinned\t",11)))
         {
             if (*fields[3] || *fields[4]) goto invalid;
             scopes[count]=(cmeHTTPSStorageScope){.organization=fields[0],.storage=fields[1],.base=fields[2],
-                .cloudCredentials=fields[5],.provider=!strcmp(line,"gcs") ? cmeArchiveGCS : cmeArchiveAzure};
-            if (!strncmp(line,"azure-pinned\t",13))
+                .cloudCredentials=fields[5],.provider=line[0]=='g' ? cmeArchiveGCS : cmeArchiveAzure};
+            receiptPath=strchr(line,'\t');
+            if (receiptPath)
             {
-                receiptPath=line+13;
+                receiptPath++;
                 if (*receiptPath!='/' || strchr(receiptPath,'\t')) goto invalid;
             }
         }
@@ -827,9 +841,11 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (!request) return(0);
     if (version)
     {
+        const char *parameter=scope->provider==cmeArchiveGCS ? "generation" :
+            (scope->provider==cmeArchiveAzure ? "versionid" : "versionId");
         if (!(escaped=curl_easy_escape(request,version,0))) goto done;
         int written=snprintf(url+urlLength,sizeof(url)-(size_t)urlLength,"?%s=%s",
-                             scope->provider==cmeArchiveAzure ? "versionid" : "versionId",escaped);
+                             parameter,escaped);
         if (written<0 || (size_t)written>=sizeof(url)-(size_t)urlLength) goto done;
     }
     else if (bucketVersioning)
@@ -906,7 +922,8 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         cmeS3MissingVersion(buffer)) s3->versionAbsent=1;
     if (status==200 && s3 && !bucketQuery)
     {
-        const char *versionHeader=scope->provider==cmeArchiveAzure ? "x-ms-version-id" : "x-amz-version-id";
+        const char *versionHeader=scope->provider==cmeArchiveGCS ? "x-goog-generation" :
+            (scope->provider==cmeArchiveAzure ? "x-ms-version-id" : "x-amz-version-id");
         if (curl_easy_header(request,versionHeader,0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
             header->amount!=1 || !cmeArchiveVersionValid(header->value) || (version && strcmp(header->value,version))) goto done;
         strcpy(s3->returnedVersion,header->value);

@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.84.0
+# Caume Data Security Engine (CaumeDSE) version 2.85.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1329,6 +1329,24 @@ filenames. After cutover, GET and HEAD verify all registered parts over
 TLS. A mismatched registration, rejected token or corrupt part causes
 the request to fail. Archive uploads and deletion return `405` for GCS scopes.
 
+###### Pin GCS reads to verified object generations
+
+For a versioning-enabled GCS scope, set field seven to `gcs-pinned` and
+field eight to the absolute path of a private receipt file. Use the same
+tab-separated structure, byte-order sorting, permissions, size limit, and
+installation procedure as for Azure version receipts. The first line starts
+with `GCS-RECEIPTS-1`, followed by the organization, storage ID, and
+registered `gs://` prefix. Each following line contains the sealed part
+filename, its generation as a positive signed 64-bit decimal integer without
+leading zeros, and the lowercase SHA-256 digest of the sealed bytes.
+
+Verify the recorded generations against the local sealed parts before
+installing the receipts. GET and HEAD select the recorded `generation` on
+the XML API and require the matching `x-goog-generation` response header,
+sealed digest, and part MAC. A missing pin or unavailable generation returns
+`503` even when the live object is available.
+[Cloud Storage XML API generation parameter and header](https://docs.cloud.google.com/storage/docs/xml-api/reference-headers)
+
 ##### Planned Azure Blob and Google Cloud Storage write contracts for #161
 
 The first write profiles will cover RAW archives in dedicated containers or
@@ -1344,7 +1362,7 @@ reconciliation confirms the current state.
 |---|---|---|
 | Supported bucket or account | Use a versioning-enabled account and block blobs. Exclude hierarchical namespace accounts from this profile. | Use a dedicated bucket with Object Versioning. Check its soft-delete and retention configuration as part of admission. |
 | Create a sealed part | Send `Put Blob` with `x-ms-blob-type: BlockBlob` and `If-None-Match: *`. Persist the returned `x-ms-version-id` and ETag. | Use the JSON API with `ifGenerationMatch=0` on object insertion. Persist the returned generation and metageneration as decimal strings. |
-| Verify and read a part | Use `versionid` on GET. Verify the returned identity, ownership metadata, sealed digest, and part MAC. | Use `generation` on the JSON media GET. Confirm ownership metadata for that same generation and use the recorded metageneration when checking metadata. Verify the sealed digest and part MAC. |
+| Verify and read a part | Use `versionid` on GET. Verify the returned identity, ownership metadata, sealed digest, and part MAC. | Use `generation` on the pinned XML GET. For write-side confirmation, check JSON ownership metadata for the same generation and recorded metageneration. Verify the sealed digest and part MAC. |
 | Reserve a retired key | Write an authenticated marker with `If-None-Match: *` if the current blob is absent. For verified owned data, require `If-Match` with the recorded current ETag. Persist the marker's version ID and confirm it is current. | Write an authenticated marker with `ifGenerationMatch=0` if no live object exists. For verified owned data, use both `ifGenerationMatch` and `ifMetagenerationMatch`. Persist the marker's generation and confirm it is current. |
 | Remove retired data | Specify the exact `versionid` in DELETE. Preserve the current marker, other versions, and snapshots. | Specify the exact `generation` and matching `ifGenerationMatch` in DELETE. Preserve the current marker and all other generations. |
 
