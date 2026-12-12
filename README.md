@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.0
+# Caume Data Security Engine (CaumeDSE) version 2.85.1
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1292,6 +1292,18 @@ GET and HEAD request the recorded `versionid` and require the response
 version header, sealed digest, and existing part MAC to match. A missing pin
 or unavailable version returns `503`, even when a current blob exists.
 [Azure Get Blob version selection](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob)
+
+The DEBUG loopback fixture supports conditional staging through
+`--stage-azure-upload PRIVATE_DIRECTORY ORG STORAGE AZURE_PREFIX DOCUMENT OPERATION FILE`.
+Use an `azure` scope, the DEBUG Azure loopback TLS settings, and
+`CDSE_DEBUG_TEST_AZURE_ORG_KEY`. The command commits the sealed parts and
+their ownership tags before sending create-only block blob PUTs. It confirms
+the exact version, ETag, tag, and sealed bytes before recording each receipt.
+An exact retry can recover a lost acknowledgement after restart. A mismatched
+version, ETag, ownership tag, or ciphertext leaves the part pending. The
+command returns `202` when every part has a verified receipt. Publication
+and live Azure writes remain pending.
+[Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
 
 ##### Read-only Google Cloud Storage archives
 
