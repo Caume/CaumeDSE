@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.2
+# Caume Data Security Engine (CaumeDSE) version 2.85.3
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1314,12 +1314,20 @@ part pins, and completion receipt. The command returns `201` on success.
 A failed verification leaves the stage pending, and an exact completed retry
 returns `201` without contacting Azure.
 
+To replace a document in the DEBUG `azure-managed` scope, use a new operation
+ID and append `replace` after the file argument on both the stage and publish
+commands. Staging uploads new parts under fresh names. Publication switches
+the catalog only after checking the original revision and verifying every
+new part. A failed or stale replacement leaves the original registration and
+pins readable. Successful publication and exact retries return `200`. The old
+pins and blob versions are retained for readers already using them.
+
 Keep the `azure-managed` scope active for DEBUG readback. GET and HEAD use
 its catalog pins and require a matching version, ETag, digest, and part MAC.
 They return `503` if a pin is missing or verification fails. Both DEBUG
 commands require the loopback TLS origin and a private test data directory.
-Public Azure archive routes remain read-only. Replacement, cleanup, and
-live Azure write validation remain pending.
+Public Azure archive routes remain read-only. Cleanup and live Azure write
+validation remain pending.
 [Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
 
 ##### Read-only Google Cloud Storage archives

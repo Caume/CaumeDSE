@@ -67,7 +67,7 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
 int cmeCloudStorageSetS3Sandbox(const char *base);
 int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,
-                             const char *operation, const char *filename, const char *key, int publish);
+                        const char *operation, const char *filename, const char *key, int publish, int replace);
 typedef enum { cmeS3DebugDeleteNone, cmeS3DebugDeleteStage, cmeS3DebugDeleteReserve,
                cmeS3DebugDeleteCleanup } cmeS3DebugDeleteMode;
 int cmeS3ArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *fd);
