@@ -116,7 +116,7 @@ int main(int argc, char *argv[], char *env[])
                    !strcmp(argv[1],"--cleanup-s3-delete")) && argc==8) ||
                  ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload")) &&
                   (argc==9 || (argc==10 && !strcmp(argv[9],"replace")))) ||
-                 (!strcmp(argv[1],"--stage-azure-upload") && argc==9))
+                 ((!strcmp(argv[1],"--stage-azure-upload") || !strcmp(argv[1],"--publish-azure-upload")) && argc==9))
         {
             s3Command=argv[1];
             dataDirectory=argv[2];
@@ -188,13 +188,14 @@ int main(int argc, char *argv[], char *env[])
         const char *label=deleteMode==cmeS3DebugDeleteStage ? "delete intent" : (cleanup ? "cleanup" :
                           (argc==8 ? "reservation" : (publish ? "publication" : "staging")));
         cmeHTTPSStorageInit();
-        if (!strcmp(s3Command,"--stage-azure-upload"))
+        if (!strcmp(s3Command,"--stage-azure-upload") || !strcmp(s3Command,"--publish-azure-upload"))
         {
-            result=cmeAzureDebugStageUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],
-                                            getenv("CDSE_DEBUG_TEST_AZURE_ORG_KEY"));
-            printf("Azure staging status %d\n",result);
+            publish=!strcmp(s3Command,"--publish-azure-upload");
+            result=cmeAzureDebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],
+                                       getenv("CDSE_DEBUG_TEST_AZURE_ORG_KEY"),publish);
+            printf("Azure %s status %d\n",publish ? "publication" : "staging",result);
             debugTestsFree();
-            return(result==202 ? 0 : 1);
+            return(result==(publish ? 201 : 202) ? 0 : 1);
         }
         result=cmeS3DebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],getenv("CDSE_DEBUG_TEST_S3_ORG_KEY"),
                                 publish,argc==10,cleanup,deleteMode);

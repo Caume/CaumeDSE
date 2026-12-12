@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.1
+# Caume Data Security Engine (CaumeDSE) version 2.85.2
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1301,8 +1301,25 @@ their ownership tags before sending create-only block blob PUTs. It confirms
 the exact version, ETag, tag, and sealed bytes before recording each receipt.
 An exact retry can recover a lost acknowledgement after restart. A mismatched
 version, ETag, ownership tag, or ciphertext leaves the part pending. The
-command returns `202` when every part has a verified receipt. Publication
-and live Azure writes remain pending.
+command returns `202` when every part has a verified receipt.
+
+To publish a staged create in the DEBUG fixture, set field seven to
+`azure-managed` and run
+`--publish-azure-upload PRIVATE_DIRECTORY ORG STORAGE AZURE_PREFIX DOCUMENT OPERATION FILE`
+with the original operation ID and file. Both commands support this scope.
+Publication checks the expected catalog revision, then verifies each part MAC
+and fetches each exact blob version to check its ETag, ownership tag, and
+sealed bytes. A single SQLite transaction commits the document registration,
+part pins, and completion receipt. The command returns `201` on success.
+A failed verification leaves the stage pending, and an exact completed retry
+returns `201` without contacting Azure.
+
+Keep the `azure-managed` scope active for DEBUG readback. GET and HEAD use
+its catalog pins and require a matching version, ETag, digest, and part MAC.
+They return `503` if a pin is missing or verification fails. Both DEBUG
+commands require the loopback TLS origin and a private test data directory.
+Public Azure archive routes remain read-only. Replacement, cleanup, and
+live Azure write validation remain pending.
 [Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
 
 ##### Read-only Google Cloud Storage archives
