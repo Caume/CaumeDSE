@@ -825,6 +825,184 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'HEAD', content)[0], 503)
                 self.assertEqual(origin.requests[start:], new_pins[:1])
 
+    def test_azure_cancellation_reserves_only_owned_staged_names(self):
+        if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
+            self.skipTest('Azure reservations require HTTPS storage support')
+        scope = ('EngineOrg', 'ArchiveStorage', 'azblob://cdsearchive/cold-blobs/protected/cold/')
+        hostname = 'cdsearchive.blob.core.windows.net'
+        certificate, key = self.cloud_certificate(hostname)
+        manifest, token = self.root / 'scopes.tsv', self.root / 'token'
+        self.write_scopes(token, ('fixture.Azure.Reservation',))
+        self.write_scopes(manifest, (*scope, '', '', token, 'azure-managed'))
+        created, replacement = 'a' * 32, 'b' * 32
+        original, update = self.root / 'original', self.root / 'update'
+        for path, data in ((original, PLAINTEXT), (update, PLAINTEXT * 500)):
+            path.write_bytes(data)
+            path.chmod(0o600)
+        content = DOCUMENTS + '/azure-reserved/content'
+        marker_prefix = b'CDSE-AZURE-RESERVATION-1\n'
+        missing = (404, b'', {'x-ms-error-code': 'BlobNotFound'})
+
+        def reservations():
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                state, = db.execute('SELECT state FROM archive_writes WHERE operation=?', (replacement,)).fetchone()
+                rows = db.execute('SELECT part,data_version,data_etag,marker_version FROM archive_azure_reservations '
+                                  'WHERE operation=? ORDER BY part', (replacement,)).fetchall()
+                return state, rows
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_AZURE_PORT=str(origin.server_port),
+                            CDSE_DEBUG_TEST_AZURE_CA=str(certificate))
+            versions, attempts = {}, []
+            staged_paths, late = [], {}
+            lose_marker = True
+
+            def exact(path, headers):
+                return path + '?versionid=' + quote(headers['x-ms-version-id'], safe='')
+
+            def install(path, data, tag):
+                index = len(versions) + 1
+                headers = {'x-ms-version-id': f'2026-12-12T12:00:{index:02}.0000000Z',
+                           'ETag': f'"blob-{index}"', 'x-ms-meta-cdse-upload': tag}
+                result = (200, data, headers)
+                versions[exact(path, headers)] = result
+                origin.responses[exact(path, headers)] = origin.responses[path] = result
+                return headers
+
+            def authorize(request):
+                return (request.headers.get('Host') == hostname and
+                        request.headers.get('Authorization') == 'Bearer fixture.Azure.Reservation' and
+                        request.headers.get('x-ms-blob-type', 'BlockBlob') == 'BlockBlob')
+
+            def put(handler, data):
+                nonlocal lose_marker
+                path = handler.path
+                tag = handler.headers.get('x-ms-meta-cdse-upload')
+                match = handler.headers.get('If-Match')
+                absent = handler.headers.get('If-None-Match')
+                marker = data.startswith(marker_prefix)
+                headers = {}
+                if not authorize(handler) or not tag:
+                    status = 403
+                elif not marker:
+                    self.assertEqual(absent, '*')
+                    staged_paths.append(path)
+                    if len(staged_paths) == 3:
+                        late[path] = (data, tag)
+                        status = 503
+                    else:
+                        headers = install(path, data, tag)
+                        status = 201
+                else:
+                    attempts.append((path, match, absent))
+                    current = origin.responses.get(path, missing)
+                    if match and not absent and match == current[2].get('ETag'):
+                        _, rows = reservations()
+                        self.assertIn((current[2]['x-ms-version-id'], match, None), [row[1:] for row in rows])
+                        headers = install(path, data, tag)
+                        if lose_marker:
+                            lose_marker = False
+                            origin.responses[path] = (503, b'', {})
+                            handler.close_connection = True
+                            return
+                        status = 201
+                    elif absent == '*' and not match and current == missing:
+                        if path in late:
+                            install(path, *late.pop(path))
+                            status = 412
+                        else:
+                            headers = install(path, data, tag)
+                            status = 201
+                    else:
+                        status = 412
+                handler.send_response(status)
+                for header, value in headers.items():
+                    handler.send_header(header, value)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+
+            def run(command, op, status, *, source=None, replace=False, loopback=True):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_AZURE_'))}
+                env.update(CDSE_DEBUG_TEST_AZURE_ORG_KEY=AUTH['orgKey'], CDSE_DEFAULT_ENC_ALG='aes-256-cbc')
+                env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
+                args = [SERVER, f'--{command}-azure-upload', self.data, *scope, 'azure-reserved', op]
+                if source:
+                    args.append(source)
+                if replace:
+                    args.append('replace')
+                result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                label = {'stage': 'staging', 'publish': 'publication', 'cancel': 'reservation'}[command]
+                self.assertIn(f'Azure {label} status {status}\n'.encode(), result.stdout, result.stderr.decode())
+                self.assertEqual(result.returncode, int(status >= 300))
+
+            origin.authenticate, origin.s3_put = authorize, put
+            with self.engine(**settings) as port:
+                self.storage(port, 'POST', 'https-archive', scope[2])
+                run('cancel', replacement, 405, loopback=False)
+                run('cancel', replacement, 404)
+                run('stage', created, 202, source=original)
+                run('publish', created, 201, source=original)
+                run('cancel', created, 409)
+                run('stage', replacement, 503, source=update, replace=True)
+                published, first, second = staged_paths
+                published_data = origin.responses[published]
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    name, = db.execute('SELECT name FROM archive_write_parts WHERE operation=? AND part=3',
+                                       (replacement,)).fetchone()
+                third = second.rsplit('/', 1)[0] + '/' + name
+                first_data = origin.responses[first]
+                first_version = exact(first, first_data[2])
+                origin.responses[second] = origin.responses[third] = missing
+                bad_pin = (200, first_data[1], {**first_data[2], 'ETag': '"wrong"'})
+                origin.responses[first_version] = bad_pin
+                run('cancel', replacement, 503)
+                first_identity = (first_data[2]['x-ms-version-id'], first_data[2]['ETag'])
+                self.assertEqual(reservations(), (2, [(1, *first_identity, None)]))
+                self.assertEqual(attempts, [])
+                run('publish', replacement, 409, source=update, replace=True)
+                origin.responses[first_version] = first_data
+                run('cancel', replacement, 503)
+                self.assertEqual(attempts, [(first, first_identity[1], None)])
+                self.assertEqual(reservations(), (2, [(1, *first_identity, None)]))
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+
+            with self.engine(**settings) as port:
+                first_marker = next(value for value in versions.values() if value[1].startswith(marker_prefix))
+                origin.responses[first] = first_marker
+                origin.responses[second] = (200, b'foreign blob',
+                                            {'x-ms-version-id': 'foreign', 'ETag': '"foreign"',
+                                             'x-ms-meta-cdse-upload': 'f' * 64})
+                run('cancel', replacement, 503)
+                self.assertEqual(reservations(), (2, [(1, *first_identity, first_marker[2]['x-ms-version-id'])]))
+                origin.responses[second] = (404, b'', {'x-ms-error-code': 'ContainerNotFound'})
+                run('cancel', replacement, 503)
+                self.assertEqual(len(attempts), 1)
+                origin.responses[second] = missing
+                run('cancel', replacement, 202)
+                state, rows = reservations()
+                self.assertEqual(state, 2)
+                self.assertEqual([row[0] for row in rows], [1, 2, 3])
+                self.assertEqual([row[3] for row in rows],
+                                 [origin.responses[path][2]['x-ms-version-id'] for path in (first, second, third)])
+                self.assertEqual(attempts, [(first, first_identity[1], None), (second, None, '*'),
+                                            (second, rows[1][2], None), (third, None, '*')])
+                self.assertTrue(rows[1][1] and rows[1][2])
+                self.assertEqual(rows[2][1:3], (None, None))
+                self.assertEqual(origin.responses[first_version], first_data)
+                self.assertEqual(origin.responses[published], published_data)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                run('stage', replacement, 409, source=update, replace=True)
+                marker_pin = exact(first, first_marker[2])
+                origin.responses[marker_pin] = (200, first_marker[1], {**first_marker[2], 'ETag': '"wrong"'})
+                run('cancel', replacement, 503)
+                self.assertEqual(reservations(), (state, rows))
+                origin.responses[marker_pin] = first_marker
+                run('cancel', replacement, 202)
+                self.assertEqual(reservations(), (state, rows))
+                self.assertEqual(len(attempts), 4)
+                self.assertEqual(origin.deletes, [])
+
     def test_gcs_generation_pinned_reads(self):
         self.check_pinned_bearer_archive(
             'gcs', 'gs://example-cold-bucket/protected/cold/', 'example-cold-bucket.storage.googleapis.com',
