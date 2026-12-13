@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.8
+# Caume Data Security Engine (CaumeDSE) version 2.85.9
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1384,10 +1384,46 @@ retention and soft-delete behavior still require sandbox validation.
 Keep the `azure-managed` scope active for DEBUG readback. GET and HEAD use
 its catalog pins and require a matching version, ETag, digest, and part MAC.
 They return `503` if a pin is missing or verification fails. These DEBUG
-commands require the loopback TLS origin and a private test data directory.
-Public Azure archive routes remain read-only. Live Azure write validation
-remains pending.
+commands require a private test data directory and either the loopback TLS
+origin or the exact sandbox scope below. Public Azure archive routes remain
+read-only.
 [Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
+
+###### Run the Azure write sandbox acceptance test
+
+Use a dedicated private container in a versioning-enabled Azure Storage
+account on the public Azure cloud. Sign in to the Azure CLI with an Entra
+identity that can read the account's Blob service properties and list, read,
+write, and delete blobs and previous versions in the sandbox container.
+`Storage Blob Data Owner` scoped to the container includes the version-delete
+permission. Use a container without legal holds or immutability policies
+that would prevent retiring the canary versions.
+[Azure versioning and RBAC](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview)
+
+From the HTTPS-enabled DEBUG build directory, substitute your sandbox values
+and run:
+
+```bash
+CDSE_TEST_AZURE_WRITE_SANDBOX=1 \
+CDSE_TEST_AZURE_SUBSCRIPTION=00000000-0000-0000-0000-000000000000 \
+CDSE_TEST_AZURE_RESOURCE_GROUP=example-sandbox \
+CDSE_TEST_AZURE_ACCOUNT=examplecdsesandbox \
+CDSE_TEST_AZURE_CONTAINER=cdse-write-test \
+python3 /path/to/source/TEST/test_https_archive.py -v HTTPSArchiveTests.test_azure_write_sandbox
+```
+
+The harness puts a short-lived bearer token in a private fixture file
+and selects a fresh `caumedse-acceptance/<uuid>/` prefix. It checks versioning
+and reads the soft-delete setting before staging the canary. The DEBUG
+executable accepts `CDSE_DEBUG_TEST_AZURE_SANDBOX_SCOPE` only for the identical
+registered `azure-managed` scope and refuses to combine it with a loopback
+origin. After publication, the test compares pins and ETags to an independent
+Azure listing. It verifies reservation and retirement across restart, including
+soft-deleted inventory when the account enables retention. Teardown targets
+the printed run prefix and removes its active canary objects conditionally.
+Soft-deleted versions expire under the account policy. An interrupted run
+may leave canary versions under the printed prefix.
+[Azure List Blobs](https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs)
 
 ##### Read-only Google Cloud Storage archives
 
