@@ -2,6 +2,7 @@
 """Exercise the optional archive through the DEBUG engine and a local TLS origin."""
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import hmac
 import csv
@@ -567,7 +568,7 @@ class HTTPSArchiveTests(unittest.TestCase):
         plaintext = PLAINTEXT * 300
         upload.write_bytes(plaintext)
         upload.chmod(0o600)
-        operation, replacement = 'a' * 32, 'b' * 32
+        operation, replacement, recreated = 'a' * 32, 'b' * 32, 'd' * 32
         updated = b'azure replacement\0\x93\n' * 300
         replace_file = self.root / 'replacement'
         replace_file.write_bytes(updated)
@@ -578,7 +579,8 @@ class HTTPSArchiveTests(unittest.TestCase):
             with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
                 return db.execute('SELECT p.name,p.sealed,r.digest,r.tag,r.version,r.etag FROM archive_write_parts p '
                                   'JOIN archive_azure_upload_receipts r USING(slot,operation,part) '
-                                  'WHERE p.operation IN (?,?) ORDER BY p.operation,p.part', (operation, replacement)).fetchall()
+                                  'WHERE p.operation IN (?,?,?) ORDER BY p.operation,p.part',
+                                  (operation, replacement, recreated)).fetchall()
 
         def published(operation_id=operation):
             with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
@@ -637,8 +639,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                 if loopback:
                     env.update(settings)
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
-                command = {'delete': '--stage-azure-delete', 'reserve': '--reserve-azure-delete'}.get(
-                    action, f'--{action}-azure-upload')
+                command = {'delete': '--stage-azure-delete', 'reserve': '--reserve-azure-delete',
+                           'cleanup': '--cleanup-azure-delete'}.get(action, f'--{action}-azure-upload')
                 args = [SERVER, command, self.data, *scope, 'azure-stage', operation_id]
                 if action in ('stage', 'publish'):
                     args.append(source)
@@ -646,7 +648,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                         args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
                 label = {'stage': 'staging', 'publish': 'publication', 'delete': 'delete intent',
-                         'reserve': 'reservation'}[action]
+                         'reserve': 'reservation', 'cleanup': 'cleanup'}[action]
                 self.assertIn(f'Azure {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300))
 
@@ -908,6 +910,12 @@ class HTTPSArchiveTests(unittest.TestCase):
                     try:
                         self.assertTrue(reading.wait(10), 'reader did not reach the published blob version')
                         run_upload('delete', 202, operation_id=deletion)
+                        directory = os.open(self.data, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        finally:
+                            os.close(directory)
                         self.assertEqual(self.request(port, 'GET', content)[0], 404)
                         self.assertEqual(self.request(port, 'HEAD', content)[0], 404)
                     finally:
@@ -946,10 +954,16 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('reserve', 409, operation_id=deletion, scopes=overlapping)
                 run_upload('reserve', 409, operation_id=replacement)
                 run_upload('reserve', 404, operation_id='d' * 32)
+                run_upload('cleanup', 405, operation_id=deletion, loopback=False)
+                run_upload('cleanup', 405, operation_id=deletion, scopes=read_only)
+                run_upload('cleanup', 409, operation_id=deletion, scopes=overlapping)
+                run_upload('cleanup', 409, operation_id=replacement)
+                run_upload('cleanup', 404, operation_id=recreated)
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
                     placeholders = ','.join('?' for _ in published_row)
                     db.execute(f'INSERT INTO documents VALUES ({placeholders})', published_row)
                 run_upload('reserve', 503, operation_id=deletion)
+                run_upload('cleanup', 503, operation_id=deletion)
                 self.assertEqual(origin.requests[start:], [])
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
                     db.execute('DELETE FROM documents WHERE id=?', (published_row[0],))
@@ -1044,6 +1058,93 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(published(), (1, expected_pins))
                 self.assertEqual(published(replacement), (1, new_records))
                 self.assertEqual(origin.deletes, [])
+
+                start = len(origin.requests)
+                directory = os.open(self.data, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    run_upload('cleanup', 503, operation_id=deletion)
+                finally:
+                    os.close(directory)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(origin.deletes, [])
+
+                last_marker_path, last_marker = markers[second]
+                origin.responses[last_marker_path] = missing
+                run_upload('cleanup', 503, operation_id=deletion)
+                self.assertEqual(origin.deletes, [])
+                origin.responses[last_marker_path] = last_marker
+                prior_versions = {path: origin.responses[path] for path in (first_pin, pin)}
+                marker_versions = {path: value for path, (_, value) in markers.items()}
+                marker_versions.update(markers.values())
+                unrelated = first + '?versionid=unrelated-version'
+                origin.responses[unrelated] = foreign
+                data_versions = dict(zip(new_pins, (blobs[path] for path in new_paths)))
+                deny_second = True
+
+                def delete(handler):
+                    path = handler.path
+                    origin.deletes.append(path)
+                    expected = data_versions.get(path)
+                    if (not authorize(handler) or not expected or
+                        handler.headers.get('If-Match') != expected[2]['ETag'] or
+                        'x-ms-delete-snapshots' in handler.headers):
+                        status = 412
+                    elif path == new_pins[0]:
+                        origin.responses[path] = (503, b'', {})
+                        handler.close_connection = True
+                        return
+                    elif deny_second:
+                        status = 403
+                    else:
+                        origin.responses[path] = missing
+                        status = 202
+                    handler.send_response(status)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                origin.s3_delete = delete
+                run_upload('cleanup', 503, operation_id=deletion)
+                self.assertEqual(origin.deletes, new_pins[:1])
+                self.assertEqual(origin.responses[new_pins[1]], data_versions[new_pins[1]])
+
+            with self.engine(**settings) as port:
+                origin.responses[new_pins[0]] = (404, b'', {'x-ms-error-code': 'ContainerNotFound'})
+                run_upload('cleanup', 503, operation_id=deletion)
+                self.assertEqual(origin.deletes, new_pins[:1])
+                origin.responses[new_pins[0]] = missing
+                run_upload('cleanup', 503, operation_id=deletion)
+                self.assertEqual(origin.deletes, new_pins)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (deletion,)).fetchone(), (2,))
+                run_upload('stage', 409, operation_id=recreated)
+                deny_second = False
+                run_upload('cleanup', 204, operation_id=deletion)
+                self.assertEqual(origin.deletes, new_pins + new_pins[1:])
+                self.assertEqual([origin.responses[path] for path in new_pins], [missing, missing])
+                for path, response in {**prior_versions, **marker_versions, unrelated: foreign}.items():
+                    self.assertEqual(origin.responses[path], response)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (deletion,)).fetchone(), (3,))
+                    self.assertEqual(db.execute('SELECT length(sealed) FROM archive_write_parts WHERE operation=? '
+                                                'ORDER BY part', (deletion,)).fetchall(), [(0,), (0,)])
+                    self.assertEqual(db.execute('SELECT part,data_version,data_etag,marker_version FROM '
+                                                'archive_azure_reservations WHERE operation=? ORDER BY part',
+                                                (deletion,)).fetchall(), receipts)
+                    self.assertEqual(db.execute('SELECT count(*) FROM archive_azure_delete_parts WHERE operation=?',
+                                                (deletion,)).fetchone(), (2,))
+                start = len(origin.requests)
+                run_upload('cleanup', 204, operation_id=deletion)
+                run_upload('delete', 204, operation_id=deletion)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                origin.s3_put = put
+                run_upload('stage', 202, operation_id=recreated)
+                self.assertEqual(len(blobs), 6)
+                run_upload('publish', 201, operation_id=recreated)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
 
     def test_azure_cancellation_reserves_only_owned_staged_names(self):
         if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':

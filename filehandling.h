@@ -71,7 +71,7 @@ typedef enum { cmeArchiveDebugDeleteNone, cmeArchiveDebugDeleteStage, cmeArchive
 int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,
                         const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
                         cmeArchiveDebugDeleteMode deleteMode);
-int cmeS3ArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *fd);
+int cmeCloudArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *fd);
 int cmeS3DebugUpload(const char *org, const char *storage, const char *base, const char *document,
                     const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
                     cmeArchiveDebugDeleteMode deleteMode);

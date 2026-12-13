@@ -2894,7 +2894,7 @@ static int cmeWebServiceHTTPSArchive(char **responseText, char **responseFilePat
     if (now<0) return(503);
     deadline=now+(columnFiles ? 30000 : cmeHTTPSArchiveTimeoutMs);
 #if defined(DEBUG) && defined(CDSE_ENABLE_HTTPS_STORAGE)
-    if (cmeS3ArchiveLock(scope,0,&archiveLock)) goto done;
+    if (cmeCloudArchiveLock(scope,0,&archiveLock)) goto done;
 #endif
     values[3]=elements[7];
     used=snprintf(dbPath,sizeof(dbPath),"%s%s",cmeDefaultFilePath,cmeDefaultResourcesDBName);

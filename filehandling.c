@@ -1094,12 +1094,12 @@ static const cmeArchiveReceipt *cmeArchiveFindReceipt(const cmeHTTPSStorageScope
     return(NULL);
 }
 #ifdef DEBUG
-int cmeS3ArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *fd)
+int cmeCloudArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *fd)
 {
     int directory;
 
     *fd=-1;
-    if (!scope->managedS3) return(0);
+    if (!scope->managedS3 && !scope->managedAzure) return(0);
     /* Share a lock across the DEBUG web worker and cleanup processes. */
     directory=open(cmeDefaultFilePath,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (directory<0) return(1);
@@ -2479,9 +2479,9 @@ static int cmeArchiveCleanupCloud(sqlite3 *db, const cmeArchiveWrite *write, int
     deadline+=cmeArchiveWriteTimeoutMs;
     count=cmeArchivePartCount(db,write);
     if (!count) return(503);
-    if (write->scope->managedAzure && cmeArchiveCheckRetiredParts(db,write,count)) return(503);
-    if (write->action==cmeHTTPSArchiveDelete &&
-        (cmeS3ArchiveLock(write->scope,1,lock) || cmeArchiveCheckRetiredParts(db,write,count))) return(503);
+    if (write->action==cmeHTTPSArchiveDelete && cmeCloudArchiveLock(write->scope,1,lock)) return(503);
+    if ((write->action==cmeHTTPSArchiveDelete || write->scope->managedAzure) &&
+        cmeArchiveCheckRetiredParts(db,write,count)) return(503);
     if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline))) return(503);
     // Preflight the complete reservation set before deleting any data.
     for (part=1;part<=count;part++)
@@ -2637,10 +2637,10 @@ int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, 
         ((!filename || publish || replace || deleteMode!=cmeArchiveDebugDeleteNone) && !scope->managedAzure) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
-    if (deleteMode==cmeArchiveDebugDeleteStage || deleteMode==cmeArchiveDebugDeleteReserve)
+    if (deleteMode!=cmeArchiveDebugDeleteNone)
         return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
-            deleteMode==cmeArchiveDebugDeleteStage ? cmeArchiveRunCloudDeleteIntent : cmeArchiveRunCloudReserve));
-    if (deleteMode!=cmeArchiveDebugDeleteNone) return(405);
+            deleteMode==cmeArchiveDebugDeleteStage ? cmeArchiveRunCloudDeleteIntent :
+            (deleteMode==cmeArchiveDebugDeleteCleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve)));
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
         cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
