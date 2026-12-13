@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.3
+# Caume Data Security Engine (CaumeDSE) version 2.85.4
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1322,11 +1322,23 @@ new part. A failed or stale replacement leaves the original registration and
 pins readable. Successful publication and exact retries return `200`. The old
 pins and blob versions are retained for readers already using them.
 
+To cancel a staged create or replacement in the DEBUG `azure-managed` scope,
+run `--cancel-azure-upload PRIVATE_DIRECTORY ORG STORAGE AZURE_PREFIX DOCUMENT OPERATION`.
+The command records cancellation intent before contacting the origin and
+blocks further staging or publication for that operation. It reserves each
+absent name with `If-None-Match: *`. When an owned staged blob exists, it
+records its version and ETag, verifies that exact version, and writes the
+marker with `If-Match` using the recorded ETag. A retry can recover a lost
+marker acknowledgement by checking the current marker and its exact version.
+The command returns `202` when all names are reserved. The operation stays
+in cancellation until physical cleanup is available. The existing published
+archive remains readable during cancellation of a staged replacement.
+
 Keep the `azure-managed` scope active for DEBUG readback. GET and HEAD use
 its catalog pins and require a matching version, ETag, digest, and part MAC.
 They return `503` if a pin is missing or verification fails. Both DEBUG
 commands require the loopback TLS origin and a private test data directory.
-Public Azure archive routes remain read-only. Cleanup and live Azure write
+Public Azure archive routes remain read-only. Physical cleanup and live Azure write
 validation remain pending.
 [Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
 
