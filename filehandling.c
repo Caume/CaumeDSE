@@ -1211,7 +1211,7 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
 enum { cmeArchivePending, cmeArchivePublished, cmeArchiveCancelling, cmeArchiveCancelled };
 enum { cmeArchiveWriteTimeoutMs=20000 };
 enum { cmeArchiveRunPublic, cmeArchiveRunCloudStage, cmeArchiveRunCloudPublish, cmeArchiveRunCloudReserve,
-       cmeArchiveRunCloudCleanup, cmeArchiveRunS3DeleteIntent };
+       cmeArchiveRunCloudCleanup, cmeArchiveRunCloudDeleteIntent };
 
 typedef struct
 {
@@ -1575,18 +1575,26 @@ done:
 }
 
 #ifdef DEBUG
-static int cmeArchiveS3StageDeletePart(sqlite3 *db, const cmeArchiveWrite *write, const char *scopeHash,
+static int cmeArchiveStageCloudDeletePart(sqlite3 *db, const cmeArchiveWrite *write, const char *scopeHash,
                                       char *sourceOperation, const char *name, int part, int count,
                                       cmeHTTPSStorageBuffer *buffer, int64_t deadline)
 {
     sqlite3_stmt *pin=NULL,*receipt=NULL;
     cmeArchiveWrite source=*write;
-    const char *version,*digest,*tag;
+    const char *version,*digest,*tag,*etag=NULL;
     char calculatedDigest[65],*calculatedTag=NULL;
     cmeArchiveTransfer read={.reservation=1};
-    int result=1;
+    int result=1,azure=write->scope->managedAzure;
 
-    if (sqlite3_prepare_v2(db,"SELECT p.operation,p.version,p.digest,u.tag "
+    if (sqlite3_prepare_v2(db,azure ?
+            "SELECT p.operation,p.version,p.digest,u.tag,p.etag "
+            "FROM archive_azure_published_parts p JOIN archive_azure_upload_receipts u USING(slot,operation,part) "
+            "JOIN archive_writes w USING(slot,operation) "
+            "WHERE p.scope=?1 AND p.slot=?2 AND p.name=?3 AND p.part=?4 AND w.owner=?5 AND w.state=?6 "
+            "AND p.version=u.version AND p.digest=u.digest AND p.etag=u.etag "
+            "AND ?7=(SELECT count(*) FROM archive_azure_published_parts "
+            "WHERE slot=p.slot AND operation=p.operation AND scope=p.scope)" :
+            "SELECT p.operation,p.version,p.digest,u.tag "
             "FROM archive_s3_published_parts p JOIN archive_s3_upload_receipts u USING(slot,operation,part) "
             "JOIN archive_writes w USING(slot,operation) "
             "WHERE p.scope=?1 AND p.slot=?2 AND p.name=?3 AND p.part=?4 AND w.owner=?5 AND w.state=?6 "
@@ -1603,16 +1611,23 @@ static int cmeArchiveS3StageDeletePart(sqlite3 *db, const cmeArchiveWrite *write
     version=cmeS3CatalogText(pin,1,cmeArchiveMaxVersionBytes);
     digest=cmeS3CatalogText(pin,2,64);
     tag=cmeS3CatalogText(pin,3,64);
+    if (azure)
+    {
+        etag=cmeS3CatalogText(pin,4,cmeS3MaxETagBytes);
+        if (!etag || !cmeS3ETagValid(etag)) goto done;
+    }
     if (!source.operation || strspn(source.operation,"0123456789abcdef")!=32 ||
         (*sourceOperation && strcmp(sourceOperation,source.operation)) ||
         !version || !cmeArchiveVersionValid(version) || !digest || strlen(digest)!=64 || !tag || strlen(tag)!=64) goto done;
     read.version=version;
     read.tag=tag;
     if (cmeHTTPSStorageTransfer(write->scope,name,buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read)!=200 ||
-        !buffer->used || !*read.returnedETag ||
+        !buffer->used || !*read.returnedETag || (azure && strcmp(etag,read.returnedETag)) ||
         cmeArchiveCloudProof(&source,name,buffer->bytes,(int)buffer->used,calculatedDigest,&calculatedTag) ||
         !calculatedTag || CRYPTO_memcmp(calculatedDigest,digest,64) || CRYPTO_memcmp(calculatedTag,tag,64)) goto done;
-    if (sqlite3_prepare_v2(db,"INSERT INTO archive_s3_delete_parts "
+    if (sqlite3_prepare_v2(db,azure ? "INSERT INTO archive_azure_delete_parts "
+            "(slot,operation,part,source_operation,version,etag,digest,tag) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)" :
+            "INSERT INTO archive_s3_delete_parts "
             "(slot,operation,part,source_operation,version,etag,digest,tag) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             -1,&receipt,NULL)!=SQLITE_OK || cmeArchiveBindOperation(receipt,write) ||
         sqlite3_bind_int(receipt,3,part)!=SQLITE_OK ||
@@ -1643,7 +1658,8 @@ static int cmeArchiveStageDeletion(sqlite3 *db, const cmeArchiveWrite *write, co
     int i,size,length,result=1;
 #ifdef DEBUG
     char scopeHash[65],sourceOperation[33]={0};
-    if (write->scope->managedS3 && cmeArchiveScopeHash(write->scope,scopeHash)) return(1);
+    int managedCloud=write->scope->managedS3 || write->scope->managedAzure;
+    if (managedCloud && cmeArchiveScopeHash(write->scope,scopeHash)) return(1);
 #endif
 
     if (deadline<0 || cmeHTTPSStorageInventory(rows->data,rows->columns,rows->count,parts,0)) return(1);
@@ -1658,10 +1674,10 @@ static int cmeArchiveStageDeletion(sqlite3 *db, const cmeArchiveWrite *write, co
         salt=parts[i][cmeIDDanydb_salt];
         mac=parts[i][cmeIDDResourcesDBDocuments_partMAC];
 #ifdef DEBUG
-        if (write->scope->managedS3)
+        if (managedCloud)
         {
             cmeHTTPSStorageBuffer buffer={ciphertext,sizeof(ciphertext),0};
-            if (cmeArchiveS3StageDeletePart(db,write,scopeHash,sourceOperation,name,i+1,rows->count,&buffer,deadline)) goto done;
+            if (cmeArchiveStageCloudDeletePart(db,write,scopeHash,sourceOperation,name,i+1,rows->count,&buffer,deadline)) goto done;
             size=(int)buffer.used;
         }
         else
@@ -2535,7 +2551,12 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
         if (!result) result=(state<0 ? 404 : (state==cmeArchiveCancelling ? cmeArchiveReserveCloud(db,&write) : 409));
         goto done;
     }
-    if (mode==cmeArchiveRunS3DeleteIntent && sqlite3_exec(db,"CREATE TABLE IF NOT EXISTS archive_s3_delete_parts ("
+    if (mode==cmeArchiveRunCloudDeleteIntent && sqlite3_exec(db,scope->managedAzure ?
+        "CREATE TABLE IF NOT EXISTS archive_azure_delete_parts ("
+        "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,source_operation TEXT NOT NULL,"
+        "version TEXT NOT NULL,etag TEXT NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
+        "PRIMARY KEY(slot,operation,part));" :
+        "CREATE TABLE IF NOT EXISTS archive_s3_delete_parts ("
         "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,source_operation TEXT NOT NULL,"
         "version TEXT NOT NULL,etag TEXT NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
         "PRIMARY KEY(slot,operation,part));",NULL,NULL,NULL)!=SQLITE_OK) goto done;
@@ -2546,7 +2567,7 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
     if (result) goto done;
     result=503;
 #ifdef DEBUG
-    if (mode==cmeArchiveRunS3DeleteIntent)
+    if (mode==cmeArchiveRunCloudDeleteIntent)
     {
         if (sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK) result=202;
         goto done;
@@ -2589,13 +2610,16 @@ done:
 
 #ifdef DEBUG
 int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,
-                        const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup)
+                        const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
+                        int deleting)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
     if (!scope || scope->provider!=cmeArchiveAzure || scope->receipts || !cmeCloudTestOrigins[cmeArchiveAzure].ca ||
-        ((!filename || publish || replace) && !scope->managedAzure) ||
+        ((!filename || publish || replace || deleting) && !scope->managedAzure) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
+    if (deleting) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
+        cmeArchiveRunCloudDeleteIntent));
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
         cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
@@ -2613,7 +2637,7 @@ int cmeS3DebugUpload(const char *org, const char *storage, const char *base, con
         strspn(operation,"0123456789abcdef")!=32) return(405);
     if (deleteMode!=cmeS3DebugDeleteNone)
         return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
-            deleteMode==cmeS3DebugDeleteStage ? cmeArchiveRunS3DeleteIntent :
+            deleteMode==cmeS3DebugDeleteStage ? cmeArchiveRunCloudDeleteIntent :
             (deleteMode==cmeS3DebugDeleteCleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve)));
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
         cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));

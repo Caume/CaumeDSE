@@ -629,16 +629,22 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def run_upload(action, expected, *, loopback=True, operation_id=operation, source=upload, replace=False):
+            def run_upload(action, expected, *, loopback=True, operation_id=operation, source=upload, replace=False,
+                           scopes=manifest):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_AZURE_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_AZURE_ORG_KEY=AUTH['orgKey'])
-                env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
-                args = [SERVER, f'--{action}-azure-upload', self.data, *scope, 'azure-stage', operation_id, source]
-                if replace:
-                    args.append('replace')
+                if loopback:
+                    env.update(settings)
+                env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
+                command = '--stage-azure-delete' if action == 'delete' else f'--{action}-azure-upload'
+                args = [SERVER, command, self.data, *scope, 'azure-stage', operation_id]
+                if action != 'delete':
+                    args.append(source)
+                    if replace:
+                        args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = 'staging' if action == 'stage' else 'publication'
+                label = {'stage': 'staging', 'publish': 'publication', 'delete': 'delete intent'}[action]
                 self.assertIn(f'Azure {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300))
 
@@ -819,11 +825,118 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
                 self.assertEqual(origin.requests[start:], new_pins * 2)
 
+                deletion = 'c' * 32
+                self.assertEqual(self.request(port, 'DELETE', content, operation=deletion)[0], 405)
+                start = len(origin.requests)
+                run_upload('delete', 405, loopback=False, operation_id=deletion)
+                run_upload('delete', 409, operation_id=replacement)
+                read_only = self.root / 'read-only-scopes.tsv'
+                self.write_scopes(read_only, (*scope, '', '', token_file, 'azure'))
+                run_upload('delete', 405, operation_id=deletion, scopes=read_only)
+                overlapping = self.root / 'overlapping-scopes.tsv'
+                self.write_scopes(overlapping, (*scope, '', '', token_file, 'azure-managed'),
+                                  (scope[0], 'OtherArchive', scope[2] + 'subprefix/', '', '', token_file, 'azure'))
+                run_upload('delete', 409, operation_id=deletion, scopes=overlapping)
+                self.assertEqual(origin.requests[start:], [])
+
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    missing_pin = db.execute('SELECT * FROM archive_azure_published_parts WHERE operation=? AND part=2',
+                                             (replacement,)).fetchone()
                     db.execute('DELETE FROM archive_azure_published_parts WHERE operation=? AND part=2', (replacement,))
                 start = len(origin.requests)
                 self.assertEqual(self.request(port, 'HEAD', content)[0], 503)
                 self.assertEqual(origin.requests[start:], new_pins[:1])
+                start = len(origin.requests)
+                run_upload('delete', 503, operation_id=deletion)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('INSERT INTO archive_azure_published_parts VALUES (?,?,?,?,?,?,?,?)', missing_pin)
+                    # Reuse a protected field from the same row to give the copy a different type.
+                    columns = [column[1] for column in db.execute('PRAGMA table_info(documents)')]
+                    values = ['NULL' if name == 'id' else 'columnId' if name == 'type' else name for name in columns]
+                    alias = db.execute(f'INSERT INTO documents SELECT {",".join(values)} '
+                                       'FROM documents ORDER BY id LIMIT 1').lastrowid
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                start = len(origin.requests)
+                run_upload('delete', 503, operation_id=deletion)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('DELETE FROM documents WHERE id=?', (alias,))
+
+                last_path = new_pins[-1]
+                good = origin.responses[last_path]
+                for changed_headers in ({'ETag': '"different"'}, {'x-ms-meta-cdse-upload': 'f' * 64}):
+                    origin.responses[last_path] = (200, good[1], {**good[2], **changed_headers})
+                    start = len(origin.requests)
+                    run_upload('delete', 503, operation_id=deletion)
+                    self.assertEqual(origin.requests[start:], new_pins)
+                    origin.responses[last_path] = good
+                    self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                        self.assertIsNone(db.execute('SELECT 1 FROM archive_writes WHERE operation=?',
+                                                     (deletion,)).fetchone())
+                        self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master "
+                                                     "WHERE name='archive_azure_delete_parts'").fetchone())
+
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute("CREATE TRIGGER refuse_removal BEFORE DELETE ON documents "
+                               "BEGIN SELECT RAISE(ABORT,'fixture catalog failure'); END")
+                start = len(origin.requests)
+                run_upload('delete', 503, operation_id=deletion)
+                self.assertEqual(origin.requests[start:], new_pins)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    self.assertIsNone(db.execute('SELECT 1 FROM archive_writes WHERE operation=?',
+                                                 (deletion,)).fetchone())
+                    self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master "
+                                                 "WHERE name='archive_azure_delete_parts'").fetchone())
+                    db.execute('DROP TRIGGER refuse_removal')
+
+                reading, resume = threading.Event(), threading.Event()
+
+                def pause_reader():
+                    if not reading.is_set():
+                        reading.set()
+                        resume.wait(20)
+
+                origin.observe = pause_reader
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    old_reader = executor.submit(self.request, port, 'GET', content, timeout=25)
+                    try:
+                        self.assertTrue(reading.wait(10), 'reader did not reach the published blob version')
+                        run_upload('delete', 202, operation_id=deletion)
+                        self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                        self.assertEqual(self.request(port, 'HEAD', content)[0], 404)
+                    finally:
+                        resume.set()
+                        origin.observe = None
+                    self.assertEqual(old_reader.result(timeout=25)[::2], (200, updated))
+
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (deletion,)).fetchone(), (2,))
+                    inventory = db.execute(
+                        'SELECT p.name,d.source_operation,d.version,d.etag,d.digest,d.tag,p.sealed '
+                        'FROM archive_azure_delete_parts d JOIN archive_write_parts p USING(slot,operation,part) '
+                        'WHERE d.operation=? ORDER BY part', (deletion,)).fetchall()
+                self.assertEqual(inventory, [
+                    (path.rsplit('/', 1)[1], replacement, headers['x-ms-version-id'], headers['ETag'],
+                     hashlib.sha256(body).hexdigest(), headers['x-ms-meta-cdse-upload'], body)
+                    for path, (_, body, headers) in ((path, blobs[path]) for path in new_paths)
+                ])
+                self.assertEqual(published(), (1, expected_pins))
+                self.assertEqual(published(replacement), (1, new_records))
+                self.assertEqual(origin.deletes, [])
+                self.assertEqual(len(uploads), 7)
+
+            with self.engine(**settings) as port:
+                start = len(origin.requests)
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                run_upload('delete', 202, operation_id=deletion)
+                run_upload('delete', 404, operation_id='d' * 32)
+                run_upload('stage', 409, operation_id='d' * 32)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(origin.deletes, [])
 
     def test_azure_cancellation_reserves_only_owned_staged_names(self):
         if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':

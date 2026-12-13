@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.5
+# Caume Data Security Engine (CaumeDSE) version 2.85.6
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1346,12 +1346,24 @@ from versioned reads. Live account retention and soft-delete behavior require
 separate validation.
 [Azure Delete Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-blob)
 
+To record deletion of a published DEBUG archive, run
+`--stage-azure-delete PRIVATE_DIRECTORY ORG STORAGE AZURE_PREFIX DOCUMENT OPERATION`
+with a new operation ID. The command requires a prefix without overlapping
+configured scopes and checks that no other catalog registration in the storage
+scope uses the parts. It verifies the active pins against their upload receipts,
+fetches the exact versions, and checks each ETag, ownership tag, sealed digest,
+and part MAC. One transaction records the verified inventory and removes the
+document registration. A failed check leaves the registration readable. The
+command returns `202` on acceptance and on an exact retry after restart.
+Existing readers can finish using the retained pins and blob versions. The
+document slot remains reserved pending a future cleanup step.
+
 Keep the `azure-managed` scope active for DEBUG readback. GET and HEAD use
 its catalog pins and require a matching version, ETag, digest, and part MAC.
 They return `503` if a pin is missing or verification fails. These DEBUG
 commands require the loopback TLS origin and a private test data directory.
-Public Azure archive routes remain read-only. Deletion of published documents
-and live Azure write validation remain pending.
+Public Azure archive routes remain read-only. Reservations and physical cleanup
+for published deletions and live Azure write validation remain pending.
 [Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
 
 ##### Read-only Google Cloud Storage archives
