@@ -114,7 +114,8 @@ int main(int argc, char *argv[], char *env[])
         else if (((!strcmp(argv[1],"--cancel-s3-upload") || !strcmp(argv[1],"--cleanup-s3-upload") ||
                    !strcmp(argv[1],"--stage-s3-delete") || !strcmp(argv[1],"--reserve-s3-delete") ||
                    !strcmp(argv[1],"--cleanup-s3-delete") || !strcmp(argv[1],"--cancel-azure-upload") ||
-                   !strcmp(argv[1],"--cleanup-azure-upload") || !strcmp(argv[1],"--stage-azure-delete")) && argc==8) ||
+                   !strcmp(argv[1],"--cleanup-azure-upload") || !strcmp(argv[1],"--stage-azure-delete") ||
+                   !strcmp(argv[1],"--reserve-azure-delete")) && argc==8) ||
                  ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload") ||
                    !strcmp(argv[1],"--stage-azure-upload") || !strcmp(argv[1],"--publish-azure-upload")) &&
                   (argc==9 || (argc==10 && !strcmp(argv[9],"replace")))))
@@ -183,22 +184,23 @@ int main(int argc, char *argv[], char *env[])
         int publish=!strcmp(s3Command,"--publish-s3-upload");
         int deleteCleanup=!strcmp(s3Command,"--cleanup-s3-delete");
         int cleanup=deleteCleanup || !strcmp(s3Command,"--cleanup-s3-upload");
-        cmeS3DebugDeleteMode deleteMode=!strcmp(s3Command,"--stage-s3-delete") ? cmeS3DebugDeleteStage :
-            (!strcmp(s3Command,"--reserve-s3-delete") ? cmeS3DebugDeleteReserve :
-            (deleteCleanup ? cmeS3DebugDeleteCleanup : cmeS3DebugDeleteNone));
-        const char *label=deleteMode==cmeS3DebugDeleteStage ? "delete intent" : (cleanup ? "cleanup" :
+        cmeArchiveDebugDeleteMode deleteMode=!strcmp(s3Command,"--stage-s3-delete") ? cmeArchiveDebugDeleteStage :
+            (!strcmp(s3Command,"--reserve-s3-delete") ? cmeArchiveDebugDeleteReserve :
+            (deleteCleanup ? cmeArchiveDebugDeleteCleanup : cmeArchiveDebugDeleteNone));
+        const char *label=deleteMode==cmeArchiveDebugDeleteStage ? "delete intent" : (cleanup ? "cleanup" :
                           (argc==8 ? "reservation" : (publish ? "publication" : "staging")));
         cmeHTTPSStorageInit();
         if (!strcmp(s3Command,"--stage-azure-upload") || !strcmp(s3Command,"--publish-azure-upload") ||
             !strcmp(s3Command,"--cancel-azure-upload") || !strcmp(s3Command,"--cleanup-azure-upload") ||
-            !strcmp(s3Command,"--stage-azure-delete"))
+            !strcmp(s3Command,"--stage-azure-delete") || !strcmp(s3Command,"--reserve-azure-delete"))
         {
-            int deleting=!strcmp(s3Command,"--stage-azure-delete");
+            deleteMode=!strcmp(s3Command,"--stage-azure-delete") ? cmeArchiveDebugDeleteStage :
+                (!strcmp(s3Command,"--reserve-azure-delete") ? cmeArchiveDebugDeleteReserve : cmeArchiveDebugDeleteNone);
             publish=!strcmp(s3Command,"--publish-azure-upload");
             cleanup=!strcmp(s3Command,"--cleanup-azure-upload");
             result=cmeAzureDebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],
-                                       getenv("CDSE_DEBUG_TEST_AZURE_ORG_KEY"),publish,argc==10,cleanup,deleting);
-            label=deleting ? "delete intent" : (cleanup ? "cleanup" : (argc==8 ? "reservation" :
+                                       getenv("CDSE_DEBUG_TEST_AZURE_ORG_KEY"),publish,argc==10,cleanup,deleteMode);
+            label=deleteMode==cmeArchiveDebugDeleteStage ? "delete intent" : (cleanup ? "cleanup" : (argc==8 ? "reservation" :
                 (publish ? "publication" : "staging")));
             printf("Azure %s status %d\n",label,result);
             debugTestsFree();

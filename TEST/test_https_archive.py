@@ -637,14 +637,16 @@ class HTTPSArchiveTests(unittest.TestCase):
                 if loopback:
                     env.update(settings)
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
-                command = '--stage-azure-delete' if action == 'delete' else f'--{action}-azure-upload'
+                command = {'delete': '--stage-azure-delete', 'reserve': '--reserve-azure-delete'}.get(
+                    action, f'--{action}-azure-upload')
                 args = [SERVER, command, self.data, *scope, 'azure-stage', operation_id]
-                if action != 'delete':
+                if action in ('stage', 'publish'):
                     args.append(source)
                     if replace:
                         args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = {'stage': 'staging', 'publish': 'publication', 'delete': 'delete intent'}[action]
+                label = {'stage': 'staging', 'publish': 'publication', 'delete': 'delete intent',
+                         'reserve': 'reservation'}[action]
                 self.assertIn(f'Azure {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300))
 
@@ -891,6 +893,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                     self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master "
                                                  "WHERE name='archive_azure_delete_parts'").fetchone())
                     db.execute('DROP TRIGGER refuse_removal')
+                    published_row = db.execute('SELECT * FROM documents ORDER BY id LIMIT 1').fetchone()
 
                 reading, resume = threading.Event(), threading.Event()
 
@@ -936,6 +939,110 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('delete', 404, operation_id='d' * 32)
                 run_upload('stage', 409, operation_id='d' * 32)
                 self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(origin.deletes, [])
+
+                run_upload('reserve', 405, operation_id=deletion, loopback=False)
+                run_upload('reserve', 405, operation_id=deletion, scopes=read_only)
+                run_upload('reserve', 409, operation_id=deletion, scopes=overlapping)
+                run_upload('reserve', 409, operation_id=replacement)
+                run_upload('reserve', 404, operation_id='d' * 32)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    placeholders = ','.join('?' for _ in published_row)
+                    db.execute(f'INSERT INTO documents VALUES ({placeholders})', published_row)
+                run_upload('reserve', 503, operation_id=deletion)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('DELETE FROM documents WHERE id=?', (published_row[0],))
+
+                first, second = new_paths
+                attempts, markers = [], {}
+                missing = (404, b'', {'x-ms-error-code': 'BlobNotFound'})
+                foreign = (200, b'foreign current blob', {
+                    'x-ms-version-id': '2026-12-13T13:50:00.1234567Z', 'ETag': '"foreign"',
+                    'x-ms-meta-cdse-upload': 'f' * 64,
+                })
+
+                def reserve(handler, body):
+                    path = handler.path
+                    etag = handler.headers.get('If-Match')
+                    tag = handler.headers.get('x-ms-meta-cdse-upload')
+                    expected = blobs[path][2]['ETag']
+                    valid = (authorize(handler) and handler.headers.get('x-ms-blob-type') == 'BlockBlob' and
+                             not handler.headers.get('If-None-Match') and etag == expected and
+                             body == f'CDSE-AZURE-RESERVATION-1\n{tag}\n'.encode() and
+                             bool(re.fullmatch(r'[a-fA-F0-9]{64}', tag or '')))
+                    attempts.append((path, valid))
+                    headers = {}
+                    if not valid:
+                        status = 403
+                    elif path == second and attempts.count((second, True)) == 1:
+                        origin.responses[path] = foreign
+                        status = 412
+                    else:
+                        headers = {'x-ms-version-id': f'2026-12-13T13:00:0{len(attempts)}.0000000Z',
+                                   'ETag': f'"reserve-{len(attempts)}"', 'x-ms-meta-cdse-upload': tag}
+                        marker_path = path + '?versionid=' + quote(headers['x-ms-version-id'], safe='')
+                        marker = (200, body, headers)
+                        markers[path] = (marker_path, marker)
+                        origin.responses[marker_path] = marker
+                        origin.responses[path] = marker
+                        if path == first:
+                            origin.responses[path] = (503, b'', {})
+                            handler.close_connection = True
+                            return
+                        status = 201
+                    handler.send_response(status)
+                    for header, value in headers.items():
+                        handler.send_header(header, value)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                origin.s3_put = reserve
+                origin.responses[first] = missing
+                origin.responses[second] = blobs[second]
+                run_upload('reserve', 503, operation_id=deletion)
+                self.assertEqual(attempts, [])
+                origin.responses[first] = blobs[first]
+                origin.responses[new_pins[0]] = (200, blobs[first][1], {**blobs[first][2], 'ETag': '"wrong"'})
+                run_upload('reserve', 503, operation_id=deletion)
+                self.assertEqual(attempts, [])
+                origin.responses[new_pins[0]] = blobs[first]
+                run_upload('reserve', 503, operation_id=deletion)
+                self.assertEqual(attempts, [(first, True)])
+                marker_path, marker = markers[first]
+                origin.responses[first] = marker
+                origin.responses[marker_path] = missing
+                run_upload('reserve', 503, operation_id=deletion)
+                self.assertEqual(attempts, [(first, True)])
+                origin.responses[marker_path] = marker
+
+                run_upload('reserve', 503, operation_id=deletion)
+                self.assertEqual(attempts, [(first, True), (second, True)])
+                self.assertEqual(origin.responses[second], foreign)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    receipts = db.execute('SELECT part,data_version,data_etag,marker_version '
+                                          'FROM archive_azure_reservations WHERE operation=? ORDER BY part',
+                                          (deletion,)).fetchall()
+                self.assertEqual(receipts, [(1, blobs[first][2]['x-ms-version-id'], blobs[first][2]['ETag'],
+                                              marker[2]['x-ms-version-id'])])
+                run_upload('reserve', 503, operation_id=deletion)
+                self.assertEqual(attempts, [(first, True), (second, True)])
+                origin.responses[second] = blobs[second]
+                run_upload('reserve', 202, operation_id=deletion)
+                run_upload('reserve', 202, operation_id=deletion)
+                self.assertEqual(attempts, [(first, True), (second, True), (second, True)])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    receipts = db.execute('SELECT part,data_version,data_etag,marker_version '
+                                          'FROM archive_azure_reservations WHERE operation=? ORDER BY part',
+                                          (deletion,)).fetchall()
+                self.assertEqual(receipts, [
+                    (i, blobs[path][2]['x-ms-version-id'], blobs[path][2]['ETag'],
+                     markers[path][1][2]['x-ms-version-id']) for i, path in enumerate(new_paths, 1)
+                ])
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                self.assertEqual([origin.responses[pin] for pin in new_pins], [blobs[path] for path in new_paths])
+                self.assertEqual(published(), (1, expected_pins))
+                self.assertEqual(published(replacement), (1, new_records))
                 self.assertEqual(origin.deletes, [])
 
     def test_azure_cancellation_reserves_only_owned_staged_names(self):

@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.6
+# Caume Data Security Engine (CaumeDSE) version 2.85.7
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1358,12 +1358,23 @@ command returns `202` on acceptance and on an exact retry after restart.
 Existing readers can finish using the retained pins and blob versions. The
 document slot remains reserved pending a future cleanup step.
 
+After recording deletion, run
+`--reserve-azure-delete PRIVATE_DIRECTORY ORG STORAGE AZURE_PREFIX DOCUMENT OPERATION`
+with the same deletion operation ID. The command checks for live catalog
+references and matches the retirement inventory to the retained pins and upload
+receipts. It verifies the recorded version and ETag through the current and
+version-specific reads before writing an authenticated marker with `If-Match`.
+Missing or foreign current blobs leave the operation pending. A retry can
+recover a lost response by authenticating the current marker and confirming its
+exact version. The command returns `202` when every marker is confirmed. It
+retains the published versions for readers and later exact-version cleanup.
+
 Keep the `azure-managed` scope active for DEBUG readback. GET and HEAD use
 its catalog pins and require a matching version, ETag, digest, and part MAC.
 They return `503` if a pin is missing or verification fails. These DEBUG
 commands require the loopback TLS origin and a private test data directory.
-Public Azure archive routes remain read-only. Reservations and physical cleanup
-for published deletions and live Azure write validation remain pending.
+Public Azure archive routes remain read-only. Physical cleanup for published
+deletions and live Azure write validation remain pending.
 [Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
 
 ##### Read-only Google Cloud Storage archives
