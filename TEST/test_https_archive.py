@@ -827,7 +827,7 @@ class HTTPSArchiveTests(unittest.TestCase):
 
     def test_azure_cancellation_reserves_only_owned_staged_names(self):
         if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
-            self.skipTest('Azure reservations require HTTPS storage support')
+            self.skipTest('Azure cancellation and cleanup require HTTPS storage support')
         scope = ('EngineOrg', 'ArchiveStorage', 'azblob://cdsearchive/cold-blobs/protected/cold/')
         hostname = 'cdsearchive.blob.core.windows.net'
         certificate, key = self.cloud_certificate(hostname)
@@ -932,7 +932,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                 if replace:
                     args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = {'stage': 'staging', 'publish': 'publication', 'cancel': 'reservation'}[command]
+                label = {'stage': 'staging', 'publish': 'publication', 'cancel': 'reservation', 'cleanup': 'cleanup'}[command]
                 self.assertIn(f'Azure {label} status {status}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(status >= 300))
 
@@ -941,10 +941,13 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.storage(port, 'POST', 'https-archive', scope[2])
                 run('cancel', replacement, 405, loopback=False)
                 run('cancel', replacement, 404)
+                run('cleanup', replacement, 404)
                 run('stage', created, 202, source=original)
                 run('publish', created, 201, source=original)
                 run('cancel', created, 409)
+                run('cleanup', created, 409)
                 run('stage', replacement, 503, source=update, replace=True)
+                run('cleanup', replacement, 409)
                 published, first, second = staged_paths
                 published_data = origin.responses[published]
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
@@ -1002,6 +1005,87 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(reservations(), (state, rows))
                 self.assertEqual(len(attempts), 4)
                 self.assertEqual(origin.deletes, [])
+
+                markers = {path: origin.responses[path] for path in (first, second, third)}
+                marker_versions = {exact(path, entry[2]): entry for path, entry in markers.items()}
+                second_version = second + '?versionid=' + quote(rows[1][1], safe='')
+                unrelated = first + '?versionid=other-version'
+                foreign_data = (200, b'unrelated version', {'x-ms-version-id': 'other-version', 'ETag': '"other"'})
+                origin.responses[unrelated] = foreign_data
+                delete_denied = True
+
+                def delete(handler):
+                    path = handler.path
+                    origin.deletes.append(path)
+                    expected = versions.get(path)
+                    if (not authorize(handler) or path not in (first_version, second_version) or
+                        not expected or handler.headers.get('If-Match') != expected[2]['ETag'] or
+                        handler.headers.get('x-ms-delete-snapshots')):
+                        status = 403
+                    elif path == first_version:
+                        # The delete takes effect, but its reply and the first confirmation are lost.
+                        origin.responses[path] = (503, b'', {})
+                        handler.close_connection = True
+                        return
+                    elif delete_denied:
+                        status = 403
+                    else:
+                        origin.responses[path] = missing
+                        status = 202
+                    handler.send_response(status)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                origin.s3_delete = delete
+                start = len(origin.requests)
+                run('cleanup', replacement, 405, loopback=False)
+                self.write_scopes(manifest, (*scope, '', '', token, 'azure-managed'),
+                                  (scope[0], 'OtherArchive', scope[2] + 'nested/', '', '', token, 'azure'))
+                run('cleanup', replacement, 409)
+                self.write_scopes(manifest, (*scope, '', '', token, 'azure-managed'))
+                self.assertEqual(origin.requests[start:], [])
+                last_marker = exact(third, markers[third][2])
+                origin.responses[last_marker] = (200, markers[third][1], {**markers[third][2], 'ETag': '"wrong"'})
+                run('cleanup', replacement, 503)
+                self.assertEqual(origin.deletes, [])
+                origin.responses[last_marker] = markers[third]
+
+                origin.responses[first_version] = bad_pin
+                run('cleanup', replacement, 503)
+                self.assertEqual(origin.deletes, [])
+                origin.responses[first_version] = first_data
+                run('cleanup', replacement, 503)
+                self.assertEqual(origin.deletes, [first_version])
+                self.assertEqual(reservations(), (2, rows))
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+
+            with self.engine(**settings) as port:
+                origin.responses[first_version] = (404, b'', {'x-ms-error-code': 'ContainerNotFound'})
+                run('cleanup', replacement, 503)
+                self.assertEqual(origin.deletes, [first_version])
+                origin.responses[first_version] = missing
+                run('cleanup', replacement, 503)
+                self.assertEqual(origin.deletes, [first_version, second_version])
+                self.assertEqual(reservations(), (2, rows))
+
+                delete_denied = False
+                run('cleanup', replacement, 204)
+                self.assertEqual(origin.deletes, [first_version, second_version, second_version])
+                self.assertEqual(reservations(), (3, rows))
+                for path, expected in {**markers, **marker_versions, unrelated: foreign_data}.items():
+                    self.assertEqual(origin.responses[path], expected)
+                self.assertEqual(origin.responses[published], published_data)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT length(sealed) FROM archive_write_parts WHERE operation=? '
+                                                'ORDER BY part', (replacement,)).fetchall(), [(0,), (0,), (0,)])
+                start = len(origin.requests)
+                run('cleanup', replacement, 204)
+                run('cancel', replacement, 204)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(len(origin.deletes), 3)
+                run('stage', 'c' * 32, 202, source=original, replace=True)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
 
     def test_gcs_generation_pinned_reads(self):
         self.check_pinned_bearer_archive(

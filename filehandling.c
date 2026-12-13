@@ -800,14 +800,20 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     if (deleteVersion || bucketQuery)
     {
 #ifdef DEBUG
-        if (!cmeS3DebugScopeAllowed(scope) || (!bucketVersioning && !scope->managedS3) ||
-            !scope->cloudCredentials || condition || upload ||
+        if (!scope->cloudCredentials || upload ||
             (deleteVersion && (!version || !cmeArchiveVersionValid(version)))) return(0);
+        if (azure)
+        {
+            if (!deleteVersion || bucketQuery || !scope->managedAzure || scope->receipts ||
+                !cmeCloudTestOrigins[cmeArchiveAzure].ca || !condition || strncmp(condition,"If-Match: ",10) ||
+                !cmeS3ETagValid(condition+10)) return(0);
+        }
+        else if (!cmeS3DebugScopeAllowed(scope) || (!bucketVersioning && !scope->managedS3) || condition) return(0);
 #else
         return(0);
 #endif
     }
-    if (scope->cloudCredentials && (condition || upload))
+    if (scope->cloudCredentials && !deleteVersion && (condition || upload))
     {
 #ifdef DEBUG
         if (!upload || !s3 || !s3->digest || !s3->tag || !condition || version) return(0);
@@ -931,16 +937,20 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     }
     if (deleteVersion && curl_easy_setopt(request,CURLOPT_CUSTOMREQUEST,"DELETE")!=CURLE_OK) goto done;
     if (curl_easy_perform(request)!=CURLE_OK || curl_easy_getinfo(request,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK) status=0;
-    if (status==204 && deleteVersion &&
+    if (!azure && status==204 && deleteVersion &&
         (curl_easy_header(request,"x-amz-delete-marker",0,CURLH_HEADER,-1,&header)==CURLHE_OK ||
          (curl_easy_header(request,"x-amz-version-id",0,CURLH_HEADER,-1,&header)==CURLHE_OK &&
           (header->amount!=1 || strcmp(header->value,version))))) status=502;
-    if (status==404 && version && s3->checkAbsence && !deleteVersion &&
+    if (!azure && status==404 && version && s3->checkAbsence && !deleteVersion &&
         curl_easy_header(request,"x-amz-delete-marker",0,CURLH_HEADER,-1,&header)==CURLHE_MISSING &&
         cmeS3MissingVersion(buffer)) s3->versionAbsent=1;
-    if (azure && status==404 && s3 && s3->reservation && !version && !upload &&
+    if (azure && status==404 && s3 && !deleteVersion && !upload &&
         curl_easy_header(request,"x-ms-error-code",0,CURLH_HEADER,-1,&header)==CURLHE_OK &&
-        header->amount==1 && !strcmp(header->value,"BlobNotFound")) s3->blobAbsent=1;
+        header->amount==1 && !strcmp(header->value,"BlobNotFound"))
+    {
+        if (version && s3->checkAbsence) s3->versionAbsent=1;
+        if (!version && s3->reservation) s3->blobAbsent=1;
+    }
     if ((status==200 || (azure && upload && status==201)) && s3 && !bucketQuery)
     {
         const char *versionHeader=scope->provider==cmeArchiveGCS ? "x-goog-generation" :
@@ -1201,7 +1211,7 @@ int cmeHTTPSStorageReadPart(const cmeHTTPSStorageScope *scope, const char *name,
 enum { cmeArchivePending, cmeArchivePublished, cmeArchiveCancelling, cmeArchiveCancelled };
 enum { cmeArchiveWriteTimeoutMs=20000 };
 enum { cmeArchiveRunPublic, cmeArchiveRunCloudStage, cmeArchiveRunCloudPublish, cmeArchiveRunCloudReserve,
-       cmeArchiveRunS3Cleanup, cmeArchiveRunS3DeleteIntent };
+       cmeArchiveRunCloudCleanup, cmeArchiveRunS3DeleteIntent };
 
 typedef struct
 {
@@ -2173,27 +2183,35 @@ done:
     return(absent);
 }
 
-static int cmeArchiveS3RemoveVersion(const cmeArchiveWrite *write, const char *name, const char *version,
+static int cmeArchiveRemoveCloudVersion(const cmeArchiveWrite *write, const char *name, const char *version,
                                      const char *etag, const char *tag, const char *sealed, int length, int64_t deadline)
 {
     char response[cmeHTTPSArchiveMaxPartBytes];
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
     cmeArchiveTransfer read={.version=version,.reservation=1,.checkAbsence=1};
     cmeArchiveTransfer remove={.version=version,.deleteVersion=1};
+    char match[10+cmeS3MaxETagBytes+1];
+    const char *condition=NULL;
+    int azure=write->scope->managedAzure;
     int status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read);
 
     if (status==200)
     {
         if (strcmp(read.returnedETag,etag) || strcmp(read.returnedTag,tag) ||
             buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length)) return(1);
+        if (azure)
+        {
+            snprintf(match,sizeof(match),"If-Match: %s",etag);
+            condition=match;
+        }
         buffer.used=0;
-        status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&remove);
-        if (status!=204 && status!=0) return(1);
+        status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,condition,&remove);
+        if (status!=0 && (azure ? (status!=202 && status!=404) : status!=204)) return(1);
         buffer.used=0;
         status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read);
     }
     if (read.versionAbsent) return(0);
-    if (status!=0 && status!=404 && status!=503) return(1);
+    if (azure || (status!=0 && status!=404 && status!=503)) return(1);
     return(!cmeArchiveS3ListedAbsent(write,name,version,deadline));
 }
 
@@ -2297,11 +2315,12 @@ static int cmeArchiveReserveCloudPart(sqlite3 *db, const cmeArchiveWrite *write,
             cmeArchiveRememberReservation(db,write,part,dataVersion,dataETag,remote.returnedVersion)) goto done;
         if (action==cmeS3RetireData && dataVersion)
         {
-            if (cmeArchiveS3RemoveVersion(write,name,dataVersion,dataETag,dataTag,sealed,length,deadline)) goto done;
+            if (cmeArchiveRemoveCloudVersion(write,name,dataVersion,dataETag,dataTag,sealed,length,deadline)) goto done;
             buffer.used=0;
             if (cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&remote)!=200 ||
                 strcmp(markerVersion,remote.returnedVersion) ||
-                !cmeArchiveMarkerMatches(&remote,&buffer,marker,(size_t)markerLength,markerTag)) goto done;
+                !cmeArchiveMarkerMatches(&remote,&buffer,marker,(size_t)markerLength,markerTag) ||
+                (azure && !cmeArchiveAzureConfirmReservationVersion(write,name,&remote,markerTag,marker,markerLength,deadline))) goto done;
         }
         result=cmeS3Reserved;
         goto done;
@@ -2388,7 +2407,7 @@ static int cmeArchiveReserveCloud(sqlite3 *db, const cmeArchiveWrite *write)
     return(202);
 }
 
-static int cmeArchiveS3CheckRetiredParts(sqlite3 *db, const cmeArchiveWrite *write, int count)
+static int cmeArchiveCheckRetiredParts(sqlite3 *db, const cmeArchiveWrite *write, int count)
 {
     char storedNames[cmeHTTPSArchiveMaxParts][65];
     const char *names[cmeHTTPSArchiveMaxParts],*name;
@@ -2410,7 +2429,7 @@ done:
     return(result);
 }
 
-static int cmeArchiveS3Cleanup(sqlite3 *db, const cmeArchiveWrite *write, int *lock)
+static int cmeArchiveCleanupCloud(sqlite3 *db, const cmeArchiveWrite *write, int *lock)
 {
     sqlite3_stmt *statement=NULL;
     int state,count,part,result;
@@ -2425,8 +2444,9 @@ static int cmeArchiveS3Cleanup(sqlite3 *db, const cmeArchiveWrite *write, int *l
     deadline+=cmeArchiveWriteTimeoutMs;
     count=cmeArchivePartCount(db,write);
     if (!count) return(503);
+    if (write->scope->managedAzure && cmeArchiveCheckRetiredParts(db,write,count)) return(503);
     if (write->action==cmeHTTPSArchiveDelete &&
-        (cmeS3ArchiveLock(write->scope,1,lock) || cmeArchiveS3CheckRetiredParts(db,write,count))) return(503);
+        (cmeS3ArchiveLock(write->scope,1,lock) || cmeArchiveCheckRetiredParts(db,write,count))) return(503);
     if (!cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline))) return(503);
     // Preflight the complete reservation set before deleting any data.
     for (part=1;part<=count;part++)
@@ -2464,7 +2484,8 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
 
     if (!scope || !cmeHTTPSStorageReady) return(503);
     if (mode==cmeArchiveRunPublic && !scope->write) return(405);
-    if (action==cmeHTTPSArchiveDelete && !cmeArchiveExclusivePrefix(scope)) return(409);
+    if ((action==cmeHTTPSArchiveDelete || (mode==cmeArchiveRunCloudCleanup && scope->managedAzure)) &&
+        !cmeArchiveExclusivePrefix(scope)) return(409);
     result=cmeArchivePrepareRequest(&write,filename);
     if (result) goto done;
     result=503;
@@ -2475,9 +2496,9 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
         sqlite3_exec(db,schema,NULL,NULL,NULL)!=SQLITE_OK) goto done;
 
 #ifdef DEBUG
-    if (mode==cmeArchiveRunS3Cleanup)
+    if (mode==cmeArchiveRunCloudCleanup)
     {
-        result=cmeArchiveS3Cleanup(db,&write,&archiveLock);
+        result=cmeArchiveCleanupCloud(db,&write,&archiveLock);
         if (result==204 && sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) result=503;
         goto done;
     }
@@ -2568,7 +2589,7 @@ done:
 
 #ifdef DEBUG
 int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,
-                        const char *operation, const char *filename, const char *key, int publish, int replace)
+                        const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
     if (!scope || scope->provider!=cmeArchiveAzure || scope->receipts || !cmeCloudTestOrigins[cmeArchiveAzure].ca ||
@@ -2576,7 +2597,7 @@ int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, 
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
-        cmeArchiveRunCloudReserve));
+        cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
         replace ? cmeHTTPSArchiveReplace : cmeHTTPSArchiveCreate,filename,
         publish ? cmeArchiveRunCloudPublish : cmeArchiveRunCloudStage));
@@ -2593,9 +2614,9 @@ int cmeS3DebugUpload(const char *org, const char *storage, const char *base, con
     if (deleteMode!=cmeS3DebugDeleteNone)
         return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
             deleteMode==cmeS3DebugDeleteStage ? cmeArchiveRunS3DeleteIntent :
-            (deleteMode==cmeS3DebugDeleteCleanup ? cmeArchiveRunS3Cleanup : cmeArchiveRunCloudReserve)));
+            (deleteMode==cmeS3DebugDeleteCleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve)));
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
-        cleanup ? cmeArchiveRunS3Cleanup : cmeArchiveRunCloudReserve));
+        cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
         replace ? cmeHTTPSArchiveReplace : cmeHTTPSArchiveCreate,filename,publish ? cmeArchiveRunCloudPublish : cmeArchiveRunCloudStage));
 }

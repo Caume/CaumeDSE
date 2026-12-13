@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.4
+# Caume Data Security Engine (CaumeDSE) version 2.85.5
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1330,16 +1330,28 @@ absent name with `If-None-Match: *`. When an owned staged blob exists, it
 records its version and ETag, verifies that exact version, and writes the
 marker with `If-Match` using the recorded ETag. A retry can recover a lost
 marker acknowledgement by checking the current marker and its exact version.
-The command returns `202` when all names are reserved. The operation stays
-in cancellation until physical cleanup is available. The existing published
+The command returns `202` when all names are reserved. The existing published
 archive remains readable during cancellation of a staged replacement.
+
+In the same DEBUG profile, run
+`--cleanup-azure-upload PRIVATE_DIRECTORY ORG STORAGE AZURE_PREFIX DOCUMENT OPERATION`
+after reservation. Cleanup checks that the prefix has no overlapping configured
+scope and that no staged part is referenced by the catalog. It verifies every
+reservation marker before issuing DELETE for the recorded data versions with
+their recorded ETags. It confirms absence through an authenticated GET for
+each exact version, then clears the staged ciphertext and releases the document
+slot. Reservation markers and their receipts are retained. An exact completed
+retry returns `204` from the local receipt. The fixture demonstrates absence
+from versioned reads. Live account retention and soft-delete behavior require
+separate validation.
+[Azure Delete Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-blob)
 
 Keep the `azure-managed` scope active for DEBUG readback. GET and HEAD use
 its catalog pins and require a matching version, ETag, digest, and part MAC.
-They return `503` if a pin is missing or verification fails. Both DEBUG
+They return `503` if a pin is missing or verification fails. These DEBUG
 commands require the loopback TLS origin and a private test data directory.
-Public Azure archive routes remain read-only. Physical cleanup and live Azure write
-validation remain pending.
+Public Azure archive routes remain read-only. Deletion of published documents
+and live Azure write validation remain pending.
 [Azure Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob)
 
 ##### Read-only Google Cloud Storage archives
