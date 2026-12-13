@@ -66,15 +66,15 @@ typedef enum { cmeArchiveHTTPS, cmeArchiveS3, cmeArchiveAzure, cmeArchiveGCS } c
 int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchiveProvider provider);
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
 int cmeCloudStorageSetS3Sandbox(const char *base);
+typedef enum { cmeArchiveDebugDeleteNone, cmeArchiveDebugDeleteStage, cmeArchiveDebugDeleteReserve,
+               cmeArchiveDebugDeleteCleanup } cmeArchiveDebugDeleteMode;
 int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,
                         const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
-                        int deleting);
-typedef enum { cmeS3DebugDeleteNone, cmeS3DebugDeleteStage, cmeS3DebugDeleteReserve,
-               cmeS3DebugDeleteCleanup } cmeS3DebugDeleteMode;
+                        cmeArchiveDebugDeleteMode deleteMode);
 int cmeS3ArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *fd);
 int cmeS3DebugUpload(const char *org, const char *storage, const char *base, const char *document,
                     const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
-                    cmeS3DebugDeleteMode deleteMode);
+                    cmeArchiveDebugDeleteMode deleteMode);
 #endif
 #endif
 const cmeHTTPSStorageScope *cmeHTTPSStorageResolve(const char *organization, const char *storage, const char *path);
