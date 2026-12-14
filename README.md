@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.10
+# Caume Data Security Engine (CaumeDSE) version 2.85.11
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1474,9 +1474,25 @@ It confirms each exact generation, metageneration, tag, and sealed body
 before recording a receipt. A retry after a lost response can adopt a
 current object after both the current and generation-specific reads agree
 with the staged data. The command returns `202` once all receipts are
-durable. GCS publication, cancellation, cleanup, and live writes remain
-pending.
+durable. The DEBUG `gcs-managed` scope also supports staging.
 [Cloud Storage XML API request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
+
+###### Publish a staged GCS archive in the DEBUG fixture
+
+Set field seven to `gcs-managed` and run
+`--publish-gcs-upload PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION FILE`
+with the original staging operation ID and upload file. The command checks
+the catalog revision and verifies each part MAC, exact generation,
+metageneration, ownership tag, and sealed body. One transaction commits
+the catalog registration, generation pins, and completion receipt. Failed
+verification leaves the upload staged. Successful publication and exact
+completed retries return `201`.
+
+Keep the `gcs-managed` scope active to read the archive. DEBUG GET and HEAD
+verify the pinned generation, metageneration, digest, and part MAC. A missing
+or mismatched pin returns `503`. The managed scope requires the DEBUG loopback
+TLS origin for publication and readback. GCS replacement, cancellation,
+cleanup, and live writes remain pending.
 
 ###### Pin GCS reads to verified object generations
 

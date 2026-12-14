@@ -1649,15 +1649,26 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def run(expected, *, loopback=True):
+            def run(expected, *, loopback=True, publish=False, operation_id=operation):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
-                args = [SERVER, '--stage-gcs-upload', self.data, *scope, 'gcs-stage', operation, upload]
+                command = '--publish-gcs-upload' if publish else '--stage-gcs-upload'
+                args = [SERVER, command, self.data, *scope, 'gcs-stage', operation_id, upload]
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                self.assertIn(f'GCS staging status {expected}\n'.encode(), result.stdout, result.stderr.decode())
-                self.assertEqual(result.returncode, int(expected != 202))
+                label = 'publication' if publish else 'staging'
+                self.assertIn(f'GCS {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
+                self.assertEqual(result.returncode, int(expected >= 300))
+
+            def publication():
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    state, = db.execute('SELECT state FROM archive_writes WHERE operation=?', (operation,)).fetchone()
+                    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_gcs_published_parts'").fetchone():
+                        return state, []
+                    return state, db.execute('SELECT name,generation,digest,metageneration '
+                                             'FROM archive_gcs_published_parts WHERE operation=? ORDER BY part',
+                                             (operation,)).fetchall()
 
             origin.authenticate, origin.s3_put = authorize, put
             with self.engine(**settings) as port:
@@ -1672,9 +1683,17 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(puts, [(first, True), (second, True)])
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
 
+            run(405, publish=True)
+            self.write_scopes(manifest, (*scope, '', '', token_file, 'gcs-managed'))
             with self.engine(**settings) as port:
                 token = 'fixture.GCS.Rotated'
                 self.write_scopes(token_file, (token,))
+                start = len(origin.requests)
+                run(405, publish=True, loopback=False)
+                run(409, publish=True, operation_id='b' * 32)
+                self.assertEqual(origin.requests[start:], [])
+                run(503, publish=True)
+                self.assertEqual(publication(), (0, []))
                 _, body, headers = objects[second]
                 generation = headers['x-goog-generation']
                 pin = f'{second}?generation={generation}'
@@ -1713,6 +1732,96 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertTrue(all(valid for _, valid in puts))
                 self.assertEqual(origin.deletes, [])
                 self.assertEqual(ledger(), receipts)
+
+                run(409, publish=True)
+                upload.write_bytes(plaintext)
+                first_pin = f'{first}?generation={first_generation}'
+                pins = [first_pin, pin]
+                expected = [(name, part_generation, digest, meta)
+                            for name, _, digest, _, part_generation, meta in receipts]
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    previous, = db.execute('SELECT previous FROM archive_writes WHERE operation=?',
+                                           (operation,)).fetchone()
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', ('0' * 64, operation))
+                start = len(origin.requests)
+                run(409, publish=True)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', (previous, operation))
+
+                for table, field, invalid in (('archive_write_parts', 'mac', '0' * 64),
+                                              ('archive_gcs_upload_receipts', 'metageneration', '01')):
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                        original, = db.execute(f'SELECT {field} FROM {table} WHERE operation=? AND part=2',
+                                               (operation,)).fetchone()
+                        db.execute(f'UPDATE {table} SET {field}=? WHERE operation=? AND part=2', (invalid, operation))
+                    start = len(origin.requests)
+                    run(503, publish=True)
+                    self.assertEqual(origin.requests[start:], [first_pin])
+                    self.assertEqual(publication(), (0, []))
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                        db.execute(f'UPDATE {table} SET {field}=? WHERE operation=? AND part=2', (original, operation))
+
+                for response in ((404, b'', {}), (200, body, {**headers, 'x-goog-metageneration': '2'}),
+                                 (200, body, {**headers, 'x-goog-meta-cdse-upload': 'f' * 64}),
+                                 (200, b'bad sealed bytes', headers)):
+                    origin.responses[pin] = response
+                    start = len(origin.requests)
+                    run(503, publish=True)
+                    self.assertEqual(origin.requests[start:], pins)
+                    self.assertEqual(publication(), (0, []))
+                    self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                origin.responses[pin] = objects[second]
+
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute("CREATE TRIGGER refuse_publication BEFORE INSERT ON documents "
+                               "BEGIN SELECT RAISE(ABORT,'fixture catalog failure'); END")
+                run(503, publish=True)
+                self.assertEqual(publication(), (0, []))
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                self.assertEqual(ledger(), receipts)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('DROP TRIGGER refuse_publication')
+
+                reading, resume = threading.Event(), threading.Event()
+                start = len(origin.requests)
+
+                def pause_second_read():
+                    if len(origin.requests) == start + 2:
+                        reading.set()
+                        resume.wait(10)
+
+                origin.observe = pause_second_read
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    publisher = executor.submit(run, 201, publish=True)
+                    try:
+                        self.assertTrue(reading.wait(10), 'publication did not reach the second pinned generation')
+                        self.assertEqual(publication(), (0, []))
+                        self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                    finally:
+                        resume.set()
+                        origin.observe = None
+                    publisher.result(timeout=15)
+                self.assertEqual(origin.requests[start:], pins)
+                self.assertEqual(publication(), (1, expected))
+
+            with self.engine(**settings) as port:
+                origin.responses[second] = (200, b'new current object', {'x-goog-generation': '123'})
+                start = len(origin.requests)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(origin.requests[start:], pins * 2)
+                origin.responses[pin] = (200, body, {**headers, 'x-goog-metageneration': '2'})
+                self.assertEqual(self.request(port, 'GET', content)[0], 503)
+                origin.responses[pin] = objects[second]
+                start = len(origin.requests)
+                run(201, publish=True)
+                upload.write_bytes(b'changed request')
+                run(409, publish=True)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(publication(), (1, expected))
+                self.assertEqual(len(puts), attempted)
+                self.assertEqual(origin.deletes, [])
 
     def test_gcs_generation_pinned_reads(self):
         self.check_pinned_bearer_archive(
