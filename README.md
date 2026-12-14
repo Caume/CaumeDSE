@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.11
+# Caume Data Security Engine (CaumeDSE) version 2.85.12
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1491,7 +1491,15 @@ completed retries return `201`.
 Keep the `gcs-managed` scope active to read the archive. DEBUG GET and HEAD
 verify the pinned generation, metageneration, digest, and part MAC. A missing
 or mismatched pin returns `503`. The managed scope requires the DEBUG loopback
-TLS origin for publication and readback. GCS replacement, cancellation,
+TLS origin for publication and readback.
+
+To replace a published archive in the DEBUG `gcs-managed` scope, use a new
+operation ID and append `replace` after the file argument on both the stage
+and publish commands. Staging writes fresh object names. Publication checks
+the original catalog revision and all new generation pins before switching
+the registration in one transaction. Failed or stale replacements leave the
+original archive readable. Publication and exact completed retries return
+`200`. Readers already using the original pins can finish. GCS cancellation,
 cleanup, and live writes remain pending.
 
 ###### Pin GCS reads to verified object generations

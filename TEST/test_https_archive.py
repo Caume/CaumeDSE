@@ -1592,15 +1592,19 @@ class HTTPSArchiveTests(unittest.TestCase):
         plaintext = PLAINTEXT * 300
         upload.write_bytes(plaintext)
         upload.chmod(0o600)
-        operation = 'a' * 32
+        operation, replacement = 'a' * 32, 'c' * 32
         content = DOCUMENTS + '/gcs-stage/content'
+        updated = b'GCS replacement\0\xa1\n' * 300
+        replacement_file = self.root / 'replacement'
+        replacement_file.write_bytes(updated)
+        replacement_file.chmod(0o600)
 
-        def ledger():
+        def ledger(operation_id=operation):
             with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
                 return db.execute('SELECT p.name,p.sealed,r.digest,r.tag,r.generation,r.metageneration '
                                   'FROM archive_write_parts p JOIN archive_gcs_upload_receipts r '
                                   'USING(slot,operation,part) WHERE p.operation=? ORDER BY p.part',
-                                  (operation,)).fetchall()
+                                  (operation_id,)).fetchall()
 
         with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
             settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_GCS_PORT=str(origin.server_port),
@@ -1615,7 +1619,7 @@ class HTTPSArchiveTests(unittest.TestCase):
             def put(handler, body):
                 path = handler.path
                 name = path.rsplit('/', 1)[-1]
-                staged = {row[0]: row[1:] for row in ledger()}.get(name)
+                staged = {row[0]: row[1:] for row in ledger() + ledger(replacement)}.get(name)
                 valid = (authorize(handler) and path == f'/protected/cold/{name}' and
                          handler.headers.get('x-goog-if-generation-match') == '0' and
                          bool(handler.headers.get('Date')) and 'If-None-Match' not in handler.headers and
@@ -1631,7 +1635,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                     status = 412
                 else:
                     index = len(objects) + 1
-                    generation = str(9223372036854775805 + index)
+                    generation = str(9223372036854775805 + index if index <= 2 else 3000 + index)
                     headers = {'x-goog-generation': generation, 'x-goog-metageneration': '1',
                                'x-goog-meta-cdse-upload': staged[2]}
                     objects[path] = (200, body, headers)
@@ -1649,26 +1653,28 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def run(expected, *, loopback=True, publish=False, operation_id=operation):
+            def run(expected, *, loopback=True, publish=False, operation_id=operation, source=upload, replace=False):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
                 command = '--publish-gcs-upload' if publish else '--stage-gcs-upload'
-                args = [SERVER, command, self.data, *scope, 'gcs-stage', operation_id, upload]
+                args = [SERVER, command, self.data, *scope, 'gcs-stage', operation_id, source]
+                if replace:
+                    args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
                 label = 'publication' if publish else 'staging'
                 self.assertIn(f'GCS {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300))
 
-            def publication():
+            def publication(operation_id=operation):
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
-                    state, = db.execute('SELECT state FROM archive_writes WHERE operation=?', (operation,)).fetchone()
+                    state, = db.execute('SELECT state FROM archive_writes WHERE operation=?', (operation_id,)).fetchone()
                     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_gcs_published_parts'").fetchone():
                         return state, []
                     return state, db.execute('SELECT name,generation,digest,metageneration '
                                              'FROM archive_gcs_published_parts WHERE operation=? ORDER BY part',
-                                             (operation,)).fetchall()
+                                             (operation_id,)).fetchall()
 
             origin.authenticate, origin.s3_put = authorize, put
             with self.engine(**settings) as port:
@@ -1684,6 +1690,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
 
             run(405, publish=True)
+            run(405, operation_id=replacement, source=replacement_file, replace=True)
             self.write_scopes(manifest, (*scope, '', '', token_file, 'gcs-managed'))
             with self.engine(**settings) as port:
                 token = 'fixture.GCS.Rotated'
@@ -1821,6 +1828,75 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.requests[start:], [])
                 self.assertEqual(publication(), (1, expected))
                 self.assertEqual(len(puts), attempted)
+                self.assertEqual(origin.deletes, [])
+
+                self.assertEqual(self.archive_write(port, content, 'replace', replacement, updated), 405)
+                replace_args = dict(operation_id=replacement, source=replacement_file, replace=True)
+                run(405, loopback=False, **replace_args)
+                run(202, **replace_args)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+                self.assertEqual(publication(replacement), (0, []))
+                replacement_paths = list(objects)[2:]
+                self.assertEqual(len(replacement_paths), 2)
+                new_pins = [f'{path}?generation={objects[path][2]["x-goog-generation"]}' for path in replacement_paths]
+                new_records = [(name, part_generation, digest, metadata)
+                               for name, _, digest, _, part_generation, metadata in ledger(replacement)]
+
+                start = len(origin.requests)
+                run(409, publish=True, operation_id=replacement, source=replacement_file)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    absent, = db.execute('SELECT previous FROM archive_writes WHERE operation=?', (operation,)).fetchone()
+                    previous, = db.execute('SELECT previous FROM archive_writes WHERE operation=?',
+                                           (replacement,)).fetchone()
+                    self.assertNotEqual(previous, absent)
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', (absent, replacement))
+                run(409, publish=True, **replace_args)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(publication(replacement), (0, []))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('UPDATE archive_writes SET previous=? WHERE operation=?', (previous, replacement))
+
+                last_pin = new_pins[-1]
+                good = origin.responses[last_pin]
+                origin.responses[last_pin] = (200, good[1], {**good[2], 'x-goog-metageneration': '2'})
+                start = len(origin.requests)
+                run(503, publish=True, **replace_args)
+                self.assertEqual(origin.requests[start:], new_pins)
+                self.assertEqual(publication(), (1, expected))
+                self.assertEqual(publication(replacement), (0, []))
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+                origin.responses[last_pin] = good
+
+                reading, resume = threading.Event(), threading.Event()
+
+                def pause_old_reader():
+                    if not reading.is_set():
+                        reading.set()
+                        resume.wait(10)
+
+                origin.observe = pause_old_reader
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    reader = executor.submit(self.request, port, 'GET', content)
+                    try:
+                        self.assertTrue(reading.wait(10), 'reader did not reach the original generation')
+                        run(200, publish=True, **replace_args)
+                        self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                    finally:
+                        resume.set()
+                        origin.observe = None
+                    self.assertEqual(reader.result(timeout=12)[::2], (200, plaintext))
+                self.assertEqual(publication(), (1, expected))
+                self.assertEqual(publication(replacement), (1, new_records))
+
+            with self.engine(**settings) as port:
+                start = len(origin.requests)
+                run(200, publish=True, **replace_args)
+                run(409, publish=True, **{**replace_args, 'source': upload})
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+                self.assertEqual(origin.requests[start:], new_pins * 2)
+                self.assertEqual(len(puts), attempted + len(replacement_paths))
                 self.assertEqual(origin.deletes, [])
 
     def test_gcs_generation_pinned_reads(self):
