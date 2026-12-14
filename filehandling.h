@@ -68,7 +68,7 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 int cmeCloudStorageSetS3Sandbox(const char *base);
 int cmeCloudStorageSetAzureSandbox(const char *base);
 int cmeGCSDebugUpload(const char *org, const char *storage, const char *base, const char *document,
-                      const char *operation, const char *filename, const char *key, int publish);
+                      const char *operation, const char *filename, const char *key, int publish, int replace);
 typedef enum { cmeArchiveDebugDeleteNone, cmeArchiveDebugDeleteStage, cmeArchiveDebugDeleteReserve,
                cmeArchiveDebugDeleteCleanup } cmeArchiveDebugDeleteMode;
 int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,

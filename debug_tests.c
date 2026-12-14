@@ -117,9 +117,9 @@ int main(int argc, char *argv[], char *env[])
                    !strcmp(argv[1],"--cleanup-azure-upload") || !strcmp(argv[1],"--stage-azure-delete") ||
                    !strcmp(argv[1],"--reserve-azure-delete") || !strcmp(argv[1],"--cleanup-azure-delete")) && argc==8) ||
                  ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload") ||
-                   !strcmp(argv[1],"--stage-azure-upload") || !strcmp(argv[1],"--publish-azure-upload")) &&
-                  (argc==9 || (argc==10 && !strcmp(argv[9],"replace")))) ||
-                 ((!strcmp(argv[1],"--stage-gcs-upload") || !strcmp(argv[1],"--publish-gcs-upload")) && argc==9))
+                   !strcmp(argv[1],"--stage-azure-upload") || !strcmp(argv[1],"--publish-azure-upload") ||
+                   !strcmp(argv[1],"--stage-gcs-upload") || !strcmp(argv[1],"--publish-gcs-upload")) &&
+                  (argc==9 || (argc==10 && !strcmp(argv[9],"replace")))))
         {
             s3Command=argv[1];
             dataDirectory=argv[2];
@@ -198,12 +198,13 @@ int main(int argc, char *argv[], char *env[])
         cmeHTTPSStorageInit();
         if (!strcmp(s3Command,"--stage-gcs-upload") || !strcmp(s3Command,"--publish-gcs-upload"))
         {
+            int replace=argc==10;
             publish=!strcmp(s3Command,"--publish-gcs-upload");
             result=cmeGCSDebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],
-                                     getenv("CDSE_DEBUG_TEST_GCS_ORG_KEY"),publish);
+                                     getenv("CDSE_DEBUG_TEST_GCS_ORG_KEY"),publish,replace);
             printf("GCS %s status %d\n",publish ? "publication" : "staging",result);
             debugTestsFree();
-            return(result==(publish ? 201 : 202) ? 0 : 1);
+            return(result==(publish ? (replace ? 200 : 201) : 202) ? 0 : 1);
         }
         if (!strcmp(s3Command,"--stage-azure-upload") || !strcmp(s3Command,"--publish-azure-upload") ||
             !strcmp(s3Command,"--cancel-azure-upload") || !strcmp(s3Command,"--cleanup-azure-upload") ||

@@ -2719,14 +2719,15 @@ done:
 
 #ifdef DEBUG
 int cmeGCSDebugUpload(const char *org, const char *storage, const char *base, const char *document,
-                      const char *operation, const char *filename, const char *key, int publish)
+                      const char *operation, const char *filename, const char *key, int publish, int replace)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
     if (!scope || scope->provider!=cmeArchiveGCS || scope->receipts || !cmeCloudTestOrigins[cmeArchiveGCS].ca ||
-        (publish && !scope->managedGCS) ||
+        ((publish || replace) && !scope->managedGCS) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
-    return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCreate,filename,
+    return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,
+        replace ? cmeHTTPSArchiveReplace : cmeHTTPSArchiveCreate,filename,
         publish ? cmeArchiveRunCloudPublish : cmeArchiveRunCloudStage));
 }
 
