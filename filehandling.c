@@ -656,6 +656,7 @@ typedef struct
 {
     const char *version,*digest,*tag;
     char returnedVersion[cmeArchiveMaxVersionBytes+1];
+    char returnedMetageneration[20];
     int reservation;
     char returnedTag[65],returnedETag[cmeS3MaxETagBytes+1];
     int deleteVersion,checkAbsence,versionAbsent,bucketVersioning,blobAbsent;
@@ -719,7 +720,7 @@ done:
     return(result);
 }
 
-static int cmeAzureStorageHeaders(struct curl_slist **headers)
+static int cmeCloudStorageDateHeader(struct curl_slist **headers, const char *name)
 {
     static const char *weekdays[]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
     static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
@@ -730,11 +731,10 @@ static int cmeAzureStorageHeaders(struct curl_slist **headers)
     struct curl_slist *next;
 
     if (now==(time_t)-1 || !gmtime_r(&now,&utc)) return(1);
-    written=snprintf(date,sizeof(date),"x-ms-date: %s, %02d %s %04d %02d:%02d:%02d GMT",
-                     weekdays[utc.tm_wday],utc.tm_mday,months[utc.tm_mon],utc.tm_year+1900,
+    written=snprintf(date,sizeof(date),"%s: %s, %02d %s %04d %02d:%02d:%02d GMT",
+                     name,weekdays[utc.tm_wday],utc.tm_mday,months[utc.tm_mon],utc.tm_year+1900,
                      utc.tm_hour,utc.tm_min,utc.tm_sec);
     if (written<0 || written>=(int)sizeof(date) ||
-        !(*headers=curl_slist_append(NULL,"x-ms-version: 2023-11-03")) ||
         !(next=curl_slist_append(*headers,date))) return(1);
     *headers=next;
     return(0);
@@ -756,7 +756,9 @@ static int cmeBearerStorageAuthorize(CURL *request, const cmeHTTPSStorageScope *
         !(authorization=malloc(sizeof(authPrefix)+tokenLength))) goto done;
     memcpy(authorization,authPrefix,sizeof(authPrefix)-1);
     memcpy(authorization+sizeof(authPrefix)-1,token,tokenLength+1);
-    if (scope->provider==cmeArchiveAzure && cmeAzureStorageHeaders(headers)) goto done;
+    if (scope->provider==cmeArchiveAzure &&
+        (!(*headers=curl_slist_append(NULL,"x-ms-version: 2023-11-03")) ||
+         cmeCloudStorageDateHeader(headers,"x-ms-date"))) goto done;
     if (!(next=curl_slist_append(*headers,authorization))) goto done;
     *headers=next;
     result=(curl_easy_setopt(request,CURLOPT_HTTPHEADER,*headers)!=CURLE_OK);
@@ -805,6 +807,9 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
     int bucketQuery=listPrefix || bucketVersioning;
     int deleteVersion=s3 && s3->deleteVersion;
     int azure=scope && scope->provider==cmeArchiveAzure;
+    int gcs=scope && scope->provider==cmeArchiveGCS;
+    const char *tagHeaderName=azure ? "x-ms-meta-cdse-upload" :
+        (gcs ? "x-goog-meta-cdse-upload" : "x-amz-meta-cdse-upload");
 #ifdef DEBUG
     struct curl_slist *connect=NULL;
     const cmeCloudStorageTestOrigin *testOrigin;
@@ -815,7 +820,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
 
     if (s3)
     {
-        s3->returnedVersion[0]=s3->returnedTag[0]=s3->returnedETag[0]=0;
+        s3->returnedVersion[0]=s3->returnedTag[0]=s3->returnedETag[0]=s3->returnedMetageneration[0]=0;
         s3->versionAbsent=s3->blobAbsent=0;
     }
     if (!cmeHTTPSStorageReady || !scope || timeoutMs<=0 ||
@@ -845,6 +850,11 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
             if (!cmeAzureDebugScopeAllowed(scope) || scope->receipts || (strcmp(condition,"If-None-Match: *") &&
                 (!scope->managedAzure || !s3->reservation || strncmp(condition,"If-Match: ",10) ||
                  !cmeS3ETagValid(condition+10)))) return(0);
+        }
+        else if (gcs)
+        {
+            if (scope->receipts || !cmeCloudTestOrigins[cmeArchiveGCS].ca ||
+                strcmp(condition,"x-goog-if-generation-match: 0")) return(0);
         }
         else if (!cmeS3DebugScopeAllowed(scope) || (strcmp(condition,"If-None-Match: *") &&
              (!scope->managedS3 || !s3->reservation || strncmp(condition,"If-Match: ",10) ||
@@ -941,12 +951,16 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         headers=next;
         if (upload)
         {
-            if (azure)
+            if (azure || gcs)
             {
                 char tagHeader[96];
-                if (!(next=curl_slist_append(headers,"x-ms-blob-type: BlockBlob"))) goto done;
-                headers=next;
-                snprintf(tagHeader,sizeof(tagHeader),"x-ms-meta-cdse-upload: %s",s3->tag);
+                if (azure)
+                {
+                    if (!(next=curl_slist_append(headers,"x-ms-blob-type: BlockBlob"))) goto done;
+                    headers=next;
+                }
+                if (gcs && cmeCloudStorageDateHeader(&headers,"Date")) goto done;
+                snprintf(tagHeader,sizeof(tagHeader),"%s: %s",tagHeaderName,s3->tag);
                 if (!(next=curl_slist_append(headers,tagHeader))) goto done;
                 headers=next;
             }
@@ -979,14 +993,26 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         const char *versionHeader=scope->provider==cmeArchiveGCS ? "x-goog-generation" :
             (scope->provider==cmeArchiveAzure ? "x-ms-version-id" : "x-amz-version-id");
         if (curl_easy_header(request,versionHeader,0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
-            header->amount!=1 || !cmeArchiveVersionValid(header->value) || (version && strcmp(header->value,version))) goto done;
+            header->amount!=1 || !cmeArchiveVersionValid(header->value) ||
+            (gcs && !cmeGCSGenerationValid(header->value)) || (version && strcmp(header->value,version))) goto done;
+        if (gcs && s3->tag)
+        {
+            CURLHcode metadata=curl_easy_header(request,"x-goog-metageneration",0,CURLH_HEADER,-1,&header);
+            if (metadata==CURLHE_MISSING && upload) strcpy(s3->returnedMetageneration,"1");
+            else
+            {
+                if (metadata!=CURLHE_OK || header->amount!=1 || !cmeGCSGenerationValid(header->value)) goto done;
+                strcpy(s3->returnedMetageneration,header->value);
+            }
+            if (curl_easy_header(request,versionHeader,0,CURLH_HEADER,-1,&header)!=CURLHE_OK) goto done;
+        }
         strcpy(s3->returnedVersion,header->value);
         if (s3->tag && !upload &&
-            (curl_easy_header(request,azure ? "x-ms-meta-cdse-upload" : "x-amz-meta-cdse-upload",0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
+            (curl_easy_header(request,tagHeaderName,0,CURLH_HEADER,-1,&header)!=CURLHE_OK ||
              header->amount!=1 || strcmp(header->value,s3->tag))) s3->returnedVersion[0]=0;
         if (s3->reservation && !upload)
         {
-            if (curl_easy_header(request,azure ? "x-ms-meta-cdse-upload" : "x-amz-meta-cdse-upload",
+            if (curl_easy_header(request,tagHeaderName,
                                  0,CURLH_HEADER,-1,&header)==CURLHE_OK &&
                 header->amount==1 && strlen(header->value)==64 && cmeIsHexString(header->value))
                 strcpy(s3->returnedTag,header->value);
@@ -1411,14 +1437,15 @@ done:
 static int cmeArchiveCloudProof(const cmeArchiveWrite *write, const char *name, const char *sealed, int length,
                              char *digest, char **tag)
 {
+    const char *domain=write->scope->provider==cmeArchiveGCS ? "archiveGCSPart" :
+        (write->scope->provider==cmeArchiveAzure ? "archiveAzurePart" : "archiveS3Part");
     unsigned char bytes[32];
     unsigned int size;
     char context[289];
     if (!EVP_Digest(sealed,(size_t)length,bytes,&size,EVP_sha256(),NULL) || size!=32) return(1);
     cmeS3FormatSHA256(bytes,digest);
     if (snprintf(context,sizeof(context),"%s%s%s%s%s",write->owner,write->slot,write->operation,name,digest)!=288) return(1);
-    return(cmeGetProtectDBLookupValue(write->scope->provider==cmeArchiveAzure ? "archiveAzurePart" : "archiveS3Part",
-                                      context,write->key,tag));
+    return(cmeGetProtectDBLookupValue(domain,context,write->key,tag));
 }
 
 static int cmeArchiveSeal(sqlite3 *db, const cmeArchiveWrite *write)
@@ -1430,8 +1457,10 @@ static int cmeArchiveSeal(sqlite3 *db, const cmeArchiveWrite *write)
 
     if (sqlite3_prepare_v2(db,"INSERT INTO archive_write_parts VALUES(?1,?2,?3,?4,?5,?6,?7)",
             -1,&insert,NULL)!=SQLITE_OK || cmeArchiveBindOperation(insert,write)) goto done;
-    if ((write->scope->provider==cmeArchiveS3 || write->scope->provider==cmeArchiveAzure) &&
-        (sqlite3_prepare_v2(db,write->scope->provider==cmeArchiveAzure ?
+    if (write->scope->provider!=cmeArchiveHTTPS &&
+        (sqlite3_prepare_v2(db,write->scope->provider==cmeArchiveGCS ?
+                           "INSERT INTO archive_gcs_upload_receipts (slot,operation,part,digest,tag) VALUES(?1,?2,?3,?4,?5)" :
+                           write->scope->provider==cmeArchiveAzure ?
                            "INSERT INTO archive_azure_upload_receipts (slot,operation,part,digest,tag) VALUES(?1,?2,?3,?4,?5)" :
                            "INSERT INTO archive_s3_upload_receipts (slot,operation,part,digest,tag) VALUES(?1,?2,?3,?4,?5)",
                            -1,&receipt,NULL)!=SQLITE_OK || cmeArchiveBindOperation(receipt,write))) goto done;
@@ -1921,9 +1950,14 @@ static int cmeArchiveConfirmStagedPart(sqlite3 *db, const cmeArchiveWrite *write
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
     cmeArchiveTransfer upload={0},confirm={0};
     int length,status,result=1,azure=write->scope->provider==cmeArchiveAzure;
+    int gcs=write->scope->provider==cmeArchiveGCS;
     int created=azure ? 201 : 200;
 
-    if (sqlite3_prepare_v2(db,azure ? "SELECT p.name,p.sealed,r.digest,r.tag,r.version,r.etag FROM archive_write_parts p "
+    if (sqlite3_prepare_v2(db,gcs ?
+                           "SELECT p.name,p.sealed,r.digest,r.tag,r.generation,r.metageneration FROM archive_write_parts p "
+                           "JOIN archive_gcs_upload_receipts r USING(slot,operation,part) "
+                           "WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3" :
+                           azure ? "SELECT p.name,p.sealed,r.digest,r.tag,r.version,r.etag FROM archive_write_parts p "
                            "JOIN archive_azure_upload_receipts r USING(slot,operation,part) "
                            "WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3" :
                            "SELECT p.name,p.sealed,r.digest,r.tag,r.version FROM archive_write_parts p "
@@ -1943,14 +1977,17 @@ static int cmeArchiveConfirmStagedPart(sqlite3 *db, const cmeArchiveWrite *write
         CRYPTO_memcmp(digest,expectedDigest,64) || CRYPTO_memcmp(tag,expectedTag,64)) goto done;
     if (version)
     {
-        const char *etag=azure ? cmeS3CatalogText(query,5,cmeS3MaxETagBytes) : NULL;
-        result=!cmeArchiveVersionValid(version) || (azure && (!etag || !cmeS3ETagValid(etag)));
+        const char *metadata=(azure || gcs) ? cmeS3CatalogText(query,5,cmeS3MaxETagBytes) : NULL;
+        result=!cmeArchiveVersionValid(version) || (azure && (!metadata || !cmeS3ETagValid(metadata))) ||
+            (gcs && (!cmeS3CatalogText(query,4,19) || !cmeGCSGenerationValid(version) ||
+                     !metadata || !cmeGCSGenerationValid(metadata)));
         goto done;
     }
+    if (gcs && sqlite3_column_type(query,5)!=SQLITE_NULL) goto done;
     upload.digest=digest;
     upload.tag=tag;
     status=cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),sealed,length,
-                                  "If-None-Match: *",&upload);
+                                  gcs ? "x-goog-if-generation-match: 0" : "If-None-Match: *",&upload);
     if (status!=created && status!=412 && status!=0) goto done;
     confirm.tag=tag;
     if (status!=created)
@@ -1960,6 +1997,7 @@ static int cmeArchiveConfirmStagedPart(sqlite3 *db, const cmeArchiveWrite *write
             buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length)) goto done;
         strcpy(upload.returnedVersion,confirm.returnedVersion);
         strcpy(upload.returnedETag,confirm.returnedETag);
+        strcpy(upload.returnedMetageneration,confirm.returnedMetageneration);
     }
     if (azure && !*upload.returnedETag) goto done;
     confirm.version=upload.returnedVersion;
@@ -1967,12 +2005,17 @@ static int cmeArchiveConfirmStagedPart(sqlite3 *db, const cmeArchiveWrite *write
     if (cmeHTTPSStorageTransfer(write->scope,name,&buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&confirm)!=200 ||
         buffer.used!=(size_t)length || CRYPTO_memcmp(response,sealed,(size_t)length) ||
         (azure && strcmp(upload.returnedETag,confirm.returnedETag)) ||
-        sqlite3_prepare_v2(db,azure ?
+        (gcs && strcmp(upload.returnedMetageneration,confirm.returnedMetageneration)) ||
+        sqlite3_prepare_v2(db,gcs ?
+                           "UPDATE archive_gcs_upload_receipts SET generation=?4,metageneration=?5 "
+                           "WHERE slot=?1 AND operation=?2 AND part=?3 AND generation IS NULL" :
+                           azure ?
                            "UPDATE archive_azure_upload_receipts SET version=?4,etag=?5 WHERE slot=?1 AND operation=?2 AND part=?3 AND version IS NULL" :
                            "UPDATE archive_s3_upload_receipts SET version=?4 WHERE slot=?1 AND operation=?2 AND part=?3 AND version IS NULL",
                            -1,&update,NULL)!=SQLITE_OK || cmeArchiveBindOperation(update,write) ||
         sqlite3_bind_int(update,3,part)!=SQLITE_OK || sqlite3_bind_text(update,4,confirm.returnedVersion,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
         (azure && sqlite3_bind_text(update,5,confirm.returnedETag,-1,SQLITE_TRANSIENT)!=SQLITE_OK) ||
+        (gcs && sqlite3_bind_text(update,5,confirm.returnedMetageneration,-1,SQLITE_TRANSIENT)!=SQLITE_OK) ||
         sqlite3_step(update)!=SQLITE_DONE || sqlite3_changes(db)!=1) goto done;
     result=0;
 done:
@@ -2571,7 +2614,11 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
             NULL,NULL,NULL)!=SQLITE_OK) goto done;
         goto finish;
     }
-    if (mode==cmeArchiveRunCloudStage && sqlite3_exec(db,scope->provider==cmeArchiveAzure ?
+    if (mode==cmeArchiveRunCloudStage && sqlite3_exec(db,scope->provider==cmeArchiveGCS ?
+        "CREATE TABLE IF NOT EXISTS archive_gcs_upload_receipts ("
+        "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
+        "generation TEXT,metageneration TEXT,PRIMARY KEY(slot,operation,part));" :
+        scope->provider==cmeArchiveAzure ?
         "CREATE TABLE IF NOT EXISTS archive_azure_upload_receipts ("
         "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
         "version TEXT,etag TEXT,PRIMARY KEY(slot,operation,part));" :
@@ -2651,6 +2698,16 @@ done:
 }
 
 #ifdef DEBUG
+int cmeGCSDebugStageUpload(const char *org, const char *storage, const char *base, const char *document,
+                           const char *operation, const char *filename, const char *key)
+{
+    const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
+    if (!scope || scope->provider!=cmeArchiveGCS || scope->receipts || !cmeCloudTestOrigins[cmeArchiveGCS].ca ||
+        !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
+        strspn(operation,"0123456789abcdef")!=32) return(405);
+    return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCreate,filename,cmeArchiveRunCloudStage));
+}
+
 int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, const char *document,
                         const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
                         cmeArchiveDebugDeleteMode deleteMode)

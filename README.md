@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.9
+# Caume Data Security Engine (CaumeDSE) version 2.85.10
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1459,7 +1459,24 @@ replacing the file. The engine loads it per object request.
 Stage the sealed parts with a provisioning identity and preserve their
 filenames. After cutover, GET and HEAD verify all registered parts over
 TLS. A mismatched registration, rejected token or corrupt part causes
-the request to fail. Archive uploads and deletion return `405` for GCS scopes.
+the request to fail. Public archive uploads and deletion return `405` for GCS scopes.
+
+###### Stage a GCS upload in the DEBUG fixture
+
+With a `gcs` scope and a loopback TLS origin configured through
+`CDSE_DEBUG_TEST_GCS_PORT` and `CDSE_DEBUG_TEST_GCS_CA`, run
+`--stage-gcs-upload PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION FILE`
+and supply the test key through `CDSE_DEBUG_TEST_GCS_ORG_KEY`. Use a new
+32-character lowercase hexadecimal operation ID and an owned mode-`0600`
+upload file. The command commits sealed parts, digests, and ownership tags
+before sending GCS XML API PUTs with `x-goog-if-generation-match: 0`.
+It confirms each exact generation, metageneration, tag, and sealed body
+before recording a receipt. A retry after a lost response can adopt a
+current object after both the current and generation-specific reads agree
+with the staged data. The command returns `202` once all receipts are
+durable. GCS publication, cancellation, cleanup, and live writes remain
+pending.
+[Cloud Storage XML API request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
 
 ###### Pin GCS reads to verified object generations
 
@@ -1493,8 +1510,8 @@ reconciliation confirms the current state.
 | Operation | Azure Blob Storage | Google Cloud Storage |
 |---|---|---|
 | Supported bucket or account | Use a versioning-enabled account and block blobs. Exclude hierarchical namespace accounts from this profile. | Use a dedicated bucket with Object Versioning. Check its soft-delete and retention configuration as part of admission. |
-| Create a sealed part | Send `Put Blob` with `x-ms-blob-type: BlockBlob` and `If-None-Match: *`. Persist the returned `x-ms-version-id` and ETag. | Use the JSON API with `ifGenerationMatch=0` on object insertion. Persist the returned generation and metageneration as decimal strings. |
-| Verify and read a part | Use `versionid` on GET. Verify the returned identity, ownership metadata, sealed digest, and part MAC. | Use `generation` on the pinned XML GET. For write-side confirmation, check JSON ownership metadata for the same generation and recorded metageneration. Verify the sealed digest and part MAC. |
+| Create a sealed part | Send `Put Blob` with `x-ms-blob-type: BlockBlob` and `If-None-Match: *`. Persist the returned `x-ms-version-id` and ETag. | Send an XML API PUT with `x-goog-if-generation-match: 0`. Persist the verified generation and metageneration as decimal strings. |
+| Verify and read a part | Use `versionid` on GET. Verify the returned identity, ownership metadata, sealed digest, and part MAC. | Use `generation` on the pinned XML GET. For write-side confirmation, require the matching generation, metageneration, ownership tag, and sealed bytes. Verify the part MAC at publication and readback. |
 | Reserve a retired key | Write an authenticated marker with `If-None-Match: *` if the current blob is absent. For verified owned data, require `If-Match` with the recorded current ETag. Persist the marker's version ID and confirm it is current. | Write an authenticated marker with `ifGenerationMatch=0` if no live object exists. For verified owned data, use both `ifGenerationMatch` and `ifMetagenerationMatch`. Persist the marker's generation and confirm it is current. |
 | Remove retired data | Specify the exact `versionid` in DELETE. Preserve the current marker, other versions, and snapshots. | Specify the exact `generation` and matching `ifGenerationMatch` in DELETE. Preserve the current marker and all other generations. |
 
@@ -1502,7 +1519,7 @@ reconciliation confirms the current state.
 [Azure blob versioning](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview)
 [Azure Delete Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-blob)
 [Cloud Storage request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
-[Cloud Storage object insertion](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/insert)
+[Cloud Storage object upload](https://docs.cloud.google.com/storage/docs/xml-api/put-object-upload)
 [Cloud Storage object deletion](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete)
 
 Commit the operation, expected catalog revision, part names, sealed bytes,

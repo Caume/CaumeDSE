@@ -1578,6 +1578,142 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run('stage', 'c' * 32, 202, source=original, replace=True)
                 self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
 
+    def test_gcs_conditional_upload_staging(self):
+        if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
+            self.skipTest('GCS staging requires HTTPS storage support')
+        address = 'gs://example-cold-bucket/protected/cold/'
+        hostname = 'example-cold-bucket.storage.googleapis.com'
+        scope = ('EngineOrg', 'ArchiveStorage', address)
+        certificate, key = self.cloud_certificate(hostname)
+        manifest, token_file, upload = (self.root / name for name in ('scopes.tsv', 'token', 'upload'))
+        token = 'fixture.GCS.Stage'
+        self.write_scopes(token_file, (token,))
+        self.write_scopes(manifest, (*scope, '', '', token_file, 'gcs'))
+        plaintext = PLAINTEXT * 300
+        upload.write_bytes(plaintext)
+        upload.chmod(0o600)
+        operation = 'a' * 32
+        content = DOCUMENTS + '/gcs-stage/content'
+
+        def ledger():
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                return db.execute('SELECT p.name,p.sealed,r.digest,r.tag,r.generation,r.metageneration '
+                                  'FROM archive_write_parts p JOIN archive_gcs_upload_receipts r '
+                                  'USING(slot,operation,part) WHERE p.operation=? ORDER BY p.part',
+                                  (operation,)).fetchall()
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_GCS_PORT=str(origin.server_port),
+                            CDSE_DEBUG_TEST_GCS_CA=str(certificate))
+            objects, puts = {}, []
+
+            def authorize(handler):
+                return (handler.headers.get('Host') == hostname and
+                        handler.headers.get('Authorization') == f'Bearer {token}' and
+                        'x-ms-version' not in handler.headers and 'x-amz-date' not in handler.headers)
+
+            def put(handler, body):
+                path = handler.path
+                name = path.rsplit('/', 1)[-1]
+                staged = {row[0]: row[1:] for row in ledger()}.get(name)
+                valid = (authorize(handler) and path == f'/protected/cold/{name}' and
+                         handler.headers.get('x-goog-if-generation-match') == '0' and
+                         bool(handler.headers.get('Date')) and 'If-None-Match' not in handler.headers and
+                         staged is not None and staged[0] == body and
+                         staged[1] == hashlib.sha256(body).hexdigest() and
+                         staged[2] == handler.headers.get('x-goog-meta-cdse-upload') and
+                         staged[3:] == (None, None))
+                puts.append((path, valid))
+                headers = {}
+                if not valid:
+                    status = 403
+                elif path in objects:
+                    status = 412
+                else:
+                    index = len(objects) + 1
+                    generation = str(9223372036854775805 + index)
+                    headers = {'x-goog-generation': generation, 'x-goog-metageneration': '1',
+                               'x-goog-meta-cdse-upload': staged[2]}
+                    objects[path] = (200, body, headers)
+                    origin.responses[f'{path}?generation={generation}'] = objects[path]
+                    if index == 2:
+                        origin.responses[path] = (503, b'', {})
+                        handler.close_connection = True
+                        return
+                    origin.responses[path] = objects[path]
+                    headers = {'x-goog-generation': generation}
+                    status = 200
+                handler.send_response(status)
+                for header, value in headers.items():
+                    handler.send_header(header, value)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+
+            def run(expected, *, loopback=True):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
+                env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
+                env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
+                args = [SERVER, '--stage-gcs-upload', self.data, *scope, 'gcs-stage', operation, upload]
+                result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                self.assertIn(f'GCS staging status {expected}\n'.encode(), result.stdout, result.stderr.decode())
+                self.assertEqual(result.returncode, int(expected != 202))
+
+            origin.authenticate, origin.s3_put = authorize, put
+            with self.engine(**settings) as port:
+                self.storage(port, 'POST', 'https-archive', address)
+                run(405, loopback=False)
+                self.assertEqual(self.archive_write(port, content, 'create', operation, plaintext), 405)
+                self.assertEqual(puts, [])
+                run(503)
+                first, second = list(objects)
+                first_generation = objects[first][2]['x-goog-generation']
+                self.assertEqual([row[4:] for row in ledger()], [(first_generation, '1'), (None, None)])
+                self.assertEqual(puts, [(first, True), (second, True)])
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+
+            with self.engine(**settings) as port:
+                token = 'fixture.GCS.Rotated'
+                self.write_scopes(token_file, (token,))
+                _, body, headers = objects[second]
+                generation = headers['x-goog-generation']
+                pin = f'{second}?generation={generation}'
+                for changed in ({'x-goog-meta-cdse-upload': 'f' * 64}, {'x-goog-generation': '01'},
+                                {'x-goog-metageneration': '9223372036854775808'}):
+                    origin.responses[second] = (200, body, {**headers, **changed})
+                    start = len(origin.requests)
+                    run(503)
+                    self.assertEqual(origin.requests[start:], [second])
+                    self.assertEqual(ledger()[1][4:], (None, None))
+                origin.responses[second] = objects[second]
+                for response in ((200, body, {**headers, 'x-goog-generation': first_generation}),
+                                 (200, body, {**headers, 'x-goog-metageneration': '2'}),
+                                 (200, body, {k: v for k, v in headers.items() if k != 'x-goog-metageneration'}),
+                                 (200, body, {**headers, 'X-Goog-Metageneration': '1'}),
+                                 (200, b'bad sealed bytes', headers)):
+                    origin.responses[pin] = response
+                    start = len(origin.requests)
+                    run(503)
+                    self.assertEqual(origin.requests[start:], [second, pin])
+                    self.assertEqual(ledger()[1][4:], (None, None))
+
+                origin.responses[pin] = objects[second]
+                run(202)
+                receipts = ledger()
+                self.assertEqual([row[4:] for row in receipts], [(first_generation, '1'), (generation, '1')])
+                self.assertEqual([row[0] for row in receipts], [path.rsplit('/', 1)[-1] for path in objects])
+                start, attempted = len(origin.requests), len(puts)
+                run(202)
+                upload.write_bytes(b'changed request')
+                run(409)
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                self.assertEqual(self.request(port, 'DELETE', content, operation=operation)[0], 405)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(len(puts), attempted)
+                self.assertTrue(all(valid for _, valid in puts))
+                self.assertEqual(origin.deletes, [])
+                self.assertEqual(ledger(), receipts)
+
     def test_gcs_generation_pinned_reads(self):
         self.check_pinned_bearer_archive(
             'gcs', 'gs://example-cold-bucket/protected/cold/', 'example-cold-bucket.storage.googleapis.com',
