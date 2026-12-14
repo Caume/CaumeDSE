@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.13
+# Caume Data Security Engine (CaumeDSE) version 2.85.14
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1512,9 +1512,19 @@ can recover a lost reply by authenticating the current marker and checking
 its exact generation and metageneration. Foreign or changed objects leave
 the operation pending. The command returns `202` after confirming all
 markers. The existing published archive remains readable, and the slot
-stays reserved pending cleanup. GCS physical cleanup and live writes remain
-pending.
+stays reserved pending cleanup.
 [Cloud Storage request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
+
+After reservation, run
+`--cleanup-gcs-upload PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION`
+with the same cancellation ID. The command rechecks catalog references and
+every reservation marker before deleting any data. It targets only recorded
+staged generations and requires both generation and metageneration match
+conditions. It confirms `NoSuchKey` on each exact-generation read before
+releasing the slot. Markers, receipts, unrelated generations, and published
+data are retained. Completion and exact retries return `204`. Published
+deletion and live GCS retention and soft-delete validation remain pending.
+[Cloud Storage XML API DELETE Object](https://docs.cloud.google.com/storage/docs/xml-api/delete-object)
 
 ###### Pin GCS reads to verified object generations
 

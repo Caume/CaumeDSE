@@ -1987,18 +1987,19 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def run(action, operation, status, *, source=None, replace=False, loopback=True):
+            def run(action, operation, status, *, source=None, replace=False, loopback=True, scopes=manifest):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
+                env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
                 args = [SERVER, f'--{action}-gcs-upload', self.data, *scope, 'gcs-cancel', operation]
                 if source:
                     args.append(source)
                 if replace:
                     args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = {'stage': 'staging', 'publish': 'publication', 'cancel': 'reservation'}[action]
+                label = {'stage': 'staging', 'publish': 'publication', 'cancel': 'reservation', 'cleanup': 'cleanup'}[action]
                 self.assertIn(f'GCS {label} status {status}'.encode(), result.stdout.splitlines()[-3:])
                 self.assertEqual(result.returncode, int(status >= 300))
 
@@ -2007,11 +2008,15 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.storage(port, 'POST', 'https-archive', scope[2])
                 run('cancel', cancelled, 405, loopback=False)
                 run('cancel', cancelled, 404)
+                run('cleanup', cancelled, 405, loopback=False)
+                run('cleanup', cancelled, 404)
                 run('stage', created, 202, source=original)
                 run('publish', created, 201, source=original)
                 run('cancel', created, 409)
+                run('cleanup', created, 409)
                 run('stage', cancelled, 503, source=replacement, replace=True)
                 published, first, second = names
+                run('cleanup', cancelled, 409)
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
                     third_name, = db.execute('SELECT name FROM archive_write_parts WHERE operation=? AND part=3',
                                              (cancelled,)).fetchone()
@@ -2021,6 +2026,8 @@ class HTTPSArchiveTests(unittest.TestCase):
                 first_generation = first_data[2]['x-goog-generation']
                 self.assertEqual(attempts, [(first, first_generation, '1')])
                 self.assertEqual(reservations(), [(1, first_generation, '1', None, None)])
+                run('cleanup', cancelled, 503)
+                self.assertEqual(origin.deletes, [])
                 run('stage', cancelled, 409, source=replacement, replace=True)
                 run('publish', cancelled, 409, source=replacement, replace=True)
                 self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
@@ -2051,6 +2058,88 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.responses[published], original_data)
                 self.assertEqual(origin.deletes, [])
                 self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+
+                origin.responses[first] = origin.responses[f'{first}?generation={first_marker}']
+                data_pins = [f'{first}?generation={first_generation}', f'{second}?generation={second_generation}']
+                data = {path: origin.responses[path] for path in data_pins}
+                marker_pins = {path: f'{path}?generation={headers["x-goog-generation"]}'
+                               for path, headers in markers.items()}
+                current_markers = {path: origin.responses[path] for path in markers}
+                unrelated = f'{first}?generation=9000'
+                origin.responses[unrelated] = (200, b'unrelated generation', {'x-goog-generation': '9000'})
+                foreign = origin.responses[unrelated]
+                deny_second = True
+
+                def delete(handler):
+                    path = handler.path
+                    origin.deletes.append(path)
+                    headers = data[path][2] if path in data else {}
+                    if (not authorize(handler) or path not in data or not handler.headers.get('Date') or
+                        handler.headers.get('Content-Length') != '0' or
+                        handler.headers.get('x-goog-if-generation-match') != headers['x-goog-generation'] or
+                        handler.headers.get('x-goog-if-metageneration-match') != headers['x-goog-metageneration']):
+                        status = 403
+                    elif path == data_pins[0]:
+                        origin.responses[path] = (503, b'', {})
+                        handler.close_connection = True
+                        return
+                    elif deny_second:
+                        status = 412
+                    else:
+                        origin.responses[path] = missing
+                        status = 204
+                    handler.send_response(status)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                origin.s3_delete = delete
+                overlap = self.root / 'overlap'
+                self.write_scopes(overlap, (*scope, '', '', token_file, 'gcs-managed'),
+                                  (scope[0], 'OtherArchive', scope[2] + 'nested/', '', '', token_file, 'gcs'))
+                start = len(origin.requests)
+                run('cleanup', cancelled, 409, scopes=overlap)
+                self.assertEqual(origin.requests[start:], [])
+                origin.responses[marker_pins[third]] = missing
+                run('cleanup', cancelled, 503)
+                origin.responses[marker_pins[third]] = current_markers[third]
+                status, body, headers = data[data_pins[0]]
+                origin.responses[data_pins[0]] = (status, body, {**headers, 'x-goog-metageneration': '2'})
+                run('cleanup', cancelled, 503)
+                self.assertEqual(origin.deletes, [])
+                origin.responses[data_pins[0]] = data[data_pins[0]]
+                run('cleanup', cancelled, 503)
+                self.assertEqual(origin.deletes, data_pins[:1])
+                receipts = reservations()
+
+            with self.engine(**settings) as port:
+                origin.responses[data_pins[0]] = (404, b'<Error><Code>NoSuchBucket</Code></Error>', {})
+                run('cleanup', cancelled, 503)
+                self.assertEqual(origin.deletes, data_pins[:1])
+                origin.responses[data_pins[0]] = missing
+                run('cleanup', cancelled, 503)
+                self.assertEqual(origin.deletes, data_pins)
+                self.assertEqual(reservations(), receipts)
+                run('stage', 'c' * 32, 409, source=original, replace=True)
+                deny_second = False
+                run('cleanup', cancelled, 204)
+                self.assertEqual(origin.deletes, data_pins + data_pins[1:])
+                self.assertEqual([origin.responses[path] for path in data_pins], [missing, missing])
+                self.assertEqual(reservations(), receipts)
+                for path, marker in current_markers.items():
+                    self.assertEqual(origin.responses[path], marker)
+                    self.assertEqual(origin.responses[marker_pins[path]], marker)
+                self.assertEqual(origin.responses[unrelated], foreign)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (cancelled,)).fetchone(), (3,))
+                    self.assertEqual(db.execute('SELECT length(sealed) FROM archive_write_parts WHERE operation=? '
+                                                'ORDER BY part', (cancelled,)).fetchall(), [(0,), (0,), (0,)])
+                start = len(origin.requests)
+                run('cleanup', cancelled, 204)
+                run('cancel', cancelled, 204)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+                run('stage', 'c' * 32, 202, source=original, replace=True)
 
     def test_gcs_generation_pinned_reads(self):
         self.check_pinned_bearer_archive(
