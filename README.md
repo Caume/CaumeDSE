@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.12
+# Caume Data Security Engine (CaumeDSE) version 2.85.13
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1499,8 +1499,22 @@ and publish commands. Staging writes fresh object names. Publication checks
 the original catalog revision and all new generation pins before switching
 the registration in one transaction. Failed or stale replacements leave the
 original archive readable. Publication and exact completed retries return
-`200`. Readers already using the original pins can finish. GCS cancellation,
-cleanup, and live writes remain pending.
+`200`. Readers already using the original pins can finish.
+
+To cancel an unpublished create or replacement, run
+`--cancel-gcs-upload PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION`
+in the DEBUG `gcs-managed` loopback scope. The command records cancellation
+intent and blocks further staging and publication for the operation. It
+reserves absent names with generation match `0` after a `NoSuchKey` response.
+For owned objects, it verifies and records the exact generation and
+metageneration before writing a marker with both match conditions. A retry
+can recover a lost reply by authenticating the current marker and checking
+its exact generation and metageneration. Foreign or changed objects leave
+the operation pending. The command returns `202` after confirming all
+markers. The existing published archive remains readable, and the slot
+stays reserved pending cleanup. GCS physical cleanup and live writes remain
+pending.
+[Cloud Storage request preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions)
 
 ###### Pin GCS reads to verified object generations
 
