@@ -2,6 +2,7 @@
 """Exercise the optional archive through the DEBUG engine and a local TLS origin."""
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import formatdate
 import fcntl
 import hashlib
 import hmac
@@ -25,6 +26,7 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote, urlencode
+from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 import uuid
 
@@ -529,6 +531,156 @@ class HTTPSArchiveTests(unittest.TestCase):
             self.assertEqual(self.request(port, 'GET', content)[0], 404)
             self.assertEqual({(entry['Key'], entry['VersionId']) for entry in list_versions()}, markers)
 
+    @unittest.skipUnless(os.environ.get('CDSE_TEST_AZURE_WRITE_SANDBOX') == '1', 'Azure write acceptance is opt-in')
+    def test_azure_write_sandbox(self):
+        account = os.environ.get('CDSE_TEST_AZURE_ACCOUNT', '')
+        container = os.environ.get('CDSE_TEST_AZURE_CONTAINER', '')
+        group = os.environ.get('CDSE_TEST_AZURE_RESOURCE_GROUP', '')
+        subscription = os.environ.get('CDSE_TEST_AZURE_SUBSCRIPTION', '')
+        self.assertRegex(account, r'\A[a-z0-9]{3,24}\Z')
+        self.assertRegex(container, r'\A[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){1,61}[a-z0-9]\Z')
+        self.assertRegex(group, r'\A[\w().-]{1,90}\Z')
+        self.assertRegex(subscription, r'\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z')
+        self.assertNotEqual(os.environ.get('CDSE_TEST_HTTPS_ARCHIVE'), 'disabled', 'an enabled build is required')
+        az = shutil.which('az')
+        self.assertIsNotNone(az, 'Azure CLI is required')
+
+        def az_json(*args):
+            result = subprocess.run([az, *args, '--subscription', subscription, '--output', 'json',
+                                     '--only-show-errors'], capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, f'Azure CLI {" ".join(args[:3])} failed')
+            return json.loads(result.stdout)
+
+        properties = az_json('storage', 'account', 'blob-service-properties', 'show',
+                             '--account-name', account, '--resource-group', group)
+        self.assertIs(properties.get('isVersioningEnabled'), True, 'use a versioned sandbox account')
+        soft_delete = (properties.get('deleteRetentionPolicy') or {}).get('enabled', False)
+        token = az_json('account', 'get-access-token', '--resource', 'https://storage.azure.com/')['accessToken']
+        self.assertTrue(re.fullmatch(r'[A-Za-z0-9._~+/=-]+', token), 'invalid Azure bearer token format')
+        prefix = f'caumedse-acceptance/{uuid.uuid4().hex}/'
+        address = f'azblob://{account}/{container}/{prefix}'
+        scope = ('EngineOrg', 'ArchiveStorage', address)
+        hostname = f'{account}.blob.core.windows.net'
+        print(f'Azure sandbox write canary uses {address}', flush=True)
+
+        def request(method, path, expected, **condition):
+            with closing(http.client.HTTPSConnection(hostname, timeout=15)) as connection:
+                connection.request(method, path, headers={
+                    'Authorization': f'Bearer {token}', 'x-ms-date': formatdate(usegmt=True),
+                    'x-ms-version': '2023-11-03', **condition,
+                })
+                with closing(connection.getresponse()) as response:
+                    self.assertEqual(response.status, expected, f'{method} {address} returned {response.status} '
+                                     f'({response.getheader("x-ms-error-code", "no Azure error code")})')
+                    body = response.read(262145)
+                    self.assertLessEqual(len(body), 262144, 'Azure sandbox response exceeds the size limit')
+                    return response.headers, body
+
+        def list_versions():
+            query = urlencode({'restype': 'container', 'comp': 'list', 'prefix': prefix,
+                               'include': 'versions,deleted', 'maxresults': 64})
+            _, body = request('GET', f'/{container}?{query}', 200)
+            result = ElementTree.fromstring(body)
+            self.assertEqual(result.tag, 'EnumerationResults')
+            self.assertEqual(result.get('ContainerName'), container)
+            self.assertEqual(result.findtext('Prefix'), prefix)
+            self.assertEqual(result.findtext('NextMarker'), '', 'incomplete Azure version listing')
+            blobs = result.find('Blobs')
+            self.assertIsNotNone(blobs, 'missing Azure version list')
+            entries = {}
+            for blob in blobs:
+                self.assertEqual(blob.tag, 'Blob')
+                name, version, etag = (blob.findtext(field, '') for field in ('Name', 'VersionId', 'Properties/Etag'))
+                self.assertRegex(name, rf'\A{re.escape(prefix)}[0-9a-fA-F]{{64}}\Z')
+                self.assertRegex(version, r'\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z\Z')
+                self.assertRegex(etag, r'\A(?:0x[0-9a-fA-F]+|"0x[0-9a-fA-F]+")\Z')
+                self.assertNotIn((name, version), entries)
+                if not etag.startswith('"'):
+                    etag = f'"{etag}"'
+                entries[name, version] = (blob.findtext('IsCurrentVersion') == 'true',
+                                          blob.findtext('Deleted') == 'true', etag)
+            return entries
+
+        def clean_versions():
+            # Unpublish the canary's current versions conditionally before removing its version history.
+            for (name, _), (current, deleted, etag) in list_versions().items():
+                if current and not deleted:
+                    request('DELETE', f'/{container}/{name}', 202, **{'If-Match': etag})
+            for (name, version), (current, deleted, etag) in list_versions().items():
+                self.assertFalse(current and not deleted, 'unexpected current Azure version during teardown')
+                if not deleted:
+                    path = f'/{container}/{name}?' + urlencode({'versionid': version})
+                    request('DELETE', path, 202, **{'If-Match': etag})
+            self.assertFalse(any(not deleted for _, deleted, _ in list_versions().values()),
+                             f'active canary versions remain under {address}')
+
+        headers, _ = request('GET', f'/{container}?restype=container', 200)
+        self.assertIsNone(headers.get('x-ms-blob-public-access'), 'use a private Azure sandbox container')
+        self.assertEqual(list_versions(), {}, 'sandbox run prefix must be empty')
+        self.addCleanup(clean_versions)
+        credentials, manifest = self.root / 'token.tsv', self.root / 'scopes.tsv'
+        self.write_scopes(credentials, (token,))
+        self.write_scopes(manifest, (*scope, '', '', credentials, 'azure-managed'))
+        settings = dict.fromkeys(name for name in os.environ if name.startswith('CDSE_DEBUG_TEST_AZURE_'))
+        settings.update(CDSE_DEBUG_TEST_AZURE_SANDBOX_SCOPE=address, CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest))
+        upload, plaintext = self.root / 'upload', PLAINTEXT * 300
+        upload.write_bytes(plaintext)
+        upload.chmod(0o600)
+        document, upload_id, delete_id = 'sandbox-write-canary', uuid.uuid4().hex, uuid.uuid4().hex
+        content = DOCUMENTS + f'/{document}/content'
+
+        def run(command, label, operation, status, *args):
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_AZURE_'))}
+            env.update({name: value for name, value in settings.items() if value is not None},
+                       CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_AZURE_ORG_KEY=AUTH['orgKey'])
+            result = subprocess.run([SERVER, command, self.data, *scope, document, operation, *args],
+                                    env=env, capture_output=True, timeout=45)
+            self.assertIn(f'Azure {label} status {status}\n'.encode(), result.stdout,
+                          f'{command} did not return {status} for {address}')
+            self.assertEqual(result.returncode, 0)
+
+        with self.engine(**settings) as port:
+            self.storage(port, 'POST', 'https-archive', address)
+            run('--stage-azure-upload', 'staging', upload_id, 202, upload)
+            run('--stage-azure-upload', 'staging', upload_id, 202, upload)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            run('--publish-azure-upload', 'publication', upload_id, 201, upload)
+            self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+            self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                pins = db.execute('SELECT name,version,etag FROM archive_azure_published_parts WHERE operation=?',
+                                  (upload_id,)).fetchall()
+            durable = {(prefix + name, version): etag for name, version, etag in pins}
+            self.assertGreater(len(durable), 1, 'use a multipart canary')
+            self.assertEqual(list_versions(), {key: (True, False, etag) for key, etag in durable.items()})
+            run('--stage-azure-delete', 'delete intent', delete_id, 202)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            run('--reserve-azure-delete', 'reservation', delete_id, 202)
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                rows = db.execute('SELECT p.name,r.marker_version FROM archive_azure_reservations r '
+                                  'JOIN archive_write_parts p USING(slot,operation,part) WHERE r.operation=?',
+                                  (delete_id,)).fetchall()
+            markers = {(prefix + name, version) for name, version in rows}
+            self.assertEqual({name for name, _ in markers}, {name for name, _ in durable})
+            self.assertTrue(markers.isdisjoint(durable))
+            remote = list_versions()
+            self.assertEqual(set(remote), set(durable) | markers)
+            self.assertEqual({key for key, (current, _, _) in remote.items() if current}, markers)
+
+        with self.engine(**settings) as port:
+            run('--cleanup-azure-delete', 'cleanup', delete_id, 204)
+            run('--cleanup-azure-delete', 'cleanup', delete_id, 204)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            remaining = list_versions()
+            self.assertEqual({key for key, (_, deleted, _) in remaining.items() if not deleted}, markers)
+            self.assertEqual({key for key, (_, deleted, _) in remaining.items() if deleted},
+                             set(durable) if soft_delete else set())
+            for name, version in durable:
+                path = f'/{container}/{name}?' + urlencode({'versionid': version})
+                headers, _ = request('GET', path, 404)
+                self.assertEqual(headers.get('x-ms-error-code'), 'BlobNotFound')
+
     def cloud_certificate(self, hostname):
         certificate = self.root / 'cloud-origin.pem'
         key = self.root / 'cloud-origin.key'
@@ -632,21 +784,27 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.end_headers()
 
             def run_upload(action, expected, *, loopback=True, operation_id=operation, source=upload, replace=False,
-                           scopes=manifest):
+                           scopes=manifest, sandbox=None, target=scope):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_AZURE_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_AZURE_ORG_KEY=AUTH['orgKey'])
                 if loopback:
                     env.update(settings)
+                if sandbox is not None:
+                    env['CDSE_DEBUG_TEST_AZURE_SANDBOX_SCOPE'] = sandbox
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
                 command = {'delete': '--stage-azure-delete', 'reserve': '--reserve-azure-delete',
                            'cleanup': '--cleanup-azure-delete'}.get(action, f'--{action}-azure-upload')
-                args = [SERVER, command, self.data, *scope, 'azure-stage', operation_id]
+                args = [SERVER, command, self.data, *target, 'azure-stage', operation_id]
                 if action in ('stage', 'publish'):
                     args.append(source)
                     if replace:
                         args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                if expected == 2:
+                    self.assertIn(b'Invalid DEBUG Azure archive sandbox scope.', result.stderr)
+                    self.assertEqual(result.returncode, 2)
+                    return
                 label = {'stage': 'staging', 'publish': 'publication', 'delete': 'delete intent',
                          'reserve': 'reservation', 'cleanup': 'cleanup'}[action]
                 self.assertIn(f'Azure {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
@@ -658,6 +816,18 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.storage(port, 'POST', 'https-archive', address)
                 self.assertEqual(self.archive_write(port, content, 'create', operation, plaintext), 405)
                 run_upload('stage', 405, loopback=False)
+                run_upload('stage', 2, loopback=False, sandbox=address)
+                other_address = 'azblob://cdsearchive/cold-blobs/caumedse-acceptance/' + 'f' * 32 + '/'
+                run_upload('stage', 2, sandbox=other_address)
+                run_upload('stage', 405, loopback=False, sandbox=other_address)
+                sandbox_manifest = self.root / 'sandbox-scopes.tsv'
+                sandbox_scope = (*scope[:2], other_address)
+                self.write_scopes(sandbox_manifest, (*sandbox_scope, '', '', token_file, 'azure-managed'))
+                self.storage(port, 'PUT', 'https-archive', other_address)
+                # The matched sandbox scope can reach the local catalog without making an Azure request.
+                run_upload('delete', 404, loopback=False, sandbox=other_address, target=sandbox_scope,
+                           scopes=sandbox_manifest)
+                self.storage(port, 'PUT', 'https-archive', address)
                 self.assertEqual(uploads, [])
                 run_upload('stage', 503)
                 first, second = blobs

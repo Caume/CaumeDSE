@@ -525,7 +525,7 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
 #ifdef DEBUG
-static const char *cmeS3SandboxScope;
+static const char *cmeS3SandboxScope,*cmeAzureSandboxScope;
 
 int cmeCloudStorageSetS3Sandbox(const char *base)
 {
@@ -545,6 +545,29 @@ static int cmeS3DebugScopeAllowed(const cmeHTTPSStorageScope *scope)
 {
     return(scope->provider==cmeArchiveS3 && (cmeCloudTestOrigins[cmeArchiveS3].ca ||
         (scope->managedS3 && cmeS3SandboxScope && !strcmp(cmeS3SandboxScope,scope->base))));
+}
+
+int cmeCloudStorageSetAzureSandbox(const char *base)
+{
+    static const char prefix[]="/caumedse-acceptance/";
+    const cmeHTTPSStorageScope candidate={.base=base,.cloudCredentials="/"};
+    const char *container,*path,*run;
+
+    if (!base) return(0);
+    if (cmeCloudTestOrigins[cmeArchiveAzure].ca || !cmeAzureStorageScopeValid(&candidate)) return(1);
+    container=strchr(base+9,'/')+1;
+    path=strchr(container,'/');
+    if (strncmp(path,prefix,sizeof(prefix)-1)) return(1);
+    run=path+sizeof(prefix)-1;
+    if (strlen(run)!=33 || run[32]!='/' || strspn(run,"0123456789abcdef")!=32) return(1);
+    cmeAzureSandboxScope=base;
+    return(0);
+}
+
+static int cmeAzureDebugScopeAllowed(const cmeHTTPSStorageScope *scope)
+{
+    return(scope->provider==cmeArchiveAzure && (cmeCloudTestOrigins[cmeArchiveAzure].ca ||
+        (scope->managedAzure && cmeAzureSandboxScope && !strcmp(cmeAzureSandboxScope,scope->base))));
 }
 #endif
 
@@ -805,7 +828,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         if (azure)
         {
             if (!deleteVersion || bucketQuery || !scope->managedAzure || scope->receipts ||
-                !cmeCloudTestOrigins[cmeArchiveAzure].ca || !condition || strncmp(condition,"If-Match: ",10) ||
+                !cmeAzureDebugScopeAllowed(scope) || !condition || strncmp(condition,"If-Match: ",10) ||
                 !cmeS3ETagValid(condition+10)) return(0);
         }
         else if (!cmeS3DebugScopeAllowed(scope) || (!bucketVersioning && !scope->managedS3) || condition) return(0);
@@ -819,7 +842,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         if (!upload || !s3 || !s3->digest || !s3->tag || !condition || version) return(0);
         if (azure)
         {
-            if (!cmeCloudTestOrigins[cmeArchiveAzure].ca || scope->receipts || (strcmp(condition,"If-None-Match: *") &&
+            if (!cmeAzureDebugScopeAllowed(scope) || scope->receipts || (strcmp(condition,"If-None-Match: *") &&
                 (!scope->managedAzure || !s3->reservation || strncmp(condition,"If-Match: ",10) ||
                  !cmeS3ETagValid(condition+10)))) return(0);
         }
@@ -1132,7 +1155,7 @@ static int cmeArchiveLoadPublishedPart(const cmeHTTPSStorageScope *scope, const 
     sqlite3_stmt *query=NULL;
     int result=1;
 
-    if (!(scope->managedAzure ? cmeCloudTestOrigins[cmeArchiveAzure].ca!=NULL : cmeS3DebugScopeAllowed(scope)) ||
+    if (!(scope->managedAzure ? cmeAzureDebugScopeAllowed(scope) : cmeS3DebugScopeAllowed(scope)) ||
         cmeArchiveScopeHash(scope,scopeHash) || cmeArchiveOpenCatalog(&db) ||
         sqlite3_prepare_v2(db,scope->managedAzure ?
                            "SELECT version,digest,etag FROM archive_azure_published_parts WHERE scope=?1 AND name=?2" :
@@ -2633,7 +2656,7 @@ int cmeAzureDebugUpload(const char *org, const char *storage, const char *base, 
                         cmeArchiveDebugDeleteMode deleteMode)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
-    if (!scope || scope->provider!=cmeArchiveAzure || scope->receipts || !cmeCloudTestOrigins[cmeArchiveAzure].ca ||
+    if (!scope || !cmeAzureDebugScopeAllowed(scope) || scope->receipts ||
         ((!filename || publish || replace || deleteMode!=cmeArchiveDebugDeleteNone) && !scope->managedAzure) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);

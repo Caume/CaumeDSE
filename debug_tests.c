@@ -153,6 +153,11 @@ int main(int argc, char *argv[], char *env[])
             fputs("Invalid DEBUG AWS archive sandbox scope.\n",stderr);
             return(2);
         }
+        if (cmeCloudStorageSetAzureSandbox(getenv("CDSE_DEBUG_TEST_AZURE_SANDBOX_SCOPE")))
+        {
+            fputs("Invalid DEBUG Azure archive sandbox scope.\n",stderr);
+            return(2);
+        }
 #endif
         cmeAdminKeyAutoConfirm=1;
 #else
