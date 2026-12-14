@@ -1653,17 +1653,21 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.send_header('Content-Length', '0')
                 handler.end_headers()
 
-            def run(expected, *, loopback=True, publish=False, operation_id=operation, source=upload, replace=False):
+            def run(expected, *, loopback=True, publish=False, operation_id=operation, source=upload, replace=False,
+                    deleting=False, scopes=manifest):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
-                command = '--publish-gcs-upload' if publish else '--stage-gcs-upload'
-                args = [SERVER, command, self.data, *scope, 'gcs-stage', operation_id, source]
-                if replace:
-                    args.append('replace')
+                env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
+                command = '--stage-gcs-delete' if deleting else ('--publish-gcs-upload' if publish else '--stage-gcs-upload')
+                args = [SERVER, command, self.data, *scope, 'gcs-stage', operation_id]
+                if not deleting:
+                    args.append(source)
+                    if replace:
+                        args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = 'publication' if publish else 'staging'
+                label = 'delete intent' if deleting else ('publication' if publish else 'staging')
                 self.assertIn(f'GCS {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
                 self.assertEqual(result.returncode, int(expected >= 300))
 
@@ -1896,6 +1900,101 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
                 self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
                 self.assertEqual(origin.requests[start:], new_pins * 2)
+                self.assertEqual(len(puts), attempted + len(replacement_paths))
+                self.assertEqual(origin.deletes, [])
+
+                deletion = 'd' * 32
+                delete_args = dict(deleting=True, operation_id=deletion)
+                start = len(origin.requests)
+                run(405, loopback=False, **delete_args)
+                read_only = self.root / 'read-only-scopes'
+                self.write_scopes(read_only, (*scope, '', '', token_file, 'gcs'))
+                run(405, scopes=read_only, **delete_args)
+                overlap = self.root / 'overlapping-scopes'
+                self.write_scopes(overlap, (*scope, '', '', token_file, 'gcs-managed'),
+                                  (scope[0], 'OtherArchive', address + 'nested/', '', '', token_file, 'gcs'))
+                run(409, scopes=overlap, **delete_args)
+                run(409, deleting=True, operation_id=replacement)
+                self.assertEqual(origin.requests[start:], [])
+
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    # Copy a row with a different protected type and the same part reference.
+                    columns = [column[1] for column in db.execute('PRAGMA table_info(documents)')]
+                    values = ['NULL' if name == 'id' else 'columnId' if name == 'type' else name for name in columns]
+                    alias = db.execute(f'INSERT INTO documents SELECT {",".join(values)} '
+                                       'FROM documents ORDER BY id LIMIT 1').lastrowid
+                run(503, **delete_args)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('DELETE FROM documents WHERE id=?', (alias,))
+
+                last_pin = new_pins[-1]
+                good = origin.responses[last_pin]
+                for invalid in ((200, good[1], {**good[2], 'x-goog-metageneration': '2'}),
+                                (200, good[1], {**good[2], 'x-goog-meta-cdse-upload': 'f' * 64}),
+                                (200, b'bad sealed bytes', good[2])):
+                    origin.responses[last_pin] = invalid
+                    start = len(origin.requests)
+                    run(503, **delete_args)
+                    self.assertEqual(origin.requests[start:], new_pins)
+                    origin.responses[last_pin] = good
+                    self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute("CREATE TRIGGER refuse_removal BEFORE DELETE ON documents "
+                               "BEGIN SELECT RAISE(ABORT,'fixture catalog failure'); END")
+                run(503, **delete_args)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, updated))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    self.assertIsNone(db.execute('SELECT 1 FROM archive_writes WHERE operation=?', (deletion,)).fetchone())
+                    self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master "
+                                                 "WHERE name='archive_gcs_delete_parts'").fetchone())
+                    db.execute('DROP TRIGGER refuse_removal')
+
+                reading, resume = threading.Event(), threading.Event()
+
+                def pause_reader_for_deletion():
+                    if not reading.is_set():
+                        reading.set()
+                        resume.wait(10)
+
+                origin.observe = pause_reader_for_deletion
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    reader = executor.submit(self.request, port, 'GET', content)
+                    try:
+                        self.assertTrue(reading.wait(10), 'reader did not reach the current pinned generation')
+                        run(202, **delete_args)
+                        self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                        self.assertEqual(self.request(port, 'HEAD', content)[0], 404)
+                    finally:
+                        resume.set()
+                        origin.observe = None
+                    self.assertEqual(reader.result(timeout=12)[::2], (200, updated))
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    self.assertEqual(db.execute('SELECT state FROM archive_writes WHERE operation=?',
+                                                (deletion,)).fetchone(), (2,))
+                    retired = db.execute(
+                        'SELECT p.name,d.source_operation,d.generation,d.metageneration,d.digest,d.tag,p.sealed '
+                        'FROM archive_gcs_delete_parts d JOIN archive_write_parts p USING(slot,operation,part) '
+                        'WHERE d.operation=? ORDER BY part', (deletion,)).fetchall()
+                self.assertEqual(retired, [
+                    (path.rsplit('/', 1)[-1], replacement, headers['x-goog-generation'],
+                     headers['x-goog-metageneration'], hashlib.sha256(body).hexdigest(),
+                     headers['x-goog-meta-cdse-upload'], body)
+                    for path, (_, body, headers) in ((path, objects[path]) for path in replacement_paths)
+                ])
+                self.assertEqual(publication(), (1, expected))
+                self.assertEqual(publication(replacement), (1, new_records))
+                self.assertEqual(origin.deletes, [])
+
+            with self.engine(**settings) as port:
+                start = len(origin.requests)
+                run(202, **delete_args)
+                run(404, deleting=True, operation_id='e' * 32)
+                run(409, operation_id='e' * 32)
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                self.assertEqual(origin.requests[start:], [])
                 self.assertEqual(len(puts), attempted + len(replacement_paths))
                 self.assertEqual(origin.deletes, [])
 

@@ -1680,12 +1680,20 @@ static int cmeArchiveStageCloudDeletePart(sqlite3 *db, const cmeArchiveWrite *wr
 {
     sqlite3_stmt *pin=NULL,*receipt=NULL;
     cmeArchiveWrite source=*write;
-    const char *version,*digest,*tag,*etag=NULL;
+    const char *version,*digest,*tag,*metadata;
     char calculatedDigest[65],*calculatedTag=NULL;
     cmeArchiveTransfer read={.reservation=1};
-    int result=1,azure=write->scope->managedAzure;
+    int result=1,azure=write->scope->managedAzure,gcs=write->scope->managedGCS;
 
-    if (sqlite3_prepare_v2(db,azure ?
+    if (sqlite3_prepare_v2(db,gcs ?
+            "SELECT p.operation,p.generation,p.digest,u.tag,p.metageneration "
+            "FROM archive_gcs_published_parts p JOIN archive_gcs_upload_receipts u USING(slot,operation,part) "
+            "JOIN archive_writes w USING(slot,operation) "
+            "WHERE p.scope=?1 AND p.slot=?2 AND p.name=?3 AND p.part=?4 AND w.owner=?5 AND w.state=?6 "
+            "AND p.generation=u.generation AND p.digest=u.digest AND p.metageneration=u.metageneration "
+            "AND ?7=(SELECT count(*) FROM archive_gcs_published_parts "
+            "WHERE slot=p.slot AND operation=p.operation AND scope=p.scope)" :
+            azure ?
             "SELECT p.operation,p.version,p.digest,u.tag,p.etag "
             "FROM archive_azure_published_parts p JOIN archive_azure_upload_receipts u USING(slot,operation,part) "
             "JOIN archive_writes w USING(slot,operation) "
@@ -1710,21 +1718,22 @@ static int cmeArchiveStageCloudDeletePart(sqlite3 *db, const cmeArchiveWrite *wr
     version=cmeS3CatalogText(pin,1,cmeArchiveMaxVersionBytes);
     digest=cmeS3CatalogText(pin,2,64);
     tag=cmeS3CatalogText(pin,3,64);
-    if (azure)
-    {
-        etag=cmeS3CatalogText(pin,4,cmeS3MaxETagBytes);
-        if (!etag || !cmeS3ETagValid(etag)) goto done;
-    }
+    metadata=(azure || gcs) ? cmeS3CatalogText(pin,4,cmeS3MaxETagBytes) : NULL;
     if (!source.operation || strspn(source.operation,"0123456789abcdef")!=32 ||
         (*sourceOperation && strcmp(sourceOperation,source.operation)) ||
-        !version || !cmeArchiveVersionValid(version) || !digest || strlen(digest)!=64 || !tag || strlen(tag)!=64) goto done;
+        !version || !cmeArchiveVersionValid(version) || !digest || strlen(digest)!=64 || !tag || strlen(tag)!=64 ||
+        (azure && (!metadata || !cmeS3ETagValid(metadata))) ||
+        (gcs && (!cmeGCSGenerationValid(version) || !metadata || !cmeGCSGenerationValid(metadata)))) goto done;
     read.version=version;
     read.tag=tag;
+    read.metageneration=gcs ? metadata : NULL;
     if (cmeHTTPSStorageTransfer(write->scope,name,buffer,cmeArchiveTimeLeft(deadline),NULL,0,NULL,&read)!=200 ||
-        !buffer->used || !*read.returnedETag || (azure && strcmp(etag,read.returnedETag)) ||
+        !buffer->used || (!gcs && !*read.returnedETag) || (azure && strcmp(metadata,read.returnedETag)) ||
         cmeArchiveCloudProof(&source,name,buffer->bytes,(int)buffer->used,calculatedDigest,&calculatedTag) ||
         !calculatedTag || CRYPTO_memcmp(calculatedDigest,digest,64) || CRYPTO_memcmp(calculatedTag,tag,64)) goto done;
-    if (sqlite3_prepare_v2(db,azure ? "INSERT INTO archive_azure_delete_parts "
+    if (sqlite3_prepare_v2(db,gcs ? "INSERT INTO archive_gcs_delete_parts "
+            "(slot,operation,part,source_operation,generation,metageneration,digest,tag) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)" :
+            azure ? "INSERT INTO archive_azure_delete_parts "
             "(slot,operation,part,source_operation,version,etag,digest,tag) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)" :
             "INSERT INTO archive_s3_delete_parts "
             "(slot,operation,part,source_operation,version,etag,digest,tag) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -1732,7 +1741,7 @@ static int cmeArchiveStageCloudDeletePart(sqlite3 *db, const cmeArchiveWrite *wr
         sqlite3_bind_int(receipt,3,part)!=SQLITE_OK ||
         sqlite3_bind_text(receipt,4,source.operation,-1,SQLITE_STATIC)!=SQLITE_OK ||
         sqlite3_bind_text(receipt,5,version,-1,SQLITE_STATIC)!=SQLITE_OK ||
-        sqlite3_bind_text(receipt,6,read.returnedETag,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(receipt,6,gcs ? read.returnedMetageneration : read.returnedETag,-1,SQLITE_STATIC)!=SQLITE_OK ||
         sqlite3_bind_text(receipt,7,digest,-1,SQLITE_STATIC)!=SQLITE_OK ||
         sqlite3_bind_text(receipt,8,tag,-1,SQLITE_STATIC)!=SQLITE_OK || sqlite3_step(receipt)!=SQLITE_DONE) goto done;
     strcpy(sourceOperation,source.operation);
@@ -1757,7 +1766,7 @@ static int cmeArchiveStageDeletion(sqlite3 *db, const cmeArchiveWrite *write, co
     int i,size,length,result=1;
 #ifdef DEBUG
     char scopeHash[65],sourceOperation[33]={0};
-    int managedCloud=write->scope->managedS3 || write->scope->managedAzure;
+    int managedCloud=write->scope->managedS3 || write->scope->managedAzure || write->scope->managedGCS;
     if (managedCloud && cmeArchiveScopeHash(write->scope,scopeHash)) return(1);
 #endif
 
@@ -2845,7 +2854,12 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
         if (!result) result=(state<0 ? 404 : (state==cmeArchiveCancelling ? cmeArchiveReserveCloud(db,&write) : 409));
         goto done;
     }
-    if (mode==cmeArchiveRunCloudDeleteIntent && sqlite3_exec(db,scope->managedAzure ?
+    if (mode==cmeArchiveRunCloudDeleteIntent && sqlite3_exec(db,scope->managedGCS ?
+        "CREATE TABLE IF NOT EXISTS archive_gcs_delete_parts ("
+        "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,source_operation TEXT NOT NULL,"
+        "generation TEXT NOT NULL,metageneration TEXT NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
+        "PRIMARY KEY(slot,operation,part));" :
+        scope->managedAzure ?
         "CREATE TABLE IF NOT EXISTS archive_azure_delete_parts ("
         "slot TEXT NOT NULL,operation TEXT NOT NULL,part INTEGER NOT NULL,source_operation TEXT NOT NULL,"
         "version TEXT NOT NULL,etag TEXT NOT NULL,digest TEXT NOT NULL,tag TEXT NOT NULL,"
@@ -2904,13 +2918,18 @@ done:
 
 #ifdef DEBUG
 int cmeGCSDebugUpload(const char *org, const char *storage, const char *base, const char *document,
-                      const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup)
+                      const char *operation, const char *filename, const char *key, int publish, int replace, int cleanup,
+                      cmeArchiveDebugDeleteMode deleteMode)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
     if (!scope || scope->provider!=cmeArchiveGCS || scope->receipts || !cmeCloudTestOrigins[cmeArchiveGCS].ca ||
-        ((!filename || publish || replace) && !scope->managedGCS) ||
+        ((!filename || publish || replace || deleteMode!=cmeArchiveDebugDeleteNone) && !scope->managedGCS) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
+    if (deleteMode==cmeArchiveDebugDeleteStage)
+        return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
+                             cmeArchiveRunCloudDeleteIntent));
+    if (deleteMode!=cmeArchiveDebugDeleteNone) return(405);
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
                                        cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,

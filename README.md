@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.14
+# Caume Data Security Engine (CaumeDSE) version 2.85.15
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1522,9 +1522,19 @@ every reservation marker before deleting any data. It targets only recorded
 staged generations and requires both generation and metageneration match
 conditions. It confirms `NoSuchKey` on each exact-generation read before
 releasing the slot. Markers, receipts, unrelated generations, and published
-data are retained. Completion and exact retries return `204`. Published
-deletion and live GCS retention and soft-delete validation remain pending.
+data are retained. Completion and exact retries return `204`. Live GCS
+retention and soft-delete validation remain pending.
 [Cloud Storage XML API DELETE Object](https://docs.cloud.google.com/storage/docs/xml-api/delete-object)
+
+To record deletion of a published GCS archive, run
+`--stage-gcs-delete PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION`
+with a new operation ID in the DEBUG `gcs-managed` loopback scope. The command
+checks that the prefix is exclusive and no other catalog registration uses
+the parts. It verifies the active pins, upload receipts, and part MACs, then
+records the retirement inventory and removes the document registration in
+one transaction. Failed verification leaves the archive readable. Acceptance
+and exact retries return `202`. In-flight readers can complete using the
+retained pins and generations. Published-delete reservations and cleanup remain pending.
 
 ###### Pin GCS reads to verified object generations
 
