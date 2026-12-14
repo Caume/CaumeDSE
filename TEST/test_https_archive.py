@@ -1899,6 +1899,159 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(len(puts), attempted + len(replacement_paths))
                 self.assertEqual(origin.deletes, [])
 
+    def test_gcs_cancellation_reserves_staged_names(self):
+        if os.environ.get('CDSE_TEST_HTTPS_ARCHIVE') == 'disabled':
+            self.skipTest('GCS cancellation requires HTTPS storage support')
+        scope = ('EngineOrg', 'ArchiveStorage', 'gs://example-cold-bucket/protected/cold/')
+        hostname = 'example-cold-bucket.storage.googleapis.com'
+        certificate, key = self.cloud_certificate(hostname)
+        manifest, token_file, original, replacement = (self.root / name for name in ('scopes', 'token', 'old', 'new'))
+        self.write_scopes(token_file, ('fixture.GCS.Cancel',))
+        self.write_scopes(manifest, (*scope, '', '', token_file, 'gcs-managed'))
+        for path, data in ((original, PLAINTEXT), (replacement, PLAINTEXT * 500)):
+            path.write_bytes(data)
+            path.chmod(0o600)
+        created, cancelled = 'a' * 32, 'b' * 32
+        content = DOCUMENTS + '/gcs-cancel/content'
+        missing = (404, b'<Error><Code>NoSuchKey</Code></Error>', {})
+        marker_prefix = b'CDSE-GCS-RESERVATION-1\n'
+
+        def reservations():
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                return db.execute('SELECT part,data_generation,data_metageneration,marker_generation,marker_metageneration '
+                                  'FROM archive_gcs_reservations WHERE operation=? ORDER BY part', (cancelled,)).fetchall()
+
+        with self.origin(certificate=certificate, key=key, client_required=False) as (origin, _):
+            settings = dict(CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest), CDSE_DEBUG_TEST_GCS_PORT=str(origin.server_port),
+                            CDSE_DEBUG_TEST_GCS_CA=str(certificate))
+            names, attempts, markers = [], [], {}
+            late = None
+            sequence = 4000
+
+            def authorize(handler):
+                return (handler.headers.get('Host') == hostname and
+                        handler.headers.get('Authorization') == 'Bearer fixture.GCS.Cancel')
+
+            def install(path, data, tag):
+                nonlocal sequence
+                sequence += 1
+                headers = {'x-goog-generation': str(sequence), 'x-goog-metageneration': '1',
+                           'x-goog-meta-cdse-upload': tag, 'ETag': f'"{sequence}"'}
+                origin.responses[path] = origin.responses[f'{path}?generation={sequence}'] = (200, data, headers)
+                return headers
+
+            def put(handler, data):
+                nonlocal late
+                path = handler.path
+                generation = handler.headers.get('x-goog-if-generation-match')
+                meta = handler.headers.get('x-goog-if-metageneration-match')
+                tag = handler.headers.get('x-goog-meta-cdse-upload', '')
+                headers = {}
+                if not authorize(handler) or not re.fullmatch(r'[0-9a-fA-F]{64}', tag):
+                    status = 403
+                elif not data.startswith(marker_prefix):
+                    self.assertEqual((generation, meta), ('0', None))
+                    names.append(path)
+                    if len(names) == 3:
+                        late = (data, tag)
+                        status = 503
+                    else:
+                        headers = install(path, data, tag)
+                        status = 200
+                else:
+                    attempts.append((path, generation, meta))
+                    self.assertEqual(data, marker_prefix + tag.encode() + b'\n')
+                    current = origin.responses.get(path, missing)
+                    if generation == '0' and meta is None and current == missing:
+                        if late:
+                            install(path, *late)
+                            late = None
+                            status = 412
+                        else:
+                            headers = markers[path] = install(path, data, tag)
+                            status = 200
+                    elif (generation, meta) == (current[2].get('x-goog-generation'),
+                                                 current[2].get('x-goog-metageneration')) and generation and meta:
+                        self.assertIn((generation, meta, None, None), [row[1:] for row in reservations()])
+                        headers = markers[path] = install(path, data, tag)
+                        if path == names[1]:
+                            origin.responses[path] = (503, b'', {})
+                            handler.close_connection = True
+                            return
+                        status = 200
+                    else:
+                        status = 412
+                handler.send_response(status)
+                for header, value in headers.items():
+                    handler.send_header(header, value)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+
+            def run(action, operation, status, *, source=None, replace=False, loopback=True):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
+                env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
+                env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
+                args = [SERVER, f'--{action}-gcs-upload', self.data, *scope, 'gcs-cancel', operation]
+                if source:
+                    args.append(source)
+                if replace:
+                    args.append('replace')
+                result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                label = {'stage': 'staging', 'publish': 'publication', 'cancel': 'reservation'}[action]
+                self.assertIn(f'GCS {label} status {status}'.encode(), result.stdout.splitlines()[-3:])
+                self.assertEqual(result.returncode, int(status >= 300))
+
+            origin.authenticate, origin.s3_put = authorize, put
+            with self.engine(**settings) as port:
+                self.storage(port, 'POST', 'https-archive', scope[2])
+                run('cancel', cancelled, 405, loopback=False)
+                run('cancel', cancelled, 404)
+                run('stage', created, 202, source=original)
+                run('publish', created, 201, source=original)
+                run('cancel', created, 409)
+                run('stage', cancelled, 503, source=replacement, replace=True)
+                published, first, second = names
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                    third_name, = db.execute('SELECT name FROM archive_write_parts WHERE operation=? AND part=3',
+                                             (cancelled,)).fetchone()
+                third = f'/protected/cold/{third_name}'
+                original_data, first_data = origin.responses[published], origin.responses[first]
+                run('cancel', cancelled, 503)
+                first_generation = first_data[2]['x-goog-generation']
+                self.assertEqual(attempts, [(first, first_generation, '1')])
+                self.assertEqual(reservations(), [(1, first_generation, '1', None, None)])
+                run('stage', cancelled, 409, source=replacement, replace=True)
+                run('publish', cancelled, 409, source=replacement, replace=True)
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+
+            with self.engine(**settings) as port:
+                first_marker = markers[first]['x-goog-generation']
+                origin.responses[first] = origin.responses[f'{first}?generation={first_marker}']
+                origin.responses[second] = (404, b'<Error><Code>NoSuchBucket</Code></Error>', {})
+                run('cancel', cancelled, 503)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(reservations(), [(1, first_generation, '1', first_marker, '1')])
+                origin.responses[second] = missing
+                origin.responses[third] = missing
+                run('cancel', cancelled, 202)
+                second_generation = str(int(markers[second]['x-goog-generation']) - 1)
+                self.assertEqual(attempts[1:], [(second, '0', None), (second, second_generation, '1'), (third, '0', None)])
+                self.assertEqual(reservations(), [
+                    (1, first_generation, '1', first_marker, '1'),
+                    (2, second_generation, '1', markers[second]['x-goog-generation'], '1'),
+                    (3, None, None, markers[third]['x-goog-generation'], '1'),
+                ])
+                run('cancel', cancelled, 202)
+                _, body, headers = origin.responses[first]
+                origin.responses[first] = (200, body, {**headers, 'x-goog-metageneration': '2'})
+                run('cancel', cancelled, 503)
+                self.assertEqual(len(attempts), 4)
+                self.assertEqual(origin.responses[f'{first}?generation={first_generation}'], first_data)
+                self.assertEqual(origin.responses[published], original_data)
+                self.assertEqual(origin.deletes, [])
+                self.assertEqual(self.request(port, 'GET', content)[::2], (200, PLAINTEXT))
+
     def test_gcs_generation_pinned_reads(self):
         self.check_pinned_bearer_archive(
             'gcs', 'gs://example-cold-bucket/protected/cold/', 'example-cold-bucket.storage.googleapis.com',
