@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.19
+# Caume Data Security Engine (CaumeDSE) version 2.85.20
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1424,6 +1424,34 @@ the printed run prefix and removes its active canary objects conditionally.
 Soft-deleted versions expire under the account policy. An interrupted run
 may leave canary versions under the printed prefix.
 [Azure List Blobs](https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs)
+
+###### Run Azure write acceptance from GitHub Actions
+
+Create the `azure-blob-sandbox` GitHub environment and restrict deployments
+to `master`. Configure these environment variables:
+
+| Variable | Value |
+|---|---|
+| `CDSE_TEST_AZURE_ACCOUNT` | Versioned sandbox storage account name |
+| `CDSE_TEST_AZURE_CONTAINER` | Dedicated private container name |
+| `CDSE_TEST_AZURE_RESOURCE_GROUP` | Resource group for the storage account |
+| `CDSE_TEST_AZURE_SUBSCRIPTION` | Subscription ID for the storage account |
+| `CDSE_AZURE_CLIENT_ID` | Client ID of the sandbox Entra application or user-assigned managed identity |
+| `CDSE_AZURE_TENANT_ID` | Microsoft Entra tenant ID |
+
+On the sandbox identity, configure a federated credential with GitHub's
+issuer `https://token.actions.githubusercontent.com`, the environment
+subject `repo:Caume/CaumeDSE:environment:azure-blob-sandbox`, and audience
+`api://AzureADTokenExchange`. Give the identity permission to read the Blob
+service properties at the sandbox account and data-plane access to the
+dedicated container, including permission to delete previous versions.
+[Microsoft Entra federation for GitHub Actions](https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect)
+
+Dispatch **Azure Blob Sandbox Write Acceptance** on `master`. The workflow
+builds the HTTPS-enabled DEBUG verifier before signing in to Azure with
+GitHub OIDC. The test gets its storage token from that Azure CLI session and
+uses it in its isolated fixture.
+[Azure Blob Sandbox Write Acceptance workflow](.github/workflows/azure-sandbox-acceptance.yml)
 
 ##### Read-only Google Cloud Storage archives
 
