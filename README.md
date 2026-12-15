@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.17
+# Caume Data Security Engine (CaumeDSE) version 2.85.18
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1491,7 +1491,7 @@ completed retries return `201`.
 Keep the `gcs-managed` scope active to read the archive. DEBUG GET and HEAD
 verify the pinned generation, metageneration, digest, and part MAC. A missing
 or mismatched pin returns `503`. The managed scope requires the DEBUG loopback
-TLS origin for publication and readback.
+TLS origin or the exact sandbox scope below for publication and readback.
 
 To replace a published archive in the DEBUG `gcs-managed` scope, use a new
 operation ID and append `replace` after the file argument on both the stage
@@ -1503,7 +1503,7 @@ original archive readable. Publication and exact completed retries return
 
 To cancel an unpublished create or replacement, run
 `--cancel-gcs-upload PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION`
-in the DEBUG `gcs-managed` loopback scope. The command records cancellation
+in a DEBUG `gcs-managed` scope. The command records cancellation
 intent and blocks further staging and publication for the operation. It
 reserves absent names with generation match `0` after a `NoSuchKey` response.
 For owned objects, it verifies and records the exact generation and
@@ -1528,7 +1528,7 @@ retention and soft-delete validation remain pending.
 
 To record deletion of a published GCS archive, run
 `--stage-gcs-delete PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION`
-with a new operation ID in the DEBUG `gcs-managed` loopback scope. The command
+with a new operation ID in a DEBUG `gcs-managed` scope. The command
 checks that the prefix is exclusive and no other catalog registration uses
 the parts. It verifies the active pins, upload receipts, and part MACs, then
 records the retirement inventory and removes the document registration in
@@ -1555,7 +1555,34 @@ only the recorded generations with their generation and metageneration
 preconditions, and confirms `NoSuchKey` on each exact-generation read.
 Markers, receipts, and unrelated generations are retained. Completion
 clears the retired ciphertext and releases the document slot. Exact
-completed retries return `204`. Live GCS validation remains pending.
+completed retries return `204`.
+
+###### Run the GCS write sandbox acceptance test
+
+Use a dedicated bucket with Object Versioning and enforced public access
+prevention. Use a bucket with no retention policy blocking canary deletion.
+Sign in to the Google Cloud CLI with a sandbox identity that can read bucket
+metadata and list, get, create, and delete its objects and generations.
+
+From the HTTPS-enabled DEBUG build directory, substitute your sandbox bucket
+and run:
+
+```bash
+CDSE_TEST_GCS_WRITE_SANDBOX=1 CDSE_TEST_GCS_BUCKET=example-cdse-sandbox \
+python3 /path/to/source/TEST/test_https_archive.py -v HTTPSArchiveTests.test_gcs_write_sandbox
+```
+
+The harness checks bucket settings before uploading and uses a private
+token file with a fresh `caumedse-acceptance/<uuid>/` prefix. The DEBUG
+executable permits live writes only with the identical registered
+`gcs-managed` scope in `CDSE_DEBUG_TEST_GCS_SANDBOX_SCOPE`, with loopback
+overrides disabled. The test compares pinned readback, reservations, and
+exact-generation cleanup against independent JSON API listings. It checks
+soft-deleted generations when the bucket enables soft delete. Teardown
+conditionally deletes active canary generations in the printed prefix.
+An interrupted run can leave objects under that prefix, and soft-deleted
+generations expire according to the bucket policy.
+[Cloud Storage object listings](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/list)
 
 ###### Pin GCS reads to verified object generations
 

@@ -162,6 +162,11 @@ int main(int argc, char *argv[], char *env[])
             fputs("Invalid DEBUG Azure archive sandbox scope.\n",stderr);
             return(2);
         }
+        if (cmeCloudStorageSetGCSSandbox(getenv("CDSE_DEBUG_TEST_GCS_SANDBOX_SCOPE")))
+        {
+            fputs("Invalid DEBUG GCS archive sandbox scope.\n",stderr);
+            return(2);
+        }
 #endif
         cmeAdminKeyAutoConfirm=1;
 #else

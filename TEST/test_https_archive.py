@@ -531,6 +531,126 @@ class HTTPSArchiveTests(unittest.TestCase):
             self.assertEqual(self.request(port, 'GET', content)[0], 404)
             self.assertEqual({(entry['Key'], entry['VersionId']) for entry in list_versions()}, markers)
 
+    @unittest.skipUnless(os.environ.get('CDSE_TEST_GCS_WRITE_SANDBOX') == '1', 'GCS write acceptance is opt-in')
+    def test_gcs_write_sandbox(self):
+        bucket = os.environ.get('CDSE_TEST_GCS_BUCKET', '')
+        self.assertRegex(bucket, r'\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z')
+        self.assertNotEqual(os.environ.get('CDSE_TEST_HTTPS_ARCHIVE'), 'disabled', 'an enabled build is required')
+        gcloud = shutil.which('gcloud')
+        self.assertIsNotNone(gcloud, 'Google Cloud CLI is required')
+        issued = subprocess.run([gcloud, 'auth', 'print-access-token', '--quiet'],
+                                capture_output=True, timeout=45)
+        self.assertEqual(issued.returncode, 0, 'gcloud could not issue a sandbox access token')
+        token = issued.stdout.decode('ascii').strip()
+        self.assertTrue(re.fullmatch(r'[A-Za-z0-9._~+/=-]+', token), 'invalid GCS access token format')
+        prefix = f'caumedse-acceptance/{uuid.uuid4().hex}/'
+        address = f'gs://{bucket}/{prefix}'
+        scope = ('EngineOrg', 'ArchiveStorage', address)
+        bucket_path = f'/storage/v1/b/{bucket}'
+
+        def request(method, path, expected):
+            with closing(http.client.HTTPSConnection('storage.googleapis.com', timeout=15)) as connection:
+                connection.request(method, path, headers={'Authorization': f'Bearer {token}'})
+                with closing(connection.getresponse()) as response:
+                    self.assertEqual(response.status, expected, f'GCS {method} {address} returned {response.status}')
+                    body = response.read(262145)
+                    self.assertLessEqual(len(body), 262144, 'GCS sandbox response exceeds the size limit')
+                    return json.loads(body) if body else {}
+
+        properties = request('GET', bucket_path + '?fields=versioning,softDeletePolicy,retentionPolicy,iamConfiguration', 200)
+        self.assertIs(properties.get('versioning', {}).get('enabled'), True, 'use a versioned GCS sandbox bucket')
+        self.assertEqual(properties.get('iamConfiguration', {}).get('publicAccessPrevention'), 'enforced',
+                         'enforce public access prevention on the sandbox bucket')
+        self.assertEqual(int(properties.get('retentionPolicy', {}).get('retentionPeriod', 0)), 0,
+                         'use a sandbox bucket without a retention lock on the canary data')
+        soft_delete = int(properties.get('softDeletePolicy', {}).get('retentionDurationSeconds', 0)) > 0
+        print(f'GCS sandbox write canary uses {address}', flush=True)
+
+        def inventory(mode=None):
+            query = {'prefix': prefix, 'maxResults': 64,
+                     'fields': 'nextPageToken,items(name,generation,metageneration,metadata)'}
+            if mode:
+                query[mode] = 'true'
+            result = request('GET', bucket_path + '/o?' + urlencode(query), 200)
+            self.assertFalse(result.get('nextPageToken'), 'incomplete GCS sandbox inventory')
+            entries = {}
+            for entry in result.get('items', []):
+                name, generation, meta = (entry[field] for field in ('name', 'generation', 'metageneration'))
+                self.assertRegex(name, rf'\A{re.escape(prefix)}[0-9a-fA-F]{{64}}\Z')
+                for value in (generation, meta):
+                    self.assertRegex(value, r'\A[1-9][0-9]{0,18}\Z')
+                    self.assertLessEqual(int(value), 9223372036854775807)
+                self.assertNotIn((name, generation), entries)
+                entries[name, generation] = (meta, entry.get('metadata', {}).get('cdse-upload'))
+            return entries
+
+        def teardown():
+            for (name, generation), (meta, _) in inventory('versions').items():
+                query = urlencode({'generation': generation, 'ifGenerationMatch': generation,
+                                   'ifMetagenerationMatch': meta})
+                request('DELETE', f'{bucket_path}/o/{quote(name, safe="")}?{query}', 204)
+            self.assertEqual(inventory('versions'), {}, f'active canary generations remain under {address}')
+
+        self.assertEqual(inventory('versions'), {}, 'sandbox run prefix must be empty')
+        self.addCleanup(teardown)
+        credentials, manifest, upload = (self.root / name for name in ('token', 'scope', 'upload'))
+        self.write_scopes(credentials, (token,))
+        self.write_scopes(manifest, (*scope, '', '', credentials, 'gcs-managed'))
+        settings = dict.fromkeys(name for name in os.environ if name.startswith('CDSE_DEBUG_TEST_GCS_'))
+        settings.update(CDSE_DEBUG_TEST_GCS_SANDBOX_SCOPE=address, CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest))
+        plaintext = PLAINTEXT * 300
+        upload.write_bytes(plaintext)
+        upload.chmod(0o600)
+        document, upload_id, deletion = 'gcs-write-canary', uuid.uuid4().hex, uuid.uuid4().hex
+        content = DOCUMENTS + f'/{document}/content'
+
+        def run(command, label, operation, status, *args):
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
+            env.update({name: value for name, value in settings.items() if value is not None},
+                       CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
+            result = subprocess.run([SERVER, command, self.data, *scope, document, operation, *args],
+                                    env=env, capture_output=True, timeout=45)
+            self.assertIn(f'GCS {label} status {status}'.encode(), result.stdout.splitlines()[-3:])
+            self.assertEqual(result.returncode, 0)
+
+        with self.engine(**settings) as port:
+            self.storage(port, 'POST', 'https-archive', address)
+            run('--stage-gcs-upload', 'staging', upload_id, 202, upload)
+            run('--stage-gcs-upload', 'staging', upload_id, 202, upload)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            run('--publish-gcs-upload', 'publication', upload_id, 201, upload)
+            self.assertEqual(self.request(port, 'GET', content)[::2], (200, plaintext))
+            self.assertEqual(self.request(port, 'HEAD', content)[::2], (200, b''))
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                rows = db.execute('SELECT p.name,p.generation,p.metageneration,u.tag '
+                                  'FROM archive_gcs_published_parts p JOIN archive_gcs_upload_receipts u '
+                                  'USING(slot,operation,part) WHERE p.operation=?', (upload_id,)).fetchall()
+            published = {(prefix + name, generation): (meta, tag) for name, generation, meta, tag in rows}
+            self.assertGreater(len(published), 1, 'use a multipart canary')
+            self.assertEqual(inventory('versions'), published)
+            run('--stage-gcs-delete', 'delete intent', deletion, 202)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            run('--reserve-gcs-delete', 'reservation', deletion, 202)
+            with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                rows = db.execute('SELECT p.name,r.marker_generation,r.marker_metageneration '
+                                  'FROM archive_gcs_reservations r JOIN archive_write_parts p '
+                                  'USING(slot,operation,part) WHERE r.operation=?', (deletion,)).fetchall()
+            markers = {(prefix + name, generation): meta for name, generation, meta in rows}
+            self.assertEqual({name for name, _ in markers}, {name for name, _ in published})
+            self.assertTrue(markers.keys().isdisjoint(published))
+            current = inventory()
+            self.assertEqual({key: meta for key, (meta, _) in current.items()}, markers)
+            self.assertEqual(inventory('versions'), {**published, **current})
+
+        with self.engine(**settings) as port:
+            run('--cleanup-gcs-delete', 'cleanup', deletion, 204)
+            run('--cleanup-gcs-delete', 'cleanup', deletion, 204)
+            self.assertEqual(self.request(port, 'GET', content)[0], 404)
+            self.assertEqual(inventory('versions'), current)
+            if soft_delete:
+                self.assertEqual(set(inventory('softDeleted')), set(published))
+
     @unittest.skipUnless(os.environ.get('CDSE_TEST_AZURE_WRITE_SANDBOX') == '1', 'Azure write acceptance is opt-in')
     def test_azure_write_sandbox(self):
         account = os.environ.get('CDSE_TEST_AZURE_ACCOUNT', '')
@@ -1654,20 +1774,26 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.end_headers()
 
             def run(expected, *, loopback=True, publish=False, operation_id=operation, source=upload, replace=False,
-                    delete_action=None, scopes=manifest):
+                    delete_action=None, scopes=manifest, sandbox=None, target=scope):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
+                if sandbox is not None:
+                    env['CDSE_DEBUG_TEST_GCS_SANDBOX_SCOPE'] = sandbox
                 command = f'--{delete_action}-gcs-delete' if delete_action else (
                     '--publish-gcs-upload' if publish else '--stage-gcs-upload')
-                args = [SERVER, command, self.data, *scope, 'gcs-stage', operation_id]
+                args = [SERVER, command, self.data, *target, 'gcs-stage', operation_id]
                 if not delete_action:
                     args.append(source)
                     if replace:
                         args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+                if expected == 2:
+                    self.assertIn(b'Invalid DEBUG GCS archive sandbox scope.', result.stderr)
+                    self.assertEqual(result.returncode, 2)
+                    return
                 label = {'stage': 'delete intent', 'reserve': 'reservation', 'cleanup': 'cleanup'}.get(
                     delete_action, 'publication' if publish else 'staging')
                 self.assertIn(f'GCS {label} status {expected}'.encode(), result.stdout.splitlines()[-3:])
@@ -1686,6 +1812,18 @@ class HTTPSArchiveTests(unittest.TestCase):
             with self.engine(**settings) as port:
                 self.storage(port, 'POST', 'https-archive', address)
                 run(405, loopback=False)
+                run(2, loopback=False, sandbox=address)
+                other_address = 'gs://example-cold-bucket/caumedse-acceptance/' + 'f' * 32 + '/'
+                run(2, sandbox=other_address)
+                run(405, loopback=False, sandbox=other_address)
+                sandbox_scope = (*scope[:2], other_address)
+                sandbox_manifest = self.root / 'sandbox-scopes.tsv'
+                self.write_scopes(sandbox_manifest, (*sandbox_scope, '', '', token_file, 'gcs-managed'))
+                self.storage(port, 'PUT', 'https-archive', other_address)
+                # The matched scope can reach the local catalog without a GCS request.
+                run(404, loopback=False, sandbox=other_address, target=sandbox_scope, scopes=sandbox_manifest,
+                    delete_action='stage')
+                self.storage(port, 'PUT', 'https-archive', address)
                 self.assertEqual(self.archive_write(port, content, 'create', operation, plaintext), 405)
                 self.assertEqual(puts, [])
                 run(503)

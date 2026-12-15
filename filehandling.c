@@ -526,18 +526,22 @@ int cmeCloudStorageSetTestOrigin(const char *port, const char *ca, cmeArchivePro
 
 #ifdef CDSE_ENABLE_HTTPS_STORAGE
 #ifdef DEBUG
-static const char *cmeS3SandboxScope,*cmeAzureSandboxScope;
+static const char *cmeS3SandboxScope,*cmeAzureSandboxScope,*cmeGCSSandboxScope;
+
+static int cmeCloudSandboxPathValid(const char *path)
+{
+    static const char prefix[]="/caumedse-acceptance/";
+    const char *run;
+    if (!path || strncmp(path,prefix,sizeof(prefix)-1)) return(0);
+    run=path+sizeof(prefix)-1;
+    return(strlen(run)==33 && run[32]=='/' && strspn(run,"0123456789abcdef")==32);
+}
 
 int cmeCloudStorageSetS3Sandbox(const char *base)
 {
-    static const char prefix[]="/caumedse-acceptance/";
-    const char *path,*run;
-
     if (!base) return(0);
     if (cmeCloudTestOrigins[cmeArchiveS3].ca || strncmp(base,"s3://",5) ||
-        !(path=strchr(base+5,'/')) || strncmp(path,prefix,sizeof(prefix)-1)) return(1);
-    run=path+sizeof(prefix)-1;
-    if (strlen(run)!=33 || run[32]!='/' || strspn(run,"0123456789abcdef")!=32) return(1);
+        !cmeCloudSandboxPathValid(strchr(base+5,'/'))) return(1);
     cmeS3SandboxScope=base;
     return(0);
 }
@@ -550,17 +554,13 @@ static int cmeS3DebugScopeAllowed(const cmeHTTPSStorageScope *scope)
 
 int cmeCloudStorageSetAzureSandbox(const char *base)
 {
-    static const char prefix[]="/caumedse-acceptance/";
     const cmeHTTPSStorageScope candidate={.base=base,.cloudCredentials="/"};
-    const char *container,*path,*run;
+    const char *container;
 
     if (!base) return(0);
     if (cmeCloudTestOrigins[cmeArchiveAzure].ca || !cmeAzureStorageScopeValid(&candidate)) return(1);
     container=strchr(base+9,'/')+1;
-    path=strchr(container,'/');
-    if (strncmp(path,prefix,sizeof(prefix)-1)) return(1);
-    run=path+sizeof(prefix)-1;
-    if (strlen(run)!=33 || run[32]!='/' || strspn(run,"0123456789abcdef")!=32) return(1);
+    if (!cmeCloudSandboxPathValid(strchr(container,'/'))) return(1);
     cmeAzureSandboxScope=base;
     return(0);
 }
@@ -569,6 +569,22 @@ static int cmeAzureDebugScopeAllowed(const cmeHTTPSStorageScope *scope)
 {
     return(scope->provider==cmeArchiveAzure && (cmeCloudTestOrigins[cmeArchiveAzure].ca ||
         (scope->managedAzure && cmeAzureSandboxScope && !strcmp(cmeAzureSandboxScope,scope->base))));
+}
+
+int cmeCloudStorageSetGCSSandbox(const char *base)
+{
+    const cmeHTTPSStorageScope candidate={.base=base,.cloudCredentials="/"};
+    if (!base) return(0);
+    if (cmeCloudTestOrigins[cmeArchiveGCS].ca || !cmeGCSStorageScopeValid(&candidate) ||
+        !cmeCloudSandboxPathValid(strchr(base+5,'/'))) return(1);
+    cmeGCSSandboxScope=base;
+    return(0);
+}
+
+static int cmeGCSDebugScopeAllowed(const cmeHTTPSStorageScope *scope)
+{
+    return(scope->provider==cmeArchiveGCS && (cmeCloudTestOrigins[cmeArchiveGCS].ca ||
+        (scope->managedGCS && cmeGCSSandboxScope && !strcmp(cmeGCSSandboxScope,scope->base))));
 }
 #endif
 
@@ -843,7 +859,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         {
             size_t prefixLength=sizeof(cmeGCSGenerationCondition)-1;
             if (!deleteVersion || bucketQuery || !scope->managedGCS || scope->receipts ||
-                !cmeCloudTestOrigins[cmeArchiveGCS].ca || !cmeGCSGenerationValid(version) ||
+                !cmeGCSDebugScopeAllowed(scope) || !cmeGCSGenerationValid(version) ||
                 !condition || strncmp(condition,cmeGCSGenerationCondition,prefixLength) ||
                 strcmp(condition+prefixLength,version) ||
                 !s3->matchMetageneration || !cmeGCSGenerationValid(s3->matchMetageneration)) return(0);
@@ -866,7 +882,7 @@ static int cmeHTTPSStorageTransfer(const cmeHTTPSStorageScope *scope, const char
         else if (gcs)
         {
             size_t prefixLength=sizeof(cmeGCSGenerationCondition)-1;
-            if (scope->receipts || !cmeCloudTestOrigins[cmeArchiveGCS].ca ||
+            if (scope->receipts || !cmeGCSDebugScopeAllowed(scope) ||
                 strncmp(condition,cmeGCSGenerationCondition,prefixLength)) return(0);
             if (!strcmp(condition+prefixLength,"0"))
             {
@@ -1222,7 +1238,7 @@ static int cmeArchiveLoadPublishedPart(const cmeHTTPSStorageScope *scope, const 
     sqlite3_stmt *query=NULL;
     int result=1;
 
-    if (!(scope->managedGCS ? cmeCloudTestOrigins[cmeArchiveGCS].ca!=NULL :
+    if (!(scope->managedGCS ? cmeGCSDebugScopeAllowed(scope) :
           (scope->managedAzure ? cmeAzureDebugScopeAllowed(scope) : cmeS3DebugScopeAllowed(scope))) ||
         cmeArchiveScopeHash(scope,scopeHash) || cmeArchiveOpenCatalog(&db) ||
         sqlite3_prepare_v2(db,scope->managedGCS ?
@@ -2949,7 +2965,7 @@ int cmeGCSDebugUpload(const char *org, const char *storage, const char *base, co
                       cmeArchiveDebugDeleteMode deleteMode)
 {
     const cmeHTTPSStorageScope *scope=cmeHTTPSStorageResolve(org,storage,base);
-    if (!scope || scope->provider!=cmeArchiveGCS || scope->receipts || !cmeCloudTestOrigins[cmeArchiveGCS].ca ||
+    if (!scope || scope->receipts || !cmeGCSDebugScopeAllowed(scope) ||
         ((!filename || publish || replace || deleteMode!=cmeArchiveDebugDeleteNone) && !scope->managedGCS) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
