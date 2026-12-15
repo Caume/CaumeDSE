@@ -953,6 +953,12 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('delete', 404, loopback=False, sandbox=other_address, target=sandbox_scope,
                            scopes=sandbox_manifest)
                 self.storage(port, 'PUT', 'https-archive', address)
+                overlapping = self.root / 'overlapping-stage-scopes.tsv'
+                self.write_scopes(overlapping, (*scope, '', '', token_file, 'azure'),
+                                  ('OtherOrg', 'OtherArchive', address + 'nested/', '', '', token_file, 'azure'))
+                start = len(origin.requests)
+                run_upload('stage', 409, scopes=overlapping)
+                self.assertEqual(origin.requests[start:], [])
                 self.assertEqual(uploads, [])
                 run_upload('stage', 503)
                 first, second = blobs
@@ -991,6 +997,11 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(self.request(port, 'HEAD', content)[0], 404)
                 run_upload('publish', 409)
                 upload.write_bytes(plaintext)
+                self.write_scopes(overlapping, (*scope, '', '', token_file, 'azure-managed'),
+                                  ('OtherOrg', 'OtherArchive', address + 'nested/', '', '', token_file, 'azure'))
+                run_upload('publish', 409, scopes=overlapping)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(published(), (0, []))
                 expected_pins = [(name, version, digest, etag) for name, _, digest, _, version, etag in ledger()]
                 first_pin = first + '?versionid=' + quote(blobs[first][2]['x-ms-version-id'], safe='')
 
@@ -1830,6 +1841,13 @@ class HTTPSArchiveTests(unittest.TestCase):
                     delete_action='stage')
                 self.storage(port, 'PUT', 'https-archive', address)
                 self.assertEqual(self.archive_write(port, content, 'create', operation, plaintext), 405)
+                overlapping = self.root / 'overlapping-stage-scopes.tsv'
+                parent = address.removesuffix('cold/')
+                self.write_scopes(overlapping, (*scope, '', '', token_file, 'gcs'),
+                                  ('OtherOrg', 'OtherArchive', parent, '', '', token_file, 'gcs'))
+                start = len(origin.requests)
+                run(409, scopes=overlapping)
+                self.assertEqual(origin.requests[start:], [])
                 self.assertEqual(puts, [])
                 run(503)
                 first, second = list(objects)
@@ -1891,6 +1909,11 @@ class HTTPSArchiveTests(unittest.TestCase):
 
                 run(409, publish=True)
                 upload.write_bytes(plaintext)
+                self.write_scopes(overlapping, (*scope, '', '', token_file, 'gcs-managed'),
+                                  ('OtherOrg', 'OtherArchive', parent, '', '', token_file, 'gcs'))
+                run(409, publish=True, scopes=overlapping)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(publication(), (0, []))
                 first_pin = f'{first}?generation={first_generation}'
                 pins = [first_pin, pin]
                 expected = [(name, part_generation, digest, meta)
@@ -3191,6 +3214,13 @@ class HTTPSArchiveTests(unittest.TestCase):
                 run_upload('stage', created, first_upload, 2, sandbox=sandbox)
                 run_upload('publish', created, first_upload, 409)
                 self.assertEqual((origin.requests, origin.puts), ([], []))
+                overlapping = self.root / 'overlapping-stage-scopes.tsv'
+                self.write_scopes(overlapping, (*scope, 'us-west-2', owner, credential_path, 's3-managed'),
+                                  ('OtherOrg', 'OtherArchive', scope[2], 'us-west-2', owner, credential_path, 's3'))
+                start = len(origin.versioning_requests)
+                run_upload('stage', created, first_upload, 409, scopes=overlapping)
+                self.assertEqual(origin.versioning_requests[start:], [])
+                self.assertEqual((origin.requests, origin.puts), ([], []))
                 for unavailable in (
                     s3_versioning_response('<Status>Suspended</Status>'),
                     s3_versioning_response(''),
@@ -3222,6 +3252,11 @@ class HTTPSArchiveTests(unittest.TestCase):
                 first_paths = list(objects.values())
                 self.assertEqual(len(first_paths), 2)
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
+                start, versioning = len(origin.requests), len(origin.versioning_requests)
+                run_upload('publish', created, first_upload, 409, scopes=overlapping)
+                self.assertEqual(origin.requests[start:], [])
+                self.assertEqual(origin.versioning_requests[versioning:], [])
+                self.assertEqual(pins(), [])
 
                 origin.responses[S3_VERSIONING_PATH] = s3_versioning_response('<Status>Suspended</Status>')
                 start = len(origin.requests)

@@ -2833,8 +2833,7 @@ static int cmeArchiveRun(const cmeHTTPSStorageScope *scope, const char *document
 
     if (!scope || !cmeHTTPSStorageReady) return(503);
     if (mode==cmeArchiveRunPublic && !scope->write) return(405);
-    if ((action==cmeHTTPSArchiveDelete || (mode==cmeArchiveRunCloudCleanup && scope->managedAzure) ||
-        ((mode==cmeArchiveRunCloudReserve || mode==cmeArchiveRunCloudCleanup) && scope->managedGCS)) &&
+    if ((action==cmeHTTPSArchiveDelete || scope->provider!=cmeArchiveHTTPS) &&
         !cmeArchiveExclusivePrefix(scope)) return(409);
     result=cmeArchivePrepareRequest(&write,filename);
     if (result) goto done;

@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.21
+# Caume Data Security Engine (CaumeDSE) version 2.85.22
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -784,6 +784,12 @@ existing hexadecimal filename. Retain the protected document registrations
 in the local ResourcesDB. After verifying the copy, change the storage type
 to `https-archive` and set `accessPath` to the exact HTTPS prefix, including
 its final `/`. Archive scopes are read-only by default.
+
+Native cloud mutation commands require an exclusive object prefix. An
+identical, parent, or child prefix in another native cloud scope causes a
+`409` before the command writes to the archive ledger or contacts the
+provider. Test account setup and live provider acceptance are tracked in
+[TODO #162](TODO.md).
 
 For a single HTTPS origin scope, set the following environment variables.
 
