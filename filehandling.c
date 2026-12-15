@@ -1189,7 +1189,7 @@ int cmeCloudArchiveLock(const cmeHTTPSStorageScope *scope, int exclusive, int *f
     int directory;
 
     *fd=-1;
-    if (!scope->managedS3 && !scope->managedAzure) return(0);
+    if (!scope->managedS3 && !scope->managedAzure && !scope->managedGCS) return(0);
     /* Share a lock across the DEBUG web worker and cleanup processes. */
     directory=open(cmeDefaultFilePath,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (directory<0) return(1);
@@ -2953,10 +2953,10 @@ int cmeGCSDebugUpload(const char *org, const char *storage, const char *base, co
         ((!filename || publish || replace || deleteMode!=cmeArchiveDebugDeleteNone) && !scope->managedGCS) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
-    if (deleteMode==cmeArchiveDebugDeleteStage || deleteMode==cmeArchiveDebugDeleteReserve)
+    if (deleteMode!=cmeArchiveDebugDeleteNone)
         return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
-                             deleteMode==cmeArchiveDebugDeleteStage ? cmeArchiveRunCloudDeleteIntent : cmeArchiveRunCloudReserve));
-    if (deleteMode!=cmeArchiveDebugDeleteNone) return(405);
+            deleteMode==cmeArchiveDebugDeleteStage ? cmeArchiveRunCloudDeleteIntent :
+            (deleteMode==cmeArchiveDebugDeleteCleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve)));
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
                                        cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));
     return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,

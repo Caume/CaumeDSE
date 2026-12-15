@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.16
+# Caume Data Security Engine (CaumeDSE) version 2.85.17
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1545,7 +1545,17 @@ metageneration before writing an authenticated marker with both preconditions.
 Missing or changed objects leave the operation pending. Retries can confirm a
 marker whose write response was lost. The command returns `202` after every
 marker is confirmed. Published generations remain available to pinned readers.
-Exact-generation cleanup of published deletions remains pending.
+
+After confirming all published-delete reservations, run
+`--cleanup-gcs-delete PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION`
+with the same operation ID. Cleanup returns `503` while a managed archive
+reader holds a shared lock. With the exclusive lock, it verifies the
+complete reservation set and checks for catalog references. It deletes
+only the recorded generations with their generation and metageneration
+preconditions, and confirms `NoSuchKey` on each exact-generation read.
+Markers, receipts, and unrelated generations are retained. Completion
+clears the retired ciphertext and releases the document slot. Exact
+completed retries return `204`. Live GCS validation remains pending.
 
 ###### Pin GCS reads to verified object generations
 
