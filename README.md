@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.15
+# Caume Data Security Engine (CaumeDSE) version 2.85.16
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1534,7 +1534,18 @@ the parts. It verifies the active pins, upload receipts, and part MACs, then
 records the retirement inventory and removes the document registration in
 one transaction. Failed verification leaves the archive readable. Acceptance
 and exact retries return `202`. In-flight readers can complete using the
-retained pins and generations. Published-delete reservations and cleanup remain pending.
+retained pins and generations.
+
+After recording deletion, run
+`--reserve-gcs-delete PRIVATE_DIRECTORY ORG STORAGE GCS_PREFIX DOCUMENT OPERATION`
+with the same operation ID. The command rechecks catalog references and
+matches the retirement inventory to the published pins and upload receipts.
+For each owned current object, it verifies the exact generation and
+metageneration before writing an authenticated marker with both preconditions.
+Missing or changed objects leave the operation pending. Retries can confirm a
+marker whose write response was lost. The command returns `202` after every
+marker is confirmed. Published generations remain available to pinned readers.
+Exact-generation cleanup of published deletions remains pending.
 
 ###### Pin GCS reads to verified object generations
 
