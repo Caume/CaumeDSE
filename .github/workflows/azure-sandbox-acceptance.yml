@@ -1,0 +1,80 @@
+name: Azure Blob Sandbox Write Acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-blob-sandbox-write-acceptance
+  cancel-in-progress: false
+
+jobs:
+  write-acceptance:
+    if: github.repository == 'Caume/CaumeDSE' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: azure-blob-sandbox
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+      CDSE_TEST_AZURE_ACCOUNT: ${{ vars.CDSE_TEST_AZURE_ACCOUNT }}
+      CDSE_TEST_AZURE_CONTAINER: ${{ vars.CDSE_TEST_AZURE_CONTAINER }}
+      CDSE_TEST_AZURE_RESOURCE_GROUP: ${{ vars.CDSE_TEST_AZURE_RESOURCE_GROUP }}
+      CDSE_TEST_AZURE_SUBSCRIPTION: ${{ vars.CDSE_TEST_AZURE_SUBSCRIPTION }}
+      CDSE_AZURE_CLIENT_ID: ${{ vars.CDSE_AZURE_CLIENT_ID }}
+      CDSE_AZURE_TENANT_ID: ${{ vars.CDSE_AZURE_TENANT_ID }}
+    steps:
+      - name: Validate sandbox configuration
+        run: |
+          set -eu
+          for variable in CDSE_TEST_AZURE_ACCOUNT CDSE_TEST_AZURE_CONTAINER \
+            CDSE_TEST_AZURE_RESOURCE_GROUP CDSE_TEST_AZURE_SUBSCRIPTION \
+            CDSE_AZURE_CLIENT_ID CDSE_AZURE_TENANT_ID; do
+            if [[ -z "${!variable}" ]]; then
+              printf 'Missing sandbox environment variable %s\n' "$variable" >&2
+              exit 1
+            fi
+          done
+          if ! command -v az >/dev/null; then
+            printf 'The runner must provide Azure CLI\n' >&2
+            exit 1
+          fi
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake build-essential ca-certificates gawk \
+            libcrypt-dev libcurl4-openssl-dev libexpat1-dev libgnutls28-dev libmicrohttpd-dev \
+            libnsl-dev libperl-dev libsqlite3-dev libssl-dev libtool openssl perl pkg-config python3
+
+      - name: Build the HTTPS-enabled DEBUG engine
+        run: |
+          autoreconf -fi
+          ./configure --enable-DEBUG --enable-TESTDATABASE --enable-HTTPS-STORAGE
+          make -j2 CaumeDSE-debug-tests reprotect-fixture
+
+      - name: Authenticate to the Azure sandbox
+        uses: Azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/cdse-azure-cli
+        with:
+          client-id: ${{ env.CDSE_AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.CDSE_AZURE_TENANT_ID }}
+          subscription-id: ${{ env.CDSE_TEST_AZURE_SUBSCRIPTION }}
+          audience: api://AzureADTokenExchange
+
+      - name: Run native write acceptance
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/cdse-azure-cli
+          CDSE_TEST_AZURE_WRITE_SANDBOX: "1"
+        run: python3 TEST/test_https_archive.py -v HTTPSArchiveTests.test_azure_write_sandbox
