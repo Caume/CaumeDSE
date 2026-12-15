@@ -187,8 +187,9 @@ class HTTPSArchiveTests(unittest.TestCase):
         self.chain.write_bytes((CERTS / 'engineAdmin.pem').read_bytes() + (CERTS / 'engineOrg.pem').read_bytes())
         self.client = ssl.create_default_context(cafile=CERTS / 'ca.pem')
         self.client.load_cert_chain(self.chain, CERTS / 'engineAdmin.key')
-        result = subprocess.run([FIXTURE, self.data, 'init-test-engine'],
-                                env=dict(os.environ, CDSE_DEFAULT_ENC_ALG='aes-256-cbc'),
+        fixture_env = dict(os.environ, CDSE_DEFAULT_ENC_ALG='aes-256-cbc')
+        fixture_env.pop('CDSE_TEST_GCS_ACCESS_TOKEN', None)
+        result = subprocess.run([FIXTURE, self.data, 'init-test-engine'], env=fixture_env,
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, 'engine fixture initialization failed')
         self.environment = {
@@ -536,12 +537,14 @@ class HTTPSArchiveTests(unittest.TestCase):
         bucket = os.environ.get('CDSE_TEST_GCS_BUCKET', '')
         self.assertRegex(bucket, r'\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z')
         self.assertNotEqual(os.environ.get('CDSE_TEST_HTTPS_ARCHIVE'), 'disabled', 'an enabled build is required')
-        gcloud = shutil.which('gcloud')
-        self.assertIsNotNone(gcloud, 'Google Cloud CLI is required')
-        issued = subprocess.run([gcloud, 'auth', 'print-access-token', '--quiet'],
-                                capture_output=True, timeout=45)
-        self.assertEqual(issued.returncode, 0, 'gcloud could not issue a sandbox access token')
-        token = issued.stdout.decode('ascii').strip()
+        token = os.environ.get('CDSE_TEST_GCS_ACCESS_TOKEN')
+        if token is None:
+            gcloud = shutil.which('gcloud')
+            self.assertIsNotNone(gcloud, 'Google Cloud CLI is required')
+            issued = subprocess.run([gcloud, 'auth', 'print-access-token', '--quiet'],
+                                    capture_output=True, timeout=45)
+            self.assertEqual(issued.returncode, 0, 'gcloud could not issue a sandbox access token')
+            token = issued.stdout.decode('ascii').strip()
         self.assertTrue(re.fullmatch(r'[A-Za-z0-9._~+/=-]+', token), 'invalid GCS access token format')
         prefix = f'caumedse-acceptance/{uuid.uuid4().hex}/'
         address = f'gs://{bucket}/{prefix}'
@@ -597,7 +600,8 @@ class HTTPSArchiveTests(unittest.TestCase):
         self.write_scopes(credentials, (token,))
         self.write_scopes(manifest, (*scope, '', '', credentials, 'gcs-managed'))
         settings = dict.fromkeys(name for name in os.environ if name.startswith('CDSE_DEBUG_TEST_GCS_'))
-        settings.update(CDSE_DEBUG_TEST_GCS_SANDBOX_SCOPE=address, CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest))
+        settings.update(CDSE_DEBUG_TEST_GCS_SANDBOX_SCOPE=address, CDSE_HTTPS_STORAGE_SCOPES_FILE=str(manifest),
+                        CDSE_TEST_GCS_ACCESS_TOKEN=None)
         plaintext = PLAINTEXT * 300
         upload.write_bytes(plaintext)
         upload.chmod(0o600)
@@ -606,7 +610,8 @@ class HTTPSArchiveTests(unittest.TestCase):
 
         def run(command, label, operation, status, *args):
             env = {name: value for name, value in os.environ.items()
-                   if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
+                   if name != 'CDSE_TEST_GCS_ACCESS_TOKEN' and
+                   not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
             env.update({name: value for name, value in settings.items() if value is not None},
                        CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
             result = subprocess.run([SERVER, command, self.data, *scope, document, operation, *args],

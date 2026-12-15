@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.18
+# Caume Data Security Engine (CaumeDSE) version 2.85.19
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1583,6 +1583,34 @@ conditionally deletes active canary generations in the printed prefix.
 An interrupted run can leave objects under that prefix, and soft-deleted
 generations expire according to the bucket policy.
 [Cloud Storage object listings](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/list)
+
+###### Run GCS write acceptance from GitHub Actions
+
+Create the `gcs-sandbox` GitHub environment and restrict deployments to
+`master`. Set these environment variables:
+
+| Variable | Value |
+|---|---|
+| `CDSE_TEST_GCS_BUCKET` | Dedicated versioned sandbox bucket name |
+| `CDSE_GCS_WORKLOAD_IDENTITY_PROVIDER` | Full provider resource name, including the numeric project number, pool, and provider |
+| `CDSE_GCS_SERVICE_ACCOUNT` | Sandbox service account email |
+
+Configure Google Cloud Workload Identity Federation for GitHub Actions.
+Restrict the provider to the repository ID for `Caume/CaumeDSE`,
+`refs/heads/master`, and the `gcs-sandbox` environment subject
+`repo:Caume/CaumeDSE:environment:gcs-sandbox`. Grant the matching federated
+principal `roles/iam.workloadIdentityUser` on the sandbox service account.
+Grant that account `storage.buckets.get` and
+`storage.objects.list`, `storage.objects.get`, `storage.objects.create`,
+and `storage.objects.delete` on the designated bucket.
+[Google Cloud Workload Identity Federation for deployment pipelines](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines)
+
+Dispatch **GCS Sandbox Write Acceptance** on `master`. The workflow builds
+the DEBUG verifier, obtains a short-lived token with the Cloud Storage
+read/write scope, and passes it to the acceptance test step through
+`CDSE_TEST_GCS_ACCESS_TOKEN`. The test uses its private token file for the
+isolated engine. Local runs can continue to obtain a token from `gcloud`.
+[GCS Sandbox Write Acceptance workflow](.github/workflows/gcs-sandbox-acceptance.yml)
 
 ###### Pin GCS reads to verified object generations
 
