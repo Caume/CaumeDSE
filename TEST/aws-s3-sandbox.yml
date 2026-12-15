@@ -1,0 +1,135 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Dedicated S3 bucket and IAM roles for CaumeDSE write acceptance.
+
+Parameters:
+  GitHubOidcSubject:
+    Type: String
+    Default: repo:Caume/CaumeDSE:environment:aws-s3-sandbox
+    AllowedPattern: 'repo:(Caume/CaumeDSE|Caume@[0-9]+/CaumeDSE@[0-9]+):environment:aws-s3-sandbox'
+    Description: Exact legacy or immutable OIDC subject for the CaumeDSE sandbox environment.
+
+Resources:
+  SandboxBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SandboxBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SandboxBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt SandboxBucket.Arn
+              - !Sub '${SandboxBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  ProvisionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                'token.actions.githubusercontent.com:aud': sts.amazonaws.com
+                'token.actions.githubusercontent.com:sub': !Ref GitHubOidcSubject
+      Policies:
+        - PolicyName: InspectAndCleanSandbox
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetBucketVersioning
+                Resource: !GetAtt SandboxBucket.Arn
+              - Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt SandboxBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: 'caumedse-acceptance/*'
+              - Effect: Allow
+                Action: s3:DeleteObjectVersion
+                Resource: !Sub '${SandboxBucket.Arn}/caumedse-acceptance/*'
+
+  WriteRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !GetAtt ProvisionRole.Arn
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteSandboxCanaries
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetBucketVersioning
+                Resource: !GetAtt SandboxBucket.Arn
+              - Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt SandboxBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: 'caumedse-acceptance/*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub '${SandboxBucket.Arn}/caumedse-acceptance/*'
+
+  AssumeWriteRolePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: AssumeSandboxWriter
+      Roles:
+        - !Ref ProvisionRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Resource: !GetAtt WriteRole.Arn
+
+Outputs:
+  SandboxBucketName:
+    Value: !Ref SandboxBucket
+  SandboxRegion:
+    Value: !Ref AWS::Region
+  SandboxAccountId:
+    Value: !Ref AWS::AccountId
+  SandboxProvisionRoleArn:
+    Value: !GetAtt ProvisionRole.Arn
+  SandboxWriteRoleArn:
+    Value: !GetAtt WriteRole.Arn

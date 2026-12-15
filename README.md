@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.85.20
+# Caume Data Security Engine (CaumeDSE) version 2.85.21
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -1030,6 +1030,38 @@ subject format, use `repo:Caume/CaumeDSE:environment:aws-s3-sandbox`.
 For immutable subject claims, use the corresponding owner and repository
 IDs. Give the provisioning role the sandbox permissions listed above and
 configure the write role to trust it.
+
+To provision a fresh AWS write sandbox, use
+`TEST/aws-s3-sandbox.yml` in the designated sandbox account. The account
+must already have an IAM OIDC provider for
+`https://token.actions.githubusercontent.com` with `sts.amazonaws.com` in
+its audience list. Use a provisioning profile with permission to create the
+stack's S3 and IAM resources. The deploy command creates a versioned private
+bucket and both workflow roles.
+
+```bash
+aws --profile cdse-sandbox-admin --region us-west-2 cloudformation deploy \
+  --template-file TEST/aws-s3-sandbox.yml --stack-name caumedse-s3-sandbox \
+  --capabilities CAPABILITY_IAM
+aws --profile cdse-sandbox-admin --region us-west-2 cloudformation describe-stacks \
+  --stack-name caumedse-s3-sandbox --query 'Stacks[0].Outputs'
+```
+
+If the repository uses immutable OIDC subject claims, pass
+`--parameter-overrides GitHubOidcSubject=repo:Caume@OWNER_ID/CaumeDSE@REPO_ID:environment:aws-s3-sandbox`
+with the actual IDs. Map the stack outputs into the GitHub environment:
+
+| Stack output | GitHub environment variable |
+|---|---|
+| `SandboxBucketName` | `CDSE_TEST_S3_BUCKET` |
+| `SandboxRegion` | `CDSE_TEST_S3_REGION` |
+| `SandboxAccountId` | `CDSE_TEST_S3_OWNER` |
+| `SandboxWriteRoleArn` | `CDSE_TEST_S3_WRITE_ROLE_ARN` |
+| `SandboxProvisionRoleArn` | `CDSE_TEST_S3_PROVISION_ROLE_ARN` |
+
+Keep GitHub environment deployments limited to `master`, because the
+environment OIDC subject identifies the environment rather than a branch.
+[AWS CloudFormation deploy](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html)
 
 Dispatch **S3 Sandbox Write Acceptance** on `master`. The workflow builds
 the DEBUG engine, obtains short-lived provisioning credentials through
