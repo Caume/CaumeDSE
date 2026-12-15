@@ -2409,42 +2409,69 @@ static int cmeArchiveReserveGCSPart(sqlite3 *db, const cmeArchiveWrite *write, i
 {
     const char *name,*sealed,*storedDigest,*storedTag,*values[6];
     const char **upload=values,**data=values+2,**savedMarker=values+4;
+    cmeArchiveWrite source=*write;
     char body[sizeof("CDSE-GCS-RESERVATION-1\n")+65],response[cmeHTTPSArchiveMaxPartBytes],digest[65];
-    char condition[sizeof(cmeGCSGenerationCondition)+19],*dataTag=NULL,*markerTag=NULL,*context=NULL;
+    char condition[sizeof(cmeGCSGenerationCondition)+19],scopeHash[65],*dataTag=NULL,*markerTag=NULL,*context=NULL;
     unsigned char hash[32];
     unsigned int hashLength;
     sqlite3_stmt *query=NULL;
     cmeHTTPSStorageBuffer buffer={response,sizeof(response),0};
     cmeArchiveTransfer current={.reservation=1},put={.reservation=1};
-    int i,length,markerLength,status,result=cmeS3ReservationFailed;
+    int i,length,markerLength,status,result=cmeS3ReservationFailed,deleting=write->action==cmeHTTPSArchiveDelete;
 
-    if (sqlite3_prepare_v2(db,"SELECT p.name,p.sealed,u.digest,u.tag,u.generation,u.metageneration,"
+    if (deleting && cmeArchiveScopeHash(write->scope,scopeHash)) goto done;
+    if (sqlite3_prepare_v2(db,deleting ?
+        "SELECT p.name,p.sealed,d.digest,d.tag,d.generation,d.metageneration,"
+        "d.generation,d.metageneration,r.marker_generation,r.marker_metageneration,d.source_operation "
+        "FROM archive_write_parts p JOIN archive_gcs_delete_parts d USING(slot,operation,part) "
+        "JOIN archive_gcs_published_parts s ON s.slot=p.slot AND s.operation=d.source_operation AND s.part=p.part "
+        "AND s.scope=?4 AND s.name=p.name AND s.generation=d.generation "
+        "AND s.metageneration=d.metageneration AND s.digest=d.digest "
+        "JOIN archive_gcs_upload_receipts u ON u.slot=s.slot AND u.operation=s.operation AND u.part=s.part "
+        "AND u.generation=s.generation AND u.metageneration=s.metageneration AND u.digest=s.digest AND u.tag=d.tag "
+        "JOIN archive_writes w ON w.slot=s.slot AND w.operation=s.operation AND w.owner=?5 AND w.state=?6 "
+        "LEFT JOIN archive_gcs_reservations r ON r.slot=p.slot AND r.operation=p.operation AND r.part=p.part "
+        "WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3 "
+        "AND (r.slot IS NULL OR (r.data_generation=d.generation AND r.data_metageneration=d.metageneration "
+        "AND r.marker_generation IS NOT NULL AND r.marker_metageneration IS NOT NULL))" :
+        "SELECT p.name,p.sealed,u.digest,u.tag,u.generation,u.metageneration,"
         "r.data_generation,r.data_metageneration,r.marker_generation,r.marker_metageneration "
         "FROM archive_write_parts p JOIN archive_gcs_upload_receipts u USING(slot,operation,part) "
         "LEFT JOIN archive_gcs_reservations r USING(slot,operation,part) "
         "WHERE p.slot=?1 AND p.operation=?2 AND p.part=?3",-1,&query,NULL)!=SQLITE_OK ||
         cmeArchiveBindOperation(query,write) || sqlite3_bind_int(query,3,part)!=SQLITE_OK ||
+        (deleting && (sqlite3_bind_text(query,4,scopeHash,-1,SQLITE_STATIC)!=SQLITE_OK ||
+            sqlite3_bind_text(query,5,write->owner,-1,SQLITE_STATIC)!=SQLITE_OK ||
+            sqlite3_bind_int(query,6,cmeArchivePublished)!=SQLITE_OK)) ||
         sqlite3_step(query)!=SQLITE_ROW) goto done;
     name=cmeS3CatalogText(query,0,64);
     sealed=sqlite3_column_blob(query,1);
     length=sqlite3_column_bytes(query,1);
     storedDigest=cmeS3CatalogText(query,2,64);
     storedTag=cmeS3CatalogText(query,3,64);
+    if (deleting)
+    {
+        source.operation=cmeS3CatalogText(query,10,32);
+        if (!source.operation || strspn(source.operation,"0123456789abcdef")!=32) goto done;
+    }
     for (i=0;i<6;i++)
     {
         values[i]=cmeS3CatalogText(query,i+4,19);
         if (values[i] ? !cmeGCSGenerationValid(values[i]) : sqlite3_column_type(query,i+4)!=SQLITE_NULL) goto done;
     }
-    if ((!upload[0])!=(!upload[1]) || (!data[0])!=(!data[1]) || (!savedMarker[0])!=(!savedMarker[1]) ||
+    if ((deleting && !data[0]) || (!upload[0])!=(!upload[1]) || (!data[0])!=(!data[1]) ||
+        (!savedMarker[0])!=(!savedMarker[1]) ||
         (upload[0] && data[0] && (strcmp(upload[0],data[0]) || strcmp(upload[1],data[1]))) ||
         (savedMarker[0] && ((upload[0] && !data[0]) || (data[0] && !strcmp(data[0],savedMarker[0])))) ||
         (action!=cmeS3InstallMarker && !savedMarker[0]) ||
         !cmeHTTPSStoragePartNameValid(name) || strlen(name)!=64 || !sealed || length<1 ||
         length>cmeHTTPSArchiveMaxPartBytes || cmeArchivePartReferences(db,write,&name,1,0) ||
-        cmeArchiveCloudProof(write,name,sealed,length,digest,&dataTag) || !dataTag ||
+        cmeArchiveCloudProof(&source,name,sealed,length,digest,&dataTag) || !dataTag ||
         !storedDigest || !storedTag || strcmp(storedDigest,digest) || strcmp(storedTag,dataTag) ||
-        cmeStrConstrAppend(&context,"%s:%s:%s",dataTag,data[0] ? data[0] : "0",data[1] ? data[1] : "0") ||
-        cmeGetProtectDBLookupValue("archiveGCSReservation",context,write->key,&markerTag) || !markerTag) goto done;
+        cmeStrConstrAppend(&context,"%s%s:%s:%s",deleting ? write->operation : "",dataTag,
+                           data[0] ? data[0] : "0",data[1] ? data[1] : "0") ||
+        cmeGetProtectDBLookupValue(deleting ? "archiveGCSPublishedReservation" : "archiveGCSReservation",
+                                  context,write->key,&markerTag) || !markerTag) goto done;
 
     markerLength=snprintf(body,sizeof(body),"CDSE-GCS-RESERVATION-1\n%s\n",markerTag);
     if (markerLength<1 || markerLength>=(int)sizeof(body) ||
@@ -2716,7 +2743,7 @@ static int cmeArchiveReserveCloud(sqlite3 *db, const cmeArchiveWrite *write)
     if (!count || deadline<0) return(503);
     deadline+=cmeArchiveWriteTimeoutMs;
     if (write->action==cmeHTTPSArchiveDelete &&
-        ((write->scope->managedAzure && cmeArchiveCheckRetiredParts(db,write,count)) ||
+        (((write->scope->managedAzure || write->scope->managedGCS) && cmeArchiveCheckRetiredParts(db,write,count)) ||
          !cmeArchiveS3VersioningEnabled(write->scope,cmeArchiveTimeLeft(deadline)))) return(503);
     if (sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) return(503);
     for (part=1;part<=count;part++)
@@ -2926,9 +2953,9 @@ int cmeGCSDebugUpload(const char *org, const char *storage, const char *base, co
         ((!filename || publish || replace || deleteMode!=cmeArchiveDebugDeleteNone) && !scope->managedGCS) ||
         !key || !*key || !*document || strlen(document)>512 || strlen(operation)!=32 ||
         strspn(operation,"0123456789abcdef")!=32) return(405);
-    if (deleteMode==cmeArchiveDebugDeleteStage)
+    if (deleteMode==cmeArchiveDebugDeleteStage || deleteMode==cmeArchiveDebugDeleteReserve)
         return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveDelete,NULL,
-                             cmeArchiveRunCloudDeleteIntent));
+                             deleteMode==cmeArchiveDebugDeleteStage ? cmeArchiveRunCloudDeleteIntent : cmeArchiveRunCloudReserve));
     if (deleteMode!=cmeArchiveDebugDeleteNone) return(405);
     if (!filename) return(cmeArchiveRun(scope,document,"EngineAdmin",key,operation,cmeHTTPSArchiveCancel,NULL,
                                        cleanup ? cmeArchiveRunCloudCleanup : cmeArchiveRunCloudReserve));

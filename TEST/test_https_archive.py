@@ -1654,21 +1654,23 @@ class HTTPSArchiveTests(unittest.TestCase):
                 handler.end_headers()
 
             def run(expected, *, loopback=True, publish=False, operation_id=operation, source=upload, replace=False,
-                    deleting=False, scopes=manifest):
+                    delete_action=None, scopes=manifest):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith(('CDSE_HTTPS_STORAGE_', 'CDSE_DEBUG_TEST_GCS_'))}
                 env.update(CDSE_DEFAULT_ENC_ALG='aes-256-cbc', CDSE_DEBUG_TEST_GCS_ORG_KEY=AUTH['orgKey'])
                 env.update(settings if loopback else {'CDSE_HTTPS_STORAGE_SCOPES_FILE': str(manifest)})
                 env['CDSE_HTTPS_STORAGE_SCOPES_FILE'] = str(scopes)
-                command = '--stage-gcs-delete' if deleting else ('--publish-gcs-upload' if publish else '--stage-gcs-upload')
+                command = f'--{delete_action}-gcs-delete' if delete_action else (
+                    '--publish-gcs-upload' if publish else '--stage-gcs-upload')
                 args = [SERVER, command, self.data, *scope, 'gcs-stage', operation_id]
-                if not deleting:
+                if not delete_action:
                     args.append(source)
                     if replace:
                         args.append('replace')
                 result = subprocess.run(args, env=env, capture_output=True, timeout=35)
-                label = 'delete intent' if deleting else ('publication' if publish else 'staging')
-                self.assertIn(f'GCS {label} status {expected}\n'.encode(), result.stdout, result.stderr.decode())
+                label = {'stage': 'delete intent', 'reserve': 'reservation'}.get(
+                    delete_action, 'publication' if publish else 'staging')
+                self.assertIn(f'GCS {label} status {expected}'.encode(), result.stdout.splitlines()[-3:])
                 self.assertEqual(result.returncode, int(expected >= 300))
 
             def publication(operation_id=operation):
@@ -1904,7 +1906,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.assertEqual(origin.deletes, [])
 
                 deletion = 'd' * 32
-                delete_args = dict(deleting=True, operation_id=deletion)
+                delete_args = dict(delete_action='stage', operation_id=deletion)
                 start = len(origin.requests)
                 run(405, loopback=False, **delete_args)
                 read_only = self.root / 'read-only-scopes'
@@ -1914,7 +1916,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                 self.write_scopes(overlap, (*scope, '', '', token_file, 'gcs-managed'),
                                   (scope[0], 'OtherArchive', address + 'nested/', '', '', token_file, 'gcs'))
                 run(409, scopes=overlap, **delete_args)
-                run(409, deleting=True, operation_id=replacement)
+                run(409, delete_action='stage', operation_id=replacement)
                 self.assertEqual(origin.requests[start:], [])
 
                 with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
@@ -1951,6 +1953,7 @@ class HTTPSArchiveTests(unittest.TestCase):
                     self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master "
                                                  "WHERE name='archive_gcs_delete_parts'").fetchone())
                     db.execute('DROP TRIGGER refuse_removal')
+                    published_row = db.execute('SELECT * FROM documents ORDER BY id LIMIT 1').fetchone()
 
                 reading, resume = threading.Event(), threading.Event()
 
@@ -1991,11 +1994,120 @@ class HTTPSArchiveTests(unittest.TestCase):
             with self.engine(**settings) as port:
                 start = len(origin.requests)
                 run(202, **delete_args)
-                run(404, deleting=True, operation_id='e' * 32)
+                run(404, delete_action='stage', operation_id='e' * 32)
                 run(409, operation_id='e' * 32)
                 self.assertEqual(self.request(port, 'GET', content)[0], 404)
                 self.assertEqual(origin.requests[start:], [])
                 self.assertEqual(len(puts), attempted + len(replacement_paths))
+                self.assertEqual(origin.deletes, [])
+
+                reserve_args = dict(delete_action='reserve', operation_id=deletion)
+                run(405, loopback=False, **reserve_args)
+                run(405, scopes=read_only, **reserve_args)
+                run(409, scopes=overlap, **reserve_args)
+                run(409, delete_action='reserve', operation_id=replacement)
+                run(404, delete_action='reserve', operation_id='e' * 32)
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    placeholders = ','.join('?' for _ in published_row)
+                    db.execute(f'INSERT INTO documents VALUES ({placeholders})', published_row)
+                run(503, **reserve_args)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('DELETE FROM documents WHERE id=?', (published_row[0],))
+                    db.execute('UPDATE archive_gcs_delete_parts SET digest=? WHERE operation=? AND part=1',
+                               ('0' * 64, deletion))
+                run(503, **reserve_args)
+                self.assertEqual(origin.requests[start:], [])
+                with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db, db:
+                    db.execute('UPDATE archive_gcs_delete_parts SET digest=? WHERE operation=? AND part=1',
+                               (retired[0][4], deletion))
+
+                first, second = replacement_paths
+                attempts, markers = [], {}
+                missing = (404, b'<Error><Code>NoSuchKey</Code></Error>', {})
+                status, body, headers = objects[second]
+                changed = (status, body, {**headers, 'x-goog-metageneration': '2'})
+
+                def reserve(handler, body):
+                    path = handler.path
+                    expected = objects[path][2]
+                    tag = handler.headers.get('x-goog-meta-cdse-upload') or ''
+                    valid = (authorize(handler) and bool(handler.headers.get('Date')) and
+                             handler.headers.get('x-goog-if-generation-match') == expected['x-goog-generation'] and
+                             handler.headers.get('x-goog-if-metageneration-match') == expected['x-goog-metageneration'] and
+                             bool(re.fullmatch(r'[a-fA-F0-9]{64}', tag)) and
+                             body == f'CDSE-GCS-RESERVATION-1\n{tag}\n'.encode())
+                    attempts.append((path, valid))
+                    headers = {}
+                    if not valid:
+                        status = 403
+                    elif path == second and attempts.count((second, True)) == 1:
+                        origin.responses[path] = changed
+                        status = 412
+                    else:
+                        generation = str(6000 + len(attempts))
+                        headers = {'x-goog-generation': generation, 'x-goog-metageneration': '1',
+                                   'x-goog-meta-cdse-upload': tag}
+                        pinned = f'{path}?generation={generation}'
+                        marker = (200, body, headers)
+                        markers[path] = (pinned, marker)
+                        origin.responses[pinned] = origin.responses[path] = marker
+                        if path == first:
+                            origin.responses[path] = (503, b'', {})
+                            handler.close_connection = True
+                            return
+                        status = 200
+                    handler.send_response(status)
+                    for header, value in headers.items():
+                        handler.send_header(header, value)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+
+                def reservations():
+                    with closing(sqlite3.connect(self.data / 'ResourcesDB')) as db:
+                        return db.execute('SELECT part,data_generation,data_metageneration,marker_generation,'
+                                          'marker_metageneration FROM archive_gcs_reservations '
+                                          'WHERE operation=? ORDER BY part', (deletion,)).fetchall()
+
+                origin.s3_put = reserve
+                origin.responses[first] = missing
+                run(503, **reserve_args)
+                self.assertEqual(attempts, [])
+                origin.responses[first] = objects[first]
+                origin.responses[new_pins[0]] = missing
+                run(503, **reserve_args)
+                self.assertEqual(attempts, [])
+                origin.responses[new_pins[0]] = objects[first]
+                run(503, **reserve_args)
+                self.assertEqual(attempts, [(first, True)])
+                marker_path, marker = markers[first]
+                origin.responses[first] = marker
+                origin.responses[marker_path] = missing
+                run(503, **reserve_args)
+                self.assertEqual(attempts, [(first, True)])
+                origin.responses[marker_path] = marker
+
+                run(503, **reserve_args)
+                self.assertEqual(attempts, [(first, True), (second, True)])
+                self.assertEqual(origin.responses[second], changed)
+                self.assertEqual(reservations(), [
+                    (1, objects[first][2]['x-goog-generation'], '1', marker[2]['x-goog-generation'], '1'),
+                ])
+                run(503, **reserve_args)
+                self.assertEqual(len(attempts), 2)
+                origin.responses[second] = objects[second]
+                run(202, **reserve_args)
+                run(202, **reserve_args)
+                self.assertEqual(attempts, [(first, True), (second, True), (second, True)])
+                self.assertEqual(reservations(), [
+                    (i, objects[path][2]['x-goog-generation'], '1', markers[path][1][2]['x-goog-generation'], '1')
+                    for i, path in enumerate(replacement_paths, 1)
+                ])
+                self.assertEqual([origin.responses[pinned] for pinned in new_pins],
+                                 [objects[path] for path in replacement_paths])
+                self.assertEqual(publication(), (1, expected))
+                self.assertEqual(publication(replacement), (1, new_records))
+                self.assertEqual(self.request(port, 'GET', content)[0], 404)
                 self.assertEqual(origin.deletes, [])
 
     def test_gcs_cancellation_reserves_staged_names(self):

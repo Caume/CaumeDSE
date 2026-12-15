@@ -117,7 +117,7 @@ int main(int argc, char *argv[], char *env[])
                    !strcmp(argv[1],"--cleanup-azure-upload") || !strcmp(argv[1],"--stage-azure-delete") ||
                    !strcmp(argv[1],"--reserve-azure-delete") || !strcmp(argv[1],"--cleanup-azure-delete") ||
                    !strcmp(argv[1],"--cancel-gcs-upload") || !strcmp(argv[1],"--cleanup-gcs-upload") ||
-                   !strcmp(argv[1],"--stage-gcs-delete")) && argc==8) ||
+                   !strcmp(argv[1],"--stage-gcs-delete") || !strcmp(argv[1],"--reserve-gcs-delete")) && argc==8) ||
                  ((!strcmp(argv[1],"--stage-s3-upload") || !strcmp(argv[1],"--publish-s3-upload") ||
                    !strcmp(argv[1],"--stage-azure-upload") || !strcmp(argv[1],"--publish-azure-upload") ||
                    !strcmp(argv[1],"--stage-gcs-upload") || !strcmp(argv[1],"--publish-gcs-upload")) &&
@@ -200,12 +200,13 @@ int main(int argc, char *argv[], char *env[])
         cmeHTTPSStorageInit();
         if (!strcmp(s3Command,"--stage-gcs-upload") || !strcmp(s3Command,"--publish-gcs-upload") ||
             !strcmp(s3Command,"--cancel-gcs-upload") || !strcmp(s3Command,"--cleanup-gcs-upload") ||
-            !strcmp(s3Command,"--stage-gcs-delete"))
+            !strcmp(s3Command,"--stage-gcs-delete") || !strcmp(s3Command,"--reserve-gcs-delete"))
         {
             int replace=argc==10;
             publish=!strcmp(s3Command,"--publish-gcs-upload");
             cleanup=!strcmp(s3Command,"--cleanup-gcs-upload");
-            deleteMode=!strcmp(s3Command,"--stage-gcs-delete") ? cmeArchiveDebugDeleteStage : cmeArchiveDebugDeleteNone;
+            deleteMode=!strcmp(s3Command,"--stage-gcs-delete") ? cmeArchiveDebugDeleteStage :
+                (!strcmp(s3Command,"--reserve-gcs-delete") ? cmeArchiveDebugDeleteReserve : cmeArchiveDebugDeleteNone);
             result=cmeGCSDebugUpload(argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],
                                      getenv("CDSE_DEBUG_TEST_GCS_ORG_KEY"),publish,replace,cleanup,deleteMode);
             label=deleteMode==cmeArchiveDebugDeleteStage ? "delete intent" : (cleanup ? "cleanup" :
