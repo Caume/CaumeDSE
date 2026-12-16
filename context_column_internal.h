@@ -19,6 +19,7 @@ typedef struct
 {
     char name[NAME_MAX+1];
     size_t length,maximum;
+    int allowRaw;
     unsigned char digest[32];
     struct stat status;
 } cmeCustodyFile;

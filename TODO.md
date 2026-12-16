@@ -1667,7 +1667,7 @@
   - **Starting point.** Use the restore, retention, and cutover procedures from #147 phases 67–73 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
 - [ ] #160 Broaden witnessed floor-2 migration and lifecycle acceptance.
-  - **Expand the export cases.** Extend coverage from mixed AES-GCM/CBC single-part CSV exports to multipart registrations and exports with non-CSV siblings. Verify complete inventory, preservation of unselected payloads, and readback of migrated data and metadata. Document any combinations that remain unsupported.
+  - **Expanded preserved companions in 2.86.0.** Validate complete profiled multipart CSV inventories and single-part RAW siblings. The witnessed CLI lifecycle verifies migrated data and metadata, legacy readback, and preservation of the two CSV parts and RAW bytes. Keep selected multipart conversion, multipart RAW, and other sibling types outside the supported export scope.
   - **Broaden provider coverage.** Exercise supported current and historical provider paths and provider-disabled refusal. Verify persisted legacy readback, floor advancement, and recovery after an interrupted migration.
   - **Cover rename and delete.** Define guarded workflows beyond floor-2 registration retirement and map revocation. Verify that renames preserve stable identities, deletes retain revocation evidence, and interrupted operations preserve consistent catalog and witness state. Confirm behavior through the offline CLI and authorized HTTPS reads where applicable.
   - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.

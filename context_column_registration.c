@@ -797,7 +797,7 @@ int cmeContextColumnExportDigest(const cmeContextColumnTransformApproval *transf
             entry->length>cmeContextColumnExportMaxBytes-total) goto done;
         if (entry->legacyProfile)
         {
-            if (internal || entry->length<100 || entry->length>cmeContextColumnMaxBytes) goto done;
+            if (internal || !entry->length || entry->length>cmeContextColumnMaxBytes) goto done;
             if (!strcmp(entry->legacyProfile,"aes-256-gcm")) profile=1;
             else if (!strcmp(entry->legacyProfile,"aes-256-cbc")) profile=2;
             else goto done;
@@ -864,6 +864,37 @@ done:
     if (copy) OPENSSL_cleanse(copy,entry->length);
     sqlite3_free(copy); return(result);
 }
+
+static int cmeExportPartNumber(const char *text)
+{
+    char *end;
+    long number;
+    if (*text<'1' || *text>'9') return(0);
+    number=strtol(text,&end,10);
+    return(*end || number<1 || number>cmeContextRegistryMaxEntries ? 0 : (int)number);
+}
+
+static int cmeExportRawCheck(const cmeContextColumnExportArtifact *entry, const char *key, const char *rowSalt)
+{
+    EVP_ENCODE_CTX *decoder=NULL;
+    unsigned char *ciphertext=NULL,*plaintext=NULL;
+    char *salt=NULL;
+    int ciphertextLength=0,tail=0,plaintextLength=0,result=1;
+    /* EVP_DecodeUpdate permits 80 bytes of output headroom. */
+    if (!key || !*key || strnlen(key,257)>256 || !rowSalt || !(salt=strdup(rowSalt)) ||
+        !(decoder=EVP_ENCODE_CTX_new()) || !(ciphertext=malloc(entry->length+80))) goto done;
+    EVP_DecodeInit(decoder);
+    if (EVP_DecodeUpdate(decoder,ciphertext,&ciphertextLength,entry->source,(int)entry->length)<0 ||
+        EVP_DecodeFinal(decoder,ciphertext+ciphertextLength,&tail)<0) goto done;
+    ciphertextLength+=tail;
+    if (ciphertextLength>0 && (ciphertextLength<cmeHerraduraKExFrameMagicLen-1 ||
+        memcmp(ciphertext,cmeHerraduraKExFrameMagic,cmeHerraduraKExFrameMagicLen-1)) &&
+        !cmeCipherByteString(ciphertext,&plaintext,(unsigned char **)&salt,ciphertextLength,&plaintextLength,
+            entry->legacyProfile,key,'d') && plaintext && plaintextLength>0) result=0;
+done:
+    if (plaintext && plaintextLength>0) OPENSSL_cleanse(plaintext,(size_t)plaintextLength);
+    free(plaintext); free(ciphertext); free(salt); EVP_ENCODE_CTX_free(decoder); return(result);
+}
 #endif
 
 int cmeContextColumnExportCheck(const cmeContextColumnTransformApproval *transform,
@@ -880,10 +911,10 @@ int cmeContextColumnExportCheck(const cmeContextColumnTransformApproval *transfo
         sqlite3 *db=NULL,*inventory=NULL;
         sqlite3_stmt *read=NULL,*insert=NULL,*check=NULL;
         unsigned char *copy=NULL;
-        char *plain[18]={0},*salt=NULL,*tag=NULL;
+        char *plain[18]={0};
         unsigned int budget=20000,inventoryBudget=20000;
         size_t rows=0;
-        int result=1,step,written=0;
+        int result=1,step;
         for (i=0;i<export->count;i++)
         {
             const cmeContextColumnExportArtifact *entry=&export->companions[i];
@@ -896,34 +927,46 @@ int cmeContextColumnExportCheck(const cmeContextColumnTransformApproval *transfo
         sqlite3_limit(inventory,SQLITE_LIMIT_LENGTH,cmeContextColumnMaxCellBytes);
         sqlite3_progress_handler(inventory,1000,cmeRegBudget,&inventoryBudget);
         if (sqlite3_exec(inventory,"PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;"
-            "CREATE TABLE parts(name TEXT PRIMARY KEY,doc TEXT,storage TEXT,org TEXT,col TEXT,UNIQUE(doc,storage,org,col));"
+            "CREATE TABLE parts(name TEXT PRIMARY KEY,doc TEXT,storage TEXT,org TEXT,col TEXT,part INTEGER,"
+            "total INTEGER,kind TEXT,profile TEXT,UNIQUE(doc,storage,org,col,part));"
             "CREATE TABLE stores(storage TEXT,org TEXT,PRIMARY KEY(storage,org));",NULL,NULL,NULL)!=SQLITE_OK ||
             sqlite3_prepare_v2(db,"SELECT * FROM documents ORDER BY id",-1,&read,NULL)!=SQLITE_OK ||
-            sqlite3_prepare_v2(inventory,"INSERT INTO parts VALUES(?1,?2,?3,?4,?5)",-1,&insert,NULL)!=SQLITE_OK) goto done;
+            sqlite3_prepare_v2(inventory,"INSERT INTO parts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",-1,&insert,NULL)!=SQLITE_OK) goto done;
         while ((step=sqlite3_step(read))==SQLITE_ROW)
         {
             static const int fields[]={5,7,8,9,14};
             const cmeContextColumnExportArtifact *entry;
-            const char *saltText;
+            int part,total,raw;
             if (++rows>cmeContextRegistryMaxEntries) goto done;
             for (i=1;i<15;i++) if (i!=3 && cmeRegDecode(read,(int)i,inputs->registrationKey,registration->metadataProfile,&plain[i])) goto done;
-            if (cmeRegText(plain[5],255,1) || strcmp(plain[6],"file.csv") || strcmp(plain[11],"1") || strcmp(plain[12],"1") ||
+            raw=!strcmp(plain[6],"file.raw");
+            total=cmeExportPartNumber(plain[11]); part=cmeExportPartNumber(plain[12]);
+            if (cmeRegText(plain[5],255,1) || (!raw && strcmp(plain[6],"file.csv")) || !part || part>total ||
                 cmeRegLookup(read,inputs->registrationKey,plain) || !(entry=cmeExportFind(export,plain[5]))) goto done;
             for (i=1;i<5;i++) if (cmeRegText(plain[fields[i]],128,0)) goto done;
-            saltText=cmeRegSQLText(read,3);
-            if (!saltText || !(salt=strdup(saltText)) || cmeHMACByteString(entry->source,(unsigned char **)&tag,entry->length,
-                &written,"sha256",&salt,inputs->registrationKey) || written!=64 || strlen(plain[10])!=64 ||
-                CRYPTO_memcmp(tag,plain[10],64)) goto done;
-            free(salt); salt=NULL; free(tag); tag=NULL;
-            if (entry->legacyProfile && strcmp(entry->name,registration->sourceFile) &&
+            if ((raw && (total!=1 || strcmp(plain[14],"1"))) ||
+                (total>1 && !cmeExportPartNumber(plain[14])) ||
+                ((raw || total>1) && !entry->legacyProfile) ||
+                ((raw || total>1) && !strcmp(entry->name,registration->sourceFile)) ||
+                cmeRegPayloadMAC(read,entry->source,entry->length,inputs->registrationKey,plain[10])) goto done;
+            if (raw && cmeExportRawCheck(entry,inputs->sourceKey,cmeRegSQLText(read,3))) goto done;
+            if (!raw && entry->legacyProfile && strcmp(entry->name,registration->sourceFile) &&
                 cmeContextColumnLegacyCheck(entry->source,entry->length,entry->digest,inputs->sourceKey,entry->legacyProfile))
                 goto done;
             for (i=0;i<5;i++) if (sqlite3_bind_text(insert,(int)i+1,plain[fields[i]],-1,SQLITE_TRANSIENT)!=SQLITE_OK) goto done;
-            if (sqlite3_step(insert)!=SQLITE_DONE || sqlite3_reset(insert)!=SQLITE_OK) goto done;
+            if (sqlite3_bind_int(insert,6,part)!=SQLITE_OK || sqlite3_bind_int(insert,7,total)!=SQLITE_OK ||
+                sqlite3_bind_text(insert,8,plain[6],-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+                sqlite3_bind_text(insert,9,entry->legacyProfile,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+                sqlite3_step(insert)!=SQLITE_DONE || sqlite3_reset(insert)!=SQLITE_OK) goto done;
             cmeRegPlainFree(plain);
         }
         if (step!=SQLITE_DONE || rows+2!=export->count) goto done;
         sqlite3_finalize(read); read=NULL; sqlite3_finalize(insert); insert=NULL;
+        if (sqlite3_prepare_v2(inventory,"SELECT 1 FROM parts GROUP BY doc,storage,org "
+            "HAVING min(kind)<>max(kind) OR min(total)<>max(total) OR (max(total)>1 AND "
+            "(min(profile)<>max(profile) OR count(*)<>max(total)*max(CAST(col AS INTEGER))))",
+            -1,&check,NULL)!=SQLITE_OK || sqlite3_step(check)!=SQLITE_DONE) goto done;
+        sqlite3_finalize(check); check=NULL;
         if (sqlite3_prepare_v2(db,"SELECT * FROM storage ORDER BY id",-1,&read,NULL)!=SQLITE_OK ||
             sqlite3_prepare_v2(inventory,"INSERT INTO stores VALUES(?1,?2)",-1,&insert,NULL)!=SQLITE_OK) goto done;
         rows=0;
@@ -944,7 +987,7 @@ int cmeContextColumnExportCheck(const cmeContextColumnTransformApproval *transfo
             -1,&check,NULL)!=SQLITE_OK || sqlite3_step(check)!=SQLITE_DONE) goto done;
         result=0;
     done:
-        free(salt); free(tag); cmeRegPlainFree(plain);
+        cmeRegPlainFree(plain);
         sqlite3_finalize(read); sqlite3_finalize(insert); sqlite3_finalize(check);
         sqlite3_close(inventory); sqlite3_close(db);
         if (copy) OPENSSL_cleanse(copy,inputs->sourceResourcesLength);

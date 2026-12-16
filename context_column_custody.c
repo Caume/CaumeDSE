@@ -142,7 +142,7 @@ int cmeCustodyRead(const cmeCustodyDirectory *root, cmeCustodyFile *entry, unsig
     if (output) *output=NULL;
     file=openat(root->directory,entry->name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if (file<0 || fstat(file,&before) || !S_ISREG(before.st_mode) || before.st_uid!=geteuid() ||
-        (before.st_mode&07777)!=0600 || before.st_nlink!=1 || before.st_size<100 ||
+        (before.st_mode&07777)!=0600 || before.st_nlink!=1 || before.st_size<(entry->allowRaw ? 1 : 100) ||
         (uint64_t)before.st_size>entry->maximum || (entry->length && (uint64_t)before.st_size!=entry->length) ||
         (!initial && !cmeCustodySame(&before,&entry->status))) goto done;
     if (output && !(copy=malloc((size_t)before.st_size))) goto done;
@@ -155,7 +155,8 @@ int cmeCustodyRead(const cmeCustodyDirectory *root, cmeCustodyFile *entry, unsig
         if (wanted>sizeof(buffer)) wanted=sizeof(buffer);
         got=pread(file,buffer,wanted,(off_t)offset);
         if (got<0 && errno==EINTR) continue;
-        if (got<=0 || (!offset && (got<20 || memcmp(buffer,"SQLite format 3",16) || buffer[18]!=1 || buffer[19]!=1)) ||
+        if (got<=0 || (!entry->allowRaw && !offset &&
+            (got<20 || memcmp(buffer,"SQLite format 3",16) || buffer[18]!=1 || buffer[19]!=1)) ||
             !EVP_DigestUpdate(hash,buffer,(size_t)got)) goto done;
         if (copy) memcpy(copy+offset,buffer,(size_t)got);
         offset+=(size_t)got;
@@ -271,6 +272,8 @@ int cmeContextColumnCustodyOpen(cmeContextManager *manager, const cmeContextCopy
             strcpy(entry->name,name);
             entry->maximum=i<export->count ? cmeContextColumnMaxImageBytes : (i==export->count ? cmeContextColumnMaxBytes : cmeContextColumnMaxImageBytes);
             entry->length=i<export->count ? companions[i].length : 0;
+            /* Export verification resolves the approved profile against the authenticated row type. */
+            entry->allowRaw=i<export->count && companions[i].legacyProfile && strcmp(name,registration->sourceFile);
             memcpy(entry->digest,i<export->count ? companions[i].digest : (i==export->count ?
                 (root ? registration->candidateResourcesDigest : registration->sourceResourcesDigest) : transform->candidateDigest),32);
         }

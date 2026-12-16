@@ -88,6 +88,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
     def setUp(self):
         if self._testMethodName.startswith('test_floor_two_copy_preview_and_witnessed_allocation'):
             self.use_profiled_export = True
+        if self._testMethodName.endswith('_extended_export'):
+            self.use_extended_export = True
         super().setUp()
         self.registry_key = self.private('registry.key', (b'k' * 32).hex().encode() + b'\n')
         self.witness_key = self.private('witness.key', (b'w' * 32).hex().encode())
@@ -136,7 +138,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(result.stderr, b'')
 
     def assert_legacy_document_readback(self, path, profile):
-        result = subprocess.run([PAYLOAD, path, 'registered-readback'],
+        args = [path.parent, 'raw-sibling-readback'] if path.name == 'sibling.raw' else [path, 'registered-readback']
+        result = subprocess.run([PAYLOAD, *args],
                                 env=dict(self.reg_env, CDSE_DEFAULT_ENC_ALG=profile),
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, f'{profile} readback failed for {path.name}')
@@ -303,6 +306,11 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         for name, profile in self.companion_profiles.items():
             self.assert_legacy_document_readback(self.published / name, profile)
         self.assertEqual(retained_state(), before_upgrade)
+
+    def test_floor_two_copy_preview_and_witnessed_allocation_extended_export(self):
+        self.assertEqual(set(self.companion_profiles),
+                         {'source.sqlite', 'sibling.sqlite', 'sibling-part.sqlite', 'sibling.raw'})
+        self.test_floor_two_copy_preview_and_witnessed_allocation()
 
     def check_floor_two_allocation(self, run_plan, approval, witness_token, digest, planned, snapshot):
         registry_file = self.authority / 'registry.sqlite'
