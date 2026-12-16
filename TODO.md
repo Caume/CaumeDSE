@@ -1597,8 +1597,9 @@
 
 - [ ] #150 Evaluate Herradura-native domain-separated hash/MAC integration.
   - Source: `HERRADURAKEX_AT_REST_PLAN.md`, `crypto.c`, `db.c`, `filehandling.c`.
-  - Goal: assess the documented future `hfscx-256`/`hfscx-256-ds` integrity candidates without replacing compatibility HMAC behavior implicitly.
-  - Plan: review assumptions and use cases, define versioned integrity metadata, independent vectors, and mixed-profile migration before considering an opt-in implementation. Deferred evaluation, not approval for new production algorithms.
+  - **Candidate review completed in 2.85.23.** Documented current HMAC dependencies, the v20.0.3 digest and keyed HMAC APIs, upstream version breaks, provider resource limits, and the independent security review needed for a storage MAC. The standalone comparison matched 28 C/Python outputs and seven domain-pair checks, also reproducing the outputs under ASan/UBSan. Retain HMAC-SHA-256 for current formats.
+  - **Next: specify versioned metadata.** Identify an interoperating consumer and one new metadata record type. Define its authenticated format and algorithm IDs, canonical input, key separation, scope binding, and verifier selection.
+  - **Define verification and migration.** Specify independently produced vectors, mixed-profile read behavior, unsupported-provider refusal, and interrupted publication and restore tests before considering an opt-in implementation.
 
 - [ ] #151 Evaluate an offline key-wrapping/key-establishment design.
   - Source: `HERRADURAKEX_AT_REST_PLAN.md`, `AI_USAGE.md`, `README.md`, organization-key rotation workflows.

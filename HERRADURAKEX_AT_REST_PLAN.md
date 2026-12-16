@@ -135,14 +135,61 @@ and migration from `CDSEHKX1` and `CDSEHKX2` are still open under #154.
 
 ### Hash/MAC Candidates: `hfscx-256` and `hfscx-256-ds`
 
-Treat these as candidates for Herradura-native MAC or domain-separated integrity
-work after the AEAD storage frame is stable:
+#### #150 candidate and compatibility review
 
-- Use existing HMAC behavior for current database formats. Review a separately
-  identified integrity format under #150 because the upstream hash changed
-  in v10 and v11.
-- Future option: evaluate domain-separated `hfscx-256-ds` for new
-  Herradura-only metadata once mixed AES/Herradura databases are supported.
+Keep OpenSSL HMAC-SHA-256 for persisted CaumeDSE integrity and lookup values.
+The use case worth evaluating is a newly versioned Herradura metadata record
+that requires byte interoperability with a Herradura-only consumer. Establish
+that need before choosing a storage format. Domain separation within CaumeDSE
+alone can use HMAC-SHA-256 with distinct keys and purpose-bound inputs. [NIST HMAC specification](https://csrc.nist.gov/pubs/fips/198-1/final)
+
+The review uses suite v20.0.3 at
+`e3a704256f62c38fa0b393d8dc8ab8c23080a10f`. With the default IV,
+`hfscx_256` is an unkeyed digest and `hfscx_256_ds` prefixes one domain byte
+to its input. The 32-byte output is also the size of the separate keyed
+`hmac_hfscx_256` API's tag. For future authentication research, evaluate that
+keyed API with an explicit purpose in the authenticated message. Use the
+default-IV digest variants only as digest references. A shared output length
+supplies no algorithm identity. The pinned C functions buffer whole inputs and
+terminate the process on allocation failure. Any engine-facing integration
+would require bounded inputs and a recoverable provider API.
+[Pinned C implementation](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/herradura.h#L1870-L1985)
+
+Upstream's security classification for the v11-and-later hash remains
+conjectural. It documents a collision in v10.0.0–v10.0.4 and changes to digest
+and MAC bytes in v10 and v11. An upstream pin and interoperability vectors
+establish which bytes an implementation emits. Approval for storage
+authentication also requires independent review of the exact keyed
+construction, its assumptions and implementation, and the proposed key
+derivation and domain encoding.
+[Pinned security classification](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/SECURITY.md#L33)
+[Pinned migration guide](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/MIGRATING.md#24-nl-fscx-v1s-modes-run-3n4-rounds-v1000)
+
+| Current use | Compatibility dependency |
+| --- | --- |
+| Protected database values and ColumnFile integrity | Existing readers expect legacy tag encodings and authenticate with the configured SHA-256 HMAC and current salt and key derivation rules. |
+| Protected ResourcesDB lookups | `cmeGetProtectDBLookupValue()` derives a deterministic tag from the column name and length-framed value using the fixed lookup salt. Changing it changes persisted lookup keys and the behavior of existing queries. |
+| RAW and archive parts | Part MACs cover sealed bytes and are checked against protected registration metadata during readback and archive lifecycle operations. A replacement tag must be coordinated with the part registration. |
+
+The next task is a versioned metadata design. Start with a single new metadata
+record type and specify its authenticated format and algorithm ID, bounded
+canonical encoding, key separation, and organization and record binding.
+Require a trusted format declaration to select one verifier and reject unknown
+profiles and failed authentication. Leave deterministic lookup tags and
+existing RAW and ColumnFile tags on their current format in that design.
+Before considering enablement, define independent vectors and verify mixed
+old/new reads, unsupported-provider refusal, cross-domain and cross-scope
+rejection, interruption before publication, and restoration of an older
+catalog. Verify restored catalogs against a minimum profile held outside the
+restored data.
+
+A standalone C/Python comparison at the pinned revision covered lengths 0, 1,
+31, 32, 33, 97, and 4,097 with input byte `i mod 256` and HMAC key byte
+`255 - i` for `i = 0..31`. All 28 digest, two-domain digest, and HMAC outputs
+matched across ports. All seven domain pairs were distinct and each
+domain-separated output matched the plain digest of the prefixed input.
+Clang ASan/UBSan with leak detection produced the same bytes.
+[Pinned Python implementation](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/Herradura%20cryptographic%20suite.py#L1392-L1535)
 
 ### Deferred: `hkex-rnl`
 
