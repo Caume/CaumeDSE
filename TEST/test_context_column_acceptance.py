@@ -18,6 +18,7 @@ from test_context_crypto import available
 
 class AcceptanceTests(registrations.RegistrationTests):
     use_profiled_export = False
+    use_extended_export = False
 
     def setUp(self):
         super().setUp()
@@ -33,12 +34,16 @@ class AcceptanceTests(registrations.RegistrationTests):
         self.companion_profiles={}
         if self.use_profiled_export:
             self.add_profiled_sibling()
+        if self.use_extended_export:
+            self.add_extended_siblings()
         self.reset_companions()
         self.acceptance.write_bytes(self.acceptance_signed())
 
     def reset_companions(self):
         self.companions=[]
-        for name in ('LogsDB','RolesDB','source.sqlite',*(['sibling.sqlite'] if (self.root/'sibling.sqlite').exists() else [])):
+        siblings = (name for name in ('sibling.sqlite', 'sibling-part.sqlite', 'sibling.raw')
+                    if (self.root / name).exists())
+        for name in ('LogsDB','RolesDB','source.sqlite',*siblings):
             path=self.root/name;copy=self.root/('retained-'+name);shutil.copyfile(path,copy)
             self.companions.append((name,path,copy,hashlib.sha256(path.read_bytes()).hexdigest()))
         self.companions.sort()
@@ -89,6 +94,26 @@ class AcceptanceTests(registrations.RegistrationTests):
         companion='aes-256-cbc' if self.profile=='aes-256-gcm' else 'aes-256-gcm'
         self.companion_profiles={self.source.name:self.profile,'sibling.sqlite':companion}
         self.add_sibling(profile=companion)
+
+    def add_extended_siblings(self):
+        profile = self.companion_profiles['sibling.sqlite']
+        self.payload('v2-sibling', dict(self.reg_env, CDSE_FIXTURE_V2_FIELD='totalParts', CDSE_FIXTURE_V2_VALUE='2'))
+        part = self.root / 'sibling-part.sqlite'
+        result = subprocess.run([registrations.transforms.images.columns.PAYLOAD, part, 'registered-column'],
+                                env=dict(self.reg_env, CDSE_DEFAULT_ENC_ALG=profile, CDSE_FIXTURE_REGISTERED_TAGS='1'),
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, 'second CSV part fixture creation failed')
+        self.payload('v2-sibling-part')
+        (self.root / 'sibling.raw').write_bytes(b'raw\0binary\xfffixture\n')
+        self.payload('v2-raw-sibling')
+        self.companion_profiles.update({'sibling-part.sqlite': profile, 'sibling.raw': self.metadata_profile})
+        self.refresh_extended_export()
+
+    def refresh_extended_export(self):
+        self.rebuild_candidate()
+        self.refresh_receipt()
+        self.reset_companions()
+        self.acceptance.write_bytes(self.acceptance_signed())
 
     def repin(self):
         self.companions=[(n,s,c,hashlib.sha256(s.read_bytes()).hexdigest()) for n,s,c,p in self.companions]
@@ -185,6 +210,27 @@ class ProviderAcceptanceTests(AcceptanceTests):
         self.assertEqual(verified.returncode,0,verified.stderr);self.assertEqual(verified.stdout,b'export-verified\n')
         self.assertEqual(before,[p.read_bytes() for p in paths]);self.assertEqual(self.map_read(name=self.destination).returncode,1)
         self.assertLessEqual(len(body),640)
+
+    def test_extended_export_requires_complete_and_consistent_parts(self):
+        self.add_profiled_sibling()
+        self.add_extended_siblings()
+        self.assertEqual(self.accepted(verify=True).returncode, 0)
+        for missing in ('sibling-part.sqlite', 'sibling.raw'):
+            with self.subTest(missing=missing):
+                entries = [entry for entry in self.companions if entry[0] != missing]
+                self.acceptance.write_bytes(self.acceptance_signed(entries))
+                self.assertEqual(self.accepted(verify=True, entries=entries).returncode, 1)
+        self.companion_profiles['sibling.raw'] = 'aes-256-cbc'
+        self.acceptance.write_bytes(self.acceptance_signed())
+        self.assertEqual(self.accepted(verify=True).returncode, 1)
+        self.companion_profiles['sibling.raw'] = self.metadata_profile
+        for field, value in (('partId', '1'), ('partId', '3'), ('totalParts', '3'), ('columnId', '2')):
+            with self.subTest(field=field, value=value):
+                self.payload('v2-sibling-part', dict(self.reg_env, CDSE_FIXTURE_V2_FIELD=field,
+                                                     CDSE_FIXTURE_V2_VALUE=value))
+                self.refresh_extended_export()
+                result = self.accepted(verify=True)
+                self.assertEqual((result.returncode, result.stdout), (1, b''))
 
     def test_complete_export_roundtrip(self):self.roundtrip_export()
     def test_metadata_cbc(self):self.roundtrip_export()

@@ -3551,8 +3551,11 @@ Existing manager/target APIs still read their trusted authority state.
 The supported profile is a complete local export whose source documents are all
 single-part `file.csv` registrations under the explicit homogeneous legacy AES
 metadata key/profile. The selected destination alone becomes `file.csv.cdse-v2`.
-Non-CSV siblings, multipart, remote storage, and metadata key/profile rotation
-are refused. The phase-32 logical/schema clone-plus-one rule still applies.
+This phase refused non-CSV siblings and multipart registrations. The
+[later #160 profile](#preserve-multipart-csv-and-raw-companions-160) expands
+the preserved companion inventory. Remote storage and metadata key/profile
+rotation remain outside this contract. The phase-32 logical/schema
+clone-plus-one rule still applies.
 
 Supply companions sorted by ASCII leaf name: exactly every source documents
 payload plus `RolesDB` and `LogsDB`. ResourcesDB and the one new V2 payload are
@@ -5331,6 +5334,31 @@ case compares the bytes and inode identities of the legacy payloads, the
 original V2 image, and the source and published database files against
 their pre-migration values.
 These cases cover single-part CSV exports in both profile orientations.
+
+## Preserve multipart CSV and RAW companions (#160)
+
+A profiled export can preserve unselected multipart CSV documents and
+nonempty single-part `file.raw` documents alongside the selected single-part
+ColumnFile. Every companion remains in the source and candidate export
+inventories with its original bytes and authenticated registration. The
+export verifier checks the registered HMAC for each sealed payload. It also
+checks each profiled CSV ColumnFile with the declared legacy AES profile and
+decodes each RAW companion under its declared profile using the registered
+salt and source key. The verifier discards temporary decoded RAW data.
+
+For multipart CSV, the registered part count and profile must agree across
+the document. Part and column IDs must be positive decimal numbers in a
+complete grid, with a unique payload per position. Unknown types, incomplete
+or inconsistent multipart inventories, and multipart RAW still fail export
+acceptance. Conversion of the selected registration still requires a
+single-part CSV ColumnFile.
+
+The witnessed command regression uses a two-part CSV sibling and a binary
+RAW sibling. It checks legacy readback and retained payload and catalog
+bytes and inodes before and after the floor-2 copy, registration, retirement,
+and map revocation. The floor-2 reader verifies migrated data and metadata.
+A separate export test re-signs malformed part metadata and verifies that
+the incomplete or inconsistent grid still fails.
 
 ## Verify a restored authority checkpoint (#147 phase 67)
 

@@ -3,16 +3,16 @@
 #include "context_column.h"
 #include "runtime.h"
 
-static int cmeFixtureV2Registration(const char *root, int sibling)
+static int cmeFixtureV2Registration(const char *root, int row, const char *file, const char *document, const char *type)
 {
     static const char *fields[]={"id","userId","orgId","salt","resourceInfo","columnFile","type","documentId",
         "storageId","orgResourceId","partMAC","totalParts","partId","lastModified","columnId"};
     static const char *lookups[]={"documentId","storageId","orgResourceId"};
     sqlite3 *db=NULL; sqlite3_stmt *read=NULL,*insert=NULL;
-    char path[PATH_MAX],*plain[15]={0},*salt=NULL,*bytes=NULL,*mac=NULL,*cipher=NULL,*tag=NULL,*combined=NULL,*lookup=NULL;
+    char path[PATH_MAX],*plain[15]={0},*salt=NULL,*bytes=NULL,*sealed=NULL,*mac=NULL,*cipher=NULL,*tag=NULL,*combined=NULL,*lookup=NULL;
     int i,written=0,length=0,result=1;
     const char *changed=getenv("CDSE_FIXTURE_V2_FIELD"),*value=getenv("CDSE_FIXTURE_V2_VALUE");
-    if (snprintf(path,sizeof(path),"%s/%s",root,sibling ? "ResourcesDB" : "CandidateResourcesDB")>=(int)sizeof(path) || sqlite3_open(path,&db)!=SQLITE_OK ||
+    if (snprintf(path,sizeof(path),"%s/%s",root,row==2 ? "CandidateResourcesDB" : "ResourcesDB")>=(int)sizeof(path) || sqlite3_open(path,&db)!=SQLITE_OK ||
         sqlite3_prepare_v2(db,"SELECT * FROM documents WHERE id=1",-1,&read,NULL)!=SQLITE_OK || sqlite3_step(read)!=SQLITE_ROW) goto done;
     salt=strdup((const char *)sqlite3_column_text(read,3)); if (!salt) goto done;
     for (i=1;i<15;i++) if (i!=3)
@@ -21,16 +21,28 @@ static int cmeFixtureV2Registration(const char *root, int sibling)
         if (!stored || strlen(stored)<=64 || cmeUnprotectDBSaltedValue(stored+64,&plain[i],cmeDefaultEncAlg,&salt,"fixture-source-key",&written)) goto done;
     }
     sqlite3_finalize(read); read=NULL; free(salt); salt=NULL;
-    free(plain[5]); plain[5]=strdup(sibling ? "sibling.sqlite" : "candidate.sqlite"); free(plain[6]); plain[6]=strdup(sibling ? "file.csv" : cmeContextColumnRegistrationType);
-    free(plain[7]); plain[7]=strdup(sibling ? "fixture-sibling" : "fixture-copy");
-    if (cmeGetRndSaltAnySize(&salt,16) || !salt || snprintf(path,sizeof(path),"%s/%s",root,sibling ? "sibling.sqlite" : "candidate.sqlite")>=(int)sizeof(path) ||
-        cmeLoadStrFromFile(&bytes,path,&length) || cmeHMACByteString((const unsigned char *)bytes,(unsigned char **)&mac,
+    free(plain[5]); plain[5]=strdup(file); free(plain[6]); plain[6]=strdup(type);
+    free(plain[7]); plain[7]=strdup(document);
+    if (row==4)
+    {
+        free(plain[11]); plain[11]=strdup("2");
+        free(plain[12]); plain[12]=strdup("2");
+    }
+    if (cmeGetRndSaltAnySize(&salt,16) || !salt || snprintf(path,sizeof(path),"%s/%s",root,file)>=(int)sizeof(path) ||
+        cmeLoadStrFromFile(&bytes,path,&length)) goto done;
+    if (!strcmp(type,"file.raw"))
+    {
+        if (cmeProtectByteString(bytes,&sealed,cmeDefaultEncAlg,&salt,"fixture-source-key",&written,length) ||
+            cmeWriteStrToFile(sealed,path,written)) goto done;
+        cmeFree(bytes); bytes=sealed; sealed=NULL; length=written;
+    }
+    if (cmeHMACByteString((const unsigned char *)bytes,(unsigned char **)&mac,
         length,&written,"sha256",&salt,"fixture-source-key")) goto done;
     free(plain[10]); plain[10]=mac; mac=NULL;
     if (changed && value)
         for (i=1;i<15;i++) if (i!=3 && !strcmp(changed,fields[i])) { free(plain[i]); plain[i]=strdup(value); }
     if (sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO documents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",-1,&insert,NULL)!=SQLITE_OK ||
-        sqlite3_bind_int(insert,1,sibling ? 3 : 2)!=SQLITE_OK || sqlite3_bind_text(insert,4,salt,-1,SQLITE_TRANSIENT)!=SQLITE_OK) goto done;
+        sqlite3_bind_int(insert,1,row)!=SQLITE_OK || sqlite3_bind_text(insert,4,salt,-1,SQLITE_TRANSIENT)!=SQLITE_OK) goto done;
     for (i=1;i<15;i++) if (i!=3)
     {
         if (!plain[i] || cmeProtectDBSaltedValue(plain[i],&cipher,cmeDefaultEncAlg,&salt,"fixture-source-key",&written) ||
@@ -48,7 +60,7 @@ static int cmeFixtureV2Registration(const char *root, int sibling)
 done:
     sqlite3_finalize(read); sqlite3_finalize(insert); sqlite3_close(db);
     for (i=0;i<15;i++) if (plain[i]) { OPENSSL_cleanse(plain[i],strlen(plain[i])); free(plain[i]); }
-    cmeFree(salt); cmeFree(bytes); cmeFree(mac); cmeFree(cipher); cmeFree(tag); cmeFree(combined); cmeFree(lookup);
+    cmeFree(salt); cmeFree(bytes); cmeFree(sealed); cmeFree(mac); cmeFree(cipher); cmeFree(tag); cmeFree(combined); cmeFree(lookup);
     return(result);
 }
 
@@ -342,6 +354,27 @@ done:
     sqlite3_finalize(stmt); sqlite3_close(db); return(result);
 }
 
+static int cmeFixtureRawSiblingReadback(const char *root)
+{
+    static const char expected[]="raw\0binary\xff" "fixture\n";
+    sqlite3 *resources=NULL;
+    char catalog[PATH_MAX],storage[PATH_MAX],*temporary=NULL,*bytes=NULL;
+    char scratch[]="/tmp/cdse-raw-sibling.XXXXXX";
+    int length,result=1;
+    if (!mkdtemp(scratch)) return(1);
+    if (snprintf(catalog,sizeof(catalog),"%s/ResourcesDB",root)>=(int)sizeof(catalog) ||
+        snprintf(storage,sizeof(storage),"%s/",root)>=(int)sizeof(storage) ||
+        sqlite3_open_v2(catalog,&resources,SQLITE_OPEN_READONLY,NULL)!=SQLITE_OK ||
+        cmeSecureFileToTmpRAWFileInDir(&temporary,resources,"fixture-raw","file.raw",storage,
+            "EngineOrg","EngineStorage","fixture-source-key",scratch) ||
+        cmeLoadStrFromFile(&bytes,temporary,&length) || length!=sizeof(expected)-1 || memcmp(bytes,expected,length)) goto done;
+    result=0;
+done:
+    if (temporary) unlink(temporary);
+    rmdir(scratch);
+    cmeFree(temporary); cmeFree(bytes); sqlite3_close(resources); return(result);
+}
+
 int main(int argc, char **argv)
 {
     sqlite3 *db=NULL;
@@ -357,9 +390,16 @@ int main(int argc, char **argv)
         return(cmeSetupEngineAdminDBs());
     }
 #endif
-    if (!strcmp(argv[2],"v2-registration")) return(cmeFixtureV2Registration(argv[1],0));
-    if (!strcmp(argv[2],"v2-sibling")) return(cmeFixtureV2Registration(argv[1],1));
+    if (!strcmp(argv[2],"v2-registration"))
+        return(cmeFixtureV2Registration(argv[1],2,"candidate.sqlite","fixture-copy",cmeContextColumnRegistrationType));
+    if (!strcmp(argv[2],"v2-sibling"))
+        return(cmeFixtureV2Registration(argv[1],3,"sibling.sqlite","fixture-sibling","file.csv"));
+    if (!strcmp(argv[2],"v2-sibling-part"))
+        return(cmeFixtureV2Registration(argv[1],4,"sibling-part.sqlite","fixture-sibling","file.csv"));
+    if (!strcmp(argv[2],"v2-raw-sibling"))
+        return(cmeFixtureV2Registration(argv[1],5,"sibling.raw","fixture-raw","file.raw"));
     if (!strcmp(argv[2],"registered-readback")) return(cmeFixtureRegisteredReadback(argv[1]));
+    if (!strcmp(argv[2],"raw-sibling-readback")) return(cmeFixtureRawSiblingReadback(argv[1]));
     if (!strcmp(argv[2],"ownership")) return(cmeFixtureOwnership(argv[1]));
     if (!strcmp(argv[2],"nla1-provider"))
     {

@@ -158,7 +158,9 @@ static int cmeAdmissionSnapshotLoad(const cmeContextColumnCustodyRoot *source,
                 fstatat(directory->directory,file->name,&file->status,AT_SYMLINK_NOFOLLOW) ||
                 cmeAdmissionStatMatch(&reader,&file->status,1) || cmeAdmissionTake(&reader,file->digest,32)) goto done;
             file->maximum=!strcmp(file->name,"ResourcesDB") ? cmeContextColumnMaxBytes : cmeContextColumnMaxImageBytes;
-            if (file->status.st_size<100 || (uint64_t)file->status.st_size>file->maximum) goto done;
+            /* The authenticated proof pins the bytes validated by fresh custody. */
+            file->allowRaw=strcmp(file->name,"ResourcesDB") && strcmp(file->name,"RolesDB") && strcmp(file->name,"LogsDB");
+            if (file->status.st_size<(file->allowRaw ? 1 : 100) || (uint64_t)file->status.st_size>file->maximum) goto done;
             file->length=(size_t)file->status.st_size;
         }
     }
@@ -179,6 +181,7 @@ static int cmeAdmissionSnapshotLoad(const cmeContextColumnCustodyRoot *source,
         if (j!=view->count[0] || missing!=1 || !strcmp(view->files[1][selected].name,"ResourcesDB")) goto done;
         if (image)
         {
+            view->files[1][selected].allowRaw=0;
             if (cmeCustodyRead(&view->roots[1],&view->files[1][selected],&raw,0)) goto done;
             image->length=view->files[1][selected].length;
             image->bytes=malloc(image->length+1); if (!image->bytes) { image->length=0; goto done; }
