@@ -88,7 +88,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
     def setUp(self):
         if self._testMethodName.startswith('test_floor_two_copy_preview_and_witnessed_allocation'):
             self.use_profiled_export = True
-        if self._testMethodName.endswith('_extended_export'):
+        if self._testMethodName.endswith('_extended_export_pending'):
             self.use_extended_export = True
         super().setUp()
         self.registry_key = self.private('registry.key', (b'k' * 32).hex().encode() + b'\n')
@@ -307,9 +307,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assert_legacy_document_readback(self.published / name, profile)
         self.assertEqual(retained_state(), before_upgrade)
 
-    def test_floor_two_copy_preview_and_witnessed_allocation_extended_export(self):
+    def test_floor_two_copy_preview_and_witnessed_allocation_extended_export_pending(self):
         self.assertEqual(set(self.companion_profiles),
                          {'source.sqlite', 'sibling.sqlite', 'sibling-part.sqlite', 'sibling.raw'})
+        self.recover_pending_release()
         self.test_floor_two_copy_preview_and_witnessed_allocation()
 
     def check_floor_two_allocation(self, run_plan, approval, witness_token, digest, planned, snapshot):
@@ -1311,16 +1312,25 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertNotEqual(self.cli(release_envelope=forged, release_digest=hashlib.sha256(changed).hexdigest()).returncode, 0)
         self.read_cell()
 
-    def test_missing_or_unacknowledged_release_stays_pending(self):
+    def recover_pending_release(self):
         before = self.authority_files()
         self.assertEqual(self.cli().returncode, 2)
         self.assertEqual(self.authority_files(), before)
         self.assertEqual(self.invoke(self.global_args(), {'CDSE_CONTEXT_ADMISSION_CRASH': 'global-after-catalog'}).returncode, 86)
-        before = self.authority_files()
+        interrupted = self.authority_files()
+        self.assertEqual(interrupted, (before[0], self.final_catalog, *before[2:]))
         self.assertEqual(self.cli().returncode, 2)
-        self.assertEqual(self.authority_files(), before)
-        self.released()
+        self.assertEqual(self.authority_files(), interrupted)
+        token = self.released()
+        recovered = self.authority_files()
+        self.assertNotEqual(recovered[2], interrupted[2])
+        self.assertEqual(recovered[3], before[3])
+        self.assertEqual(self.released(), token)
+        self.assertEqual(self.authority_files(), recovered)
         self.read_cell()
+
+    def test_missing_or_unacknowledged_release_stays_pending(self):
+        self.recover_pending_release()
 
     def test_selector_and_credential_failures_emit_no_plaintext(self):
         wrong = self.private('wrong-password', b'incorrect')
