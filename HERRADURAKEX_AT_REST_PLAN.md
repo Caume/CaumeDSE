@@ -249,8 +249,71 @@ published generation and receipt digest. A competing update must allocate a
 new generation. Recovery before the state update keeps the prior selection.
 Recovery after the update requires the exact referenced bytes and fails
 closed if they are unavailable. Restoring older export or catalog data cannot
-lower the trusted generation. The next #150 phase defines independent vectors
-and the mixed-profile, interruption, and restore validation plan.
+lower the trusted generation.
+
+#### #150 receipt vectors and migration acceptance
+
+The [standalone C probe](TEST/herradura_export_receipt_probe.c) checks the
+32-byte tag and SHA-256 of all 164 receipt bytes against two answers generated
+with Python's `struct.pack`, `hashlib.sha256`, and the pinned upstream Python
+MAC. The vectors use public test keys. The second fixture crosses a
+generation byte boundary and models a new export and key for the same scope.
+These checks establish byte agreement for the draft format.
+[Pinned Python MAC](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/Herradura%20cryptographic%20suite.py#L1505-L1518)
+
+Reproduce the answers in Python from the inputs below. `B(n)` means 16
+repetitions of byte `n`. Use organization `B(1)` and storage `B(2)`.
+Sequence endpoints in the table are inclusive.
+
+| Generation | Export and key IDs | Key bytes | Sealed bytes |
+| --- | --- | --- | --- |
+| 1 | `B(3)`, `B(4)` | `00` through `1f` | One byte `78` |
+| 256 | `B(5)`, `B(6)` | `ff` down through `e0` | Three copies of `00` through `ff` |
+
+```python
+body = struct.pack(
+    ">16sHH16s16s16s16sQQ32s",
+    b"CDSE-HKX-EXPORT\0", 1, 1, org, storage, export_id, key_id,
+    generation, len(sealed), hashlib.sha256(sealed).digest(),
+)
+tag = reference.hmac_hfscx_256(key, body)
+print(tag.hex(), hashlib.sha256(body + tag).hexdigest())
+```
+
+Build the standalone probe from the repository root with the pinned v20.0.3
+header directory in `CDSE_HKX_REFERENCE_DIR`. Its `herradura.h` SHA-256 is
+`9b2b6858608932def6ec390394c932499750de95c55d17c9c3605cf08f719d50`.
+
+```sh
+(
+    probe=$(mktemp) || exit 1
+    trap 'rm -f "$probe"' EXIT
+    cc -std=gnu11 -O2 -I"$CDSE_HKX_REFERENCE_DIR" \
+        TEST/herradura_export_receipt_probe.c -o "$probe" -lcrypto &&
+        "$probe"
+)
+```
+
+An implementation review should require the following synthetic acceptance
+cases. Capture the selected verifier, trusted generation and receipt digest
+before and after each case, and whether the verified artifact reached the
+import handoff.
+
+| Scenario | Required result |
+| --- | --- |
+| Mixed legacy and receipt-required exports | With trusted policy selecting legacy, use the existing export verifier even if a receipt is present. With policy selecting the draft profile, accept only the authorized record and sealed bytes. A missing or defective receipt blocks handoff. Read existing storage through its normal integrity path in both cases. |
+| Provider and profile refusal | With no matching provider or a provider that changes algorithm ID 1's bytes, leave legacy exports readable and refuse receipt-required exports before handoff. Refuse unknown version or algorithm IDs, extra bytes, and truncated receipts. Use isolated synthetic trusted state to test refusal independently of receipt-digest mismatches. |
+| Scope, key and artifact substitution | Substitute a valid receipt from another organization, storage, export, or key ID. Also test a revoked key, a changed tag, an unapproved receipt with a valid tag for the scoped key, and sealed bytes with the wrong length or digest. Each case blocks handoff with the active selection preserved. |
+| Interrupted or concurrent publication | Interrupt staging before durable completion, after staging but before trusted-state publication, and after publication but before acknowledgment. The first two cases preserve the prior selection. The third case allows an exact retry against the published receipt. Two candidates racing on one predecessor can publish at most one update with that predecessor. |
+| Rotation, restore and partial loss | Publish a higher generation with a new key, then restore the old export and receipt with the old catalog. The external trusted state still selects the new generation. Refuse the restored pair. If bytes for the authorized generation are missing, refuse handoff until that exact pair is recovered. |
+
+For migration, keep existing exports on their trusted legacy selection. Pilot
+the draft with a freshly sealed export and publish the receipt and its trusted
+selection as the new generation. Test a mixed inventory before and after
+rotation. Before publication, rollback restores access through the prior
+selection. After publication, recovery uses the published pair or a newly
+authorized higher generation. Consumer confirmation and independent
+cryptographic review remain prerequisites for any opt-in implementation.
 
 ### Deferred: `hkex-rnl`
 
