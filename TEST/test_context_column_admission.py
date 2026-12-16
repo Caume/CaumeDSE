@@ -14,6 +14,7 @@ import subprocess
 import unittest
 
 import test_context_column_publication as publication
+from test_context_column import PAYLOAD
 from test_context_crypto import available
 
 DOMAIN=b'CDSE-HKX-COLUMN-ADMISSION-v1\0'
@@ -43,12 +44,49 @@ class AdmissionMixin:
 
 
 class DisabledAdmissionTests(AdmissionMixin,publication.PublicationTests):
+    def setUp(self):
+        if self._testMethodName.endswith('_extended_export'):
+            self.use_profiled_export = True
+            self.use_extended_export = True
+            self.registration_org = 'EngineOrg'
+            self.registration_storage = 'EngineStorage'
+        super().setUp()
+
     @unittest.skipIf(available(),'provider is compiled in')
     def test_disabled_provider_cannot_prepare_admission(self):
         before=self.current(),self.map_current(),(self.witness/'witness.sqlite').read_bytes()
         self.assertEqual(self.invoke(self.prepare_args()).returncode,3)
         self.assertEqual((self.current(),self.map_current(),(self.witness/'witness.sqlite').read_bytes()),before)
         self.assertFalse(self.published.exists());self.assertEqual(list(self.control.iterdir()),[])
+
+    @unittest.skipIf(available(), 'provider is compiled in')
+    def test_disabled_provider_preserves_legacy_extended_export(self):
+        def retained_state():
+            authority = (self.authority / 'registry.sqlite', self.witness / 'witness.sqlite')
+            artifacts = sorted(self.source_root.iterdir()) + sorted(self.candidate_root.iterdir())
+            return {path: (path.stat().st_ino, hashlib.sha256(path.read_bytes()).hexdigest())
+                    for path in (*authority, *artifacts)}
+
+        def read_legacy():
+            self.assertEqual(set(self.companion_profiles),
+                             {'source.sqlite', 'sibling.sqlite', 'sibling-part.sqlite', 'sibling.raw'})
+            for name, profile in self.companion_profiles.items():
+                args = ([self.source_root, 'raw-sibling-readback'] if name == 'sibling.raw'
+                        else [self.source_root / name, 'registered-readback'])
+                result = subprocess.run([PAYLOAD, *args], env=dict(self.reg_env, CDSE_DEFAULT_ENC_ALG=profile),
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, f'legacy readback failed for {name}')
+
+        before = self.current(), self.map_current(), retained_state()
+        read_legacy()
+        for operation in (self.publication, lambda: self.invoke(self.prepare_args())):
+            result = operation()
+            self.assertEqual((result.returncode, result.stdout), (3, b''))
+            self.assertFalse(self.published.exists())
+            self.assertEqual(list(self.control.iterdir()), [])
+            self.assertEqual((self.current(), self.map_current(), retained_state()), before)
+        read_legacy()
+        self.assertEqual((self.current(), self.map_current(), retained_state()), before)
 
 
 class AdmissionTests(AdmissionMixin,publication.ProviderPublicationTests):

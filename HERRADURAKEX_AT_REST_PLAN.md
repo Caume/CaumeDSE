@@ -5360,6 +5360,27 @@ and map revocation. The floor-2 reader verifies migrated data and metadata.
 A separate export test re-signs malformed part metadata and verifies that
 the incomplete or inconsistent grid still fails.
 
+### Provider and recovery coverage for #160
+
+The provider matrix uses the same extended export on both of the pinned
+storage-compatible HerraduraKEx headers from CI.
+
+| Build | Expected result |
+| --- | --- |
+| Current storage-compatible header, `3767e90a61a5cb97cc36ce96f20fd5da822e24fa` | Recover the interrupted release, advance the floor, read migrated cells and metadata, and retain readable legacy CSV and RAW siblings. |
+| Historical header, `13e5fb0346ca5ec81202dee8bb3302633780ec35` | Meet the same lifecycle checks with the historical provider. |
+| Provider disabled | Publication and admission preparation return provider unavailable. No export is published and no intent, registry, catalog, or witness update is retained. The source CSV parts and RAW bytes remain readable through the legacy decoders. |
+
+The enabled regression interrupts the release after catalog commit and
+before witness acknowledgment. A fresh CLI invocation withholds plaintext
+while the witness is pending. Retrying the retained journal advances the
+witness once and repeated acknowledgment preserves the recovered state.
+The test then completes the floor-2 copy, registration, retirement, and
+revocation lifecycle and compares the retained payloads and catalogs. The
+disabled regression compares source and staged bytes and inode identities
+before and after refusal. Both tests run through the existing `make check`
+selection for their build type.
+
 ## Verify a restored authority checkpoint (#147 phase 67)
 
 After each authorized witness advance, retain the new `witness-token` in
