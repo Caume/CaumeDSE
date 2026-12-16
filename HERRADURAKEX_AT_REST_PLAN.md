@@ -171,18 +171,6 @@ derivation and domain encoding.
 | Protected ResourcesDB lookups | `cmeGetProtectDBLookupValue()` derives a deterministic tag from the column name and length-framed value using the fixed lookup salt. Changing it changes persisted lookup keys and the behavior of existing queries. |
 | RAW and archive parts | Part MACs cover sealed bytes and are checked against protected registration metadata during readback and archive lifecycle operations. A replacement tag must be coordinated with the part registration. |
 
-The next task is a versioned metadata design. Start with a single new metadata
-record type and specify its authenticated format and algorithm ID, bounded
-canonical encoding, key separation, and organization and record binding.
-Require a trusted format declaration to select one verifier and reject unknown
-profiles and failed authentication. Leave deterministic lookup tags and
-existing RAW and ColumnFile tags on their current format in that design.
-Before considering enablement, define independent vectors and verify mixed
-old/new reads, unsupported-provider refusal, cross-domain and cross-scope
-rejection, interruption before publication, and restoration of an older
-catalog. Verify restored catalogs against a minimum profile held outside the
-restored data.
-
 A standalone C/Python comparison at the pinned revision covered lengths 0, 1,
 31, 32, 33, 97, and 4,097 with input byte `i mod 256` and HMAC key byte
 `255 - i` for `i = 0..31`. All 28 digest, two-domain digest, and HMAC outputs
@@ -190,6 +178,79 @@ matched across ports. All seven domain pairs were distinct and each
 domain-separated output matched the plain digest of the prefixed input.
 Clang ASan/UBSan with leak detection produced the same bytes.
 [Pinned Python implementation](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/Herradura%20cryptographic%20suite.py#L1392-L1535)
+
+#### #150 versioned offline export receipt proposal
+
+Evaluate one detached receipt for a sealed, single-file storage export. The
+proposed consumer is an offline verifier using the HerraduraKEx Python library
+and the standard SHA-256 implementation. It checks the export before handoff
+to the existing CaumeDSE import workflow and needs no access to organization
+encryption keys. Interoperability with such a consumer is the reason to test
+the Herradura MAC. Confirm a consumer requirement and complete independent
+cryptographic review before considering implementation. Receipt verification
+confirms the artifact named by trusted export state. Import authorization
+and verification of the export's internal storage formats remain with the
+existing import workflow.
+
+The draft version 1 receipt is exactly 164 bytes. Integers are unsigned
+big-endian. Identifiers are nonzero opaque 16-byte values supplied by export
+authority, with no text encoding, delimiters, optional fields, or padding.
+Offsets are zero-based.
+
+| Offset | Bytes | Field |
+| --- | ---: | --- |
+| 0 | 16 | ASCII `CDSE-HKX-EXPORT` followed by one zero byte, the record domain |
+| 16 | 2 | Format version, `1` |
+| 18 | 2 | MAC algorithm ID, `1` for the pinned `hmac_hfscx_256` implementation below |
+| 20 | 16 | Organization ID |
+| 36 | 16 | Storage ID |
+| 52 | 16 | Export ID identifying an immutable artifact |
+| 68 | 16 | Receipt key ID |
+| 84 | 8 | Export generation, starting at 1 and increasing per organization and storage |
+| 92 | 8 | Exact sealed file length in bytes, from 1 through `2^61 - 1` |
+| 100 | 32 | Raw SHA-256 digest of the entire sealed file |
+| 132 | 32 | Full keyed MAC of bytes 0 through 131 |
+
+ID `1` is local to this receipt format. It denotes `hmac_hfscx_256` at
+HerraduraKEx v20.0.3 revision `e3a704256f62c38fa0b393d8dc8ab8c23080a10f`
+with its default internal IV and fixed 32-byte key. The record prefix gives
+the input a single purpose. A byte-changing provider revision requires a new
+algorithm ID and explicit authorization to use it. Stream SHA-256 over the
+sealed file and enforce the operator's trusted size limit before reading it.
+The wire limit keeps the bit length within SHA-256's 64-bit length field.
+[Pinned MAC implementation](https://github.com/Caume/HerraduraKEx/blob/e3a704256f62c38fa0b393d8dc8ab8c23080a10f/herradura.h#L1962-L1985)
+[NIST Secure Hash Standard](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)
+
+Generate a random 32-byte receipt key for this record type, algorithm, and
+organization/storage pair. Keep the key separate from storage encryption,
+lookup, and manager keys. Deliver it to the authorized offline verifier
+through separate trusted custody. A verifier with the shared key can create
+MACs, so the independently trusted receipt digest also binds the exact bytes
+approved by the export authority. During rotation, assign a fresh key ID
+and a higher generation. Only trusted export state may authorize a key ID.
+
+The verifier receives trusted state outside the export and restore set. It
+contains the organization, storage, export ID, generation, exact format and
+algorithm IDs, key ID, file size limit, and SHA-256 of the complete receipt.
+Reject a receipt unless its exact length, record domain, IDs, generation,
+canonical values, and receipt digest match that state. Resolve one supported
+provider and the scoped key from trusted state, verify the full tag with a
+constant-time comparison, and then verify the length and digest of the sealed
+file. Hand off the same verified immutable file. Malformed receipts, missing
+or revoked keys, unsupported providers, and mismatches terminate verification.
+When trusted state requires a receipt, missing metadata also fails closed.
+Trusted workflow selection continues to send legacy exports through their
+existing verification path.
+
+An eventual publisher must durably stage the sealed file and receipt before
+advancing the trusted state. Advance the generation atomically against the
+expected predecessor in that state. An identical retry may reuse its
+published generation and receipt digest. A competing update must allocate a
+new generation. Recovery before the state update keeps the prior selection.
+Recovery after the update requires the exact referenced bytes and fails
+closed if they are unavailable. Restoring older export or catalog data cannot
+lower the trusted generation. The next #150 phase defines independent vectors
+and the mixed-profile, interruption, and restore validation plan.
 
 ### Deferred: `hkex-rnl`
 
