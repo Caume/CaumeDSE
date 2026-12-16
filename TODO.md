@@ -1669,7 +1669,9 @@
 - [ ] #160 Broaden witnessed floor-2 migration and lifecycle acceptance.
   - **Expanded preserved companions in 2.86.0.** Validate complete profiled multipart CSV inventories and single-part RAW siblings. The witnessed CLI lifecycle verifies migrated data and metadata, legacy readback, and preservation of the two CSV parts and RAW bytes. Keep selected multipart conversion, multipart RAW, and other sibling types outside the supported export scope.
   - **Broadened provider coverage in 2.86.1.** Exercise interrupted release recovery, idempotent witness acknowledgment, floor advancement, and persisted legacy readback with both pinned compatible providers. The provider-disabled regression verifies publication and admission refusal, unchanged authority and files, and readable legacy CSV and RAW companions.
-  - **Cover rename and delete.** Define guarded workflows beyond floor-2 registration retirement and map revocation. Verify that renames preserve stable identities, deletes retain revocation evidence, and interrupted operations preserve consistent catalog and witness state. Confirm behavior through the offline CLI and authorized HTTPS reads where applicable.
+  - **Guarded rename design and refusal tests added in 2.86.2.** Specify review, authenticated catalog transition, active row update, witness acknowledgment, and recovery while preserving mapped identities. Verify that current CLI and HTTPS approvals withhold access under an alternate registration name.
+  - **Implement and verify guarded rename.** Add the approved transition and recovery, preserve mapped resource and cell identities, and verify renamed readback through the offline CLI and authorized HTTPS.
+  - **Cover guarded delete.** Define deletion beyond registration retirement and map revocation, retain revocation evidence, and verify recovery after interruption.
   - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
 - [ ] #161 Integrate native cloud object storage as remote storage providers.

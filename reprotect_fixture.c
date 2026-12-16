@@ -391,7 +391,11 @@ int main(int argc, char **argv)
     }
 #endif
     if (!strcmp(argv[2],"v2-registration"))
-        return(cmeFixtureV2Registration(argv[1],2,"candidate.sqlite","fixture-copy",cmeContextColumnRegistrationType));
+    {
+        const char *document=getenv("CDSE_FIXTURE_V2_DOCUMENT");
+        return(cmeFixtureV2Registration(argv[1],2,"candidate.sqlite",document ? document : "fixture-copy",
+            cmeContextColumnRegistrationType));
+    }
     if (!strcmp(argv[2],"v2-sibling"))
         return(cmeFixtureV2Registration(argv[1],3,"sibling.sqlite","fixture-sibling","file.csv"));
     if (!strcmp(argv[2],"v2-sibling-part"))
