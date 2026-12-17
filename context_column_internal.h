@@ -62,6 +62,10 @@ int cmeColumnCatalogMatchScoped(const cmeColumnCatalogSnapshot *snapshot, const 
 /* Inspect two immutable ResourcesDB snapshots and the independently verified copy bytes. */
 int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present);
+/* Authenticate the exact predecessor and require a vacant destination in its scope. */
+int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength,
+    const char *destination, unsigned char oldRow[32]);
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, cmeColumnCatalogAction action, const int *expectedPresent,
     int (*recheck)(void *), void *context);
