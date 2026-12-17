@@ -5381,6 +5381,60 @@ disabled regression compares source and staged bytes and inode identities
 before and after refusal. Both tests run through the existing `make check`
 selection for their build type.
 
+### Guarded floor-2 document rename design (#160)
+
+The first rename would change the public document ID of one registered
+floor-2 copy within the same organization, storage, and document type.
+Preserve the mapped resource and cell identities, map name and slots,
+promoted file inode and digest, and the protected payload MAC. Existing
+registry lookup names remain bound to those identities. The active
+ResourcesDB row keeps its local row ID and salt. Only the protected
+`documentId` and deterministic `documentIdLookup` change. An organization,
+storage, map, payload, or metadata profile change requires a separate
+operation.
+
+Use a distinct offline owner approval for rename. Its versioned,
+authenticated intent must bind the current registry and catalog tokens,
+retained witness token, organization and storage, old and new document IDs,
+map and resource identity, exact reviewed old and new registration rows,
+active ResourcesDB identity and digest, immutable registration evidence,
+and promoted image identity and digest. A read-only preview rejects an
+absent or ambiguous source, identical selectors, an occupied destination,
+another registration of the same payload, or stale authority. Reuse the
+existing protected metadata and lookup helpers when constructing the new row.
+
+The catalog successor must authenticate the transition and the exact
+approved post-rename row. A protected ResourcesDB row alone supplies no
+authority to publish a new name. Keep the engine and competing writers
+stopped during apply, and retain the journal outside the active database.
+
+| Stage | Required behavior |
+| --- | --- |
+| Review and persist intent | Authenticate the separately reviewed intent and recheck the old row, destination vacancy, promoted artifact, and authority. Persist the intent before changing either database. |
+| Commit authority | Compare and commit the approved successor against the expected catalog predecessor. Until the witness advances, readers must withhold plaintext for both selectors. |
+| Apply the active row | In a single SQLite write transaction, recheck the exact predecessor row and destination vacancy and replace the two protected selector fields. Refuse ambiguous rows, competing edits, and any extra row changes. An exact committed row can be recognized during recovery. |
+| Witness and serve | Verify the committed successor, exact new row, old selector absence, and unchanged image before advancing the witness. Retain the new token independently and prepare a new HTTPS read approval. Normal authorization applies at the new selector. The old selector returns 404. |
+
+Before the catalog commit, recovery leaves the original selection current.
+After commit, resume only the authenticated transition from the retained
+journal. If the active catalog contains the exact old row, apply the reviewed
+update. If it contains the exact new row, continue the witness step.
+Conflicting rows, missing evidence, and restored stale authority keep reads
+closed. Retrying after a lost acknowledgment must return the same successor
+and witness without rewriting the row. Test each interruption boundary,
+authorization for the new name, occupied-name and stale-preview rejection,
+unchanged image and identities, and rejection of a restored old registration.
+
+The existing commands still enforce the current registration and read
+approval. The CLI regression constructs an authenticated alternate snapshot
+for the same image, then verifies that an existing registration blocks
+preview and apply under the alternate name. The HTTPS regression substitutes
+that protected row in an isolated active catalog. The original route fails
+on the same-payload conflict, and the alternate route with the old approval
+withholds plaintext. Guarded rename apply, recovery, and serving require
+implementation of the authenticated catalog transition above. Guarded delete
+follows as a separate operation with retained revocation evidence.
+
 ## Verify a restored authority checkpoint (#147 phase 67)
 
 After each authorized witness advance, retain the new `witness-token` in

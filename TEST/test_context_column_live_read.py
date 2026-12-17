@@ -148,13 +148,14 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         super().test_floor_two_copy_preview_and_witnessed_allocation()
 
     def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
-        active, snapshot, digest, retire_current = super().check_floor_two_registration_preview(
+        active, snapshot, digest, retire_current, alternate, alternate_name = super().check_floor_two_registration_preview(
             destination, previous_token, token, catalog_options, step, target_password_file)
         for name in ('ca.pem', 'server.pem', 'server.key'):
             shutil.copyfile(self.data / name, active.parent / name)
         self.data = active.parent
         self.key = 'fixture-source-key'
         route = ROUTE.replace('/released/', '/fixture-copy/')
+        alternate_route = ROUTE.replace('/released/', f'/{alternate_name}/')
         settings = {
             'CDSE_DEFAULT_ENC_ALG': self.metadata_profile,
             'CDSE_V2_READ_CATALOG': 'floor2',
@@ -212,8 +213,22 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
             self.assert_refused(self.request(port, route=route), (503,))
             snapshot.write_bytes(original)
             accepted('1', PLAINTEXT)
+            with closing(sqlite3.connect(alternate)) as db:
+                alternate_row = db.execute('SELECT * FROM documents WHERE id=2').fetchone()
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute('DELETE FROM documents WHERE id=?', (row[0],))
+                db.execute(insert, (row[0], *alternate_row[1:]))
+            self.assert_refused(self.request(port, route=route), (503,))
+            self.assert_refused(self.request(port, route=alternate_route), (404,))
+        alternate_settings = settings | {'CDSE_V2_READ_DOCUMENT': alternate_name,
+                                         'CDSE_V2_READ_FLOOR2_REGISTRATION': str(alternate)}
+        with self.server(**alternate_settings) as port:
+            self.assert_refused(self.request(port, route=alternate_route), (503,))
         with closing(sqlite3.connect(active)) as db:
             self.assertEqual(db.execute('PRAGMA journal_mode=DELETE').fetchone()[0], 'delete')
+            with db:
+                db.execute('DELETE FROM documents WHERE id=?', (row[0],))
+                db.execute(insert, row)
         retire_current()
         with self.server(**settings) as port:
             self.assert_refused(self.request(port, route=route), (404,))

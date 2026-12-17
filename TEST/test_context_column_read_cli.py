@@ -1196,6 +1196,23 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             row = db.execute('SELECT * FROM documents WHERE id=2').fetchone()
             self.assertIsNotNone(row)
             old_row = db.execute('SELECT * FROM documents WHERE id=1').fetchone()
+
+        alternate_dir = control / 'alternate'
+        alternate_dir.mkdir(mode=0o700)
+        alternate = self.private('registration-control/alternate/CandidateResourcesDB', self.resources.read_bytes())
+        self.private('registration-control/alternate/candidate.sqlite', destination.read_bytes())
+        alternate_name = 'fixture-renamed'
+        alternate_env = dict(env, CDSE_FIXTURE_V2_DOCUMENT=alternate_name)
+        result = subprocess.run([PAYLOAD, alternate_dir, 'v2-registration'], env=alternate_env,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, 'alternate registration fixture creation failed')
+        alternate_args = {'registration-resources': alternate, 'document-id': alternate_name,
+                          'registration-resources-digest': hashlib.sha256(alternate.read_bytes()).hexdigest()}
+        alternate_preview = preview(**alternate_args)
+        self.assertEqual(alternate_preview.returncode, 0, alternate_preview.stderr)
+        self.assertIn(b'registration-effect=insert\n', alternate_preview.stdout)
+        alternate_digest = alternate_preview.stdout.decode().splitlines()[-1].split('=', 1)[1]
+
         # Compute a valid row and lookup set for the wrong copy bytes.
         (control / 'candidate.sqlite').write_bytes(b'wrong payload')
         result = subprocess.run([PAYLOAD, control, 'v2-registration'], env=env, capture_output=True, timeout=30)
@@ -1232,6 +1249,13 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         present = expect('present')
         confirmed = apply(present)
         self.assertEqual((confirmed.returncode, confirmed.stdout, confirmed.stderr), (0, applied('present', present), b''))
+        self.assertEqual(active.read_bytes(), exact)
+        denied = preview(**alternate_args)
+        self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
+        for approval in (alternate_digest, present):
+            denied = run_registration('--apply-v2-registration',
+                                      **(alternate_args | {'registration-preview-digest': approval}))
+            self.assertEqual((denied.returncode, denied.stdout), (1, b''), denied.stderr)
         self.assertEqual(active.read_bytes(), exact)
         held, parent = destination.stat(), destination.parent.stat()
         identity = (int(token[:16], 16), parent.st_dev, parent.st_ino, held.st_dev, held.st_ino,
@@ -1295,7 +1319,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(active.read_bytes(), absent)
         self.assertEqual(snapshot.read_bytes(), snapshot_bytes)
         active.write_bytes(exact)
-        return active, snapshot, live_digest, retire_current
+        return active, snapshot, live_digest, retire_current, alternate, alternate_name
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (
