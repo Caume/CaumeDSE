@@ -5456,6 +5456,24 @@ An exact repeat accepts the existing file. Changed evidence or an occupied
 path with different bytes fails closed. ResourcesDB, the catalog, and the
 witness retain their original state.
 
+In 2.89.0, add `--rename-preflight-digest SHA256` and
+`--rename-selector-file FILE` to that command after reviewing the
+preflight. Keep the selector file in a private owner directory outside the
+active ResourcesDB and authority directories. Preparation verifies the
+retained preflight and signs a file containing its digest, the new lookup,
+and the protected document ID. Review and retain the reported selector
+digest. An exact retry verifies the saved file and returns its same digest.
+
+The protected document ID starts with `cdsr1:` followed by lowercase hex
+encoding of a random 32-byte salt, a random 12-byte nonce, the AES-256-GCM
+ciphertext, and its 16-byte tag. The key uses PBKDF2-HMAC-SHA256 with
+100,000 iterations and a format-specific salt prefix. The associated data
+binds the format and a digest of the immutable protected row fields. The
+scoped registration decoder also recomputes the deterministic document
+lookup. The exact local row ID belongs in the final row approval. The
+legacy row salt stays available for the other protected fields and payload
+MAC. [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018.html), [NIST SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)
+
 The current CLI and HTTPS approvals still require their original
 registration. The CLI regression verifies that a conflicting registration
 blocks preview and apply under an alternate name. The HTTPS regression
@@ -5463,10 +5481,8 @@ verifies that an alternate protected row with the old approval withholds
 plaintext. The owner workflow still needs to authenticate and retain the
 full rename intent including the exact replacement row, apply the
 ResourcesDB update, recover and advance the witness, and approve offline
-and HTTPS reads at the new selector. The legacy GCM encoder derives its
-key and IV from the row salt. The replacement selector needs an encoding
-that avoids reusing that IV under the same key. Guarded delete follows as
-a separate operation with retained revocation evidence.
+and HTTPS reads at the new selector. Guarded delete follows as a separate
+operation with retained revocation evidence.
 
 ## Verify a restored authority checkpoint (#147 phase 67)
 

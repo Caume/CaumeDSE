@@ -16,6 +16,94 @@ static int cmeRegText(const char *value, size_t maximum, int leaf)
     return(leaf && (value[0]=='.' || !strcmp(value,"ResourcesDB") || !strcmp(value,"RolesDB") || !strcmp(value,"LogsDB")));
 }
 
+static const char cmeRenameSelectorPrefix[]="cdsr1:";
+enum { cmeRenameSaltBytes=32, cmeRenameNonceBytes=12, cmeRenameHeaderBytes=44, cmeRenameTagBytes=16,
+    cmeRenameFrameMax=cmeRenameHeaderBytes+cmeRenameTagBytes+128 };
+
+static int cmeRenameSelectorCipher(unsigned char *frame, int length, const char *key,
+    const unsigned char binding[32], unsigned char *document, int seal)
+{
+    static const unsigned char domain[]="CDSE-FLOOR2-RENAME-SELECTOR-v1";
+    EVP_CIPHER_CTX *ctx=NULL;
+    unsigned char salt[sizeof(domain)+cmeRenameSaltBytes],derived[32],finalBlock[16];
+    unsigned char *tag=frame+cmeRenameHeaderBytes+length;
+    size_t keyLength=key ? strnlen(key,257) : 0;
+    int written,final,result=1;
+
+    if (!keyLength || keyLength>256 || !binding) return(1);
+    memcpy(salt,domain,sizeof(domain));
+    memcpy(salt+sizeof(domain),frame,cmeRenameSaltBytes);
+    ctx=EVP_CIPHER_CTX_new();
+    if (!ctx || !PKCS5_PBKDF2_HMAC(key,(int)keyLength,salt,sizeof(salt),100000,EVP_sha256(),sizeof(derived),derived) ||
+        !EVP_CipherInit_ex(ctx,EVP_aes_256_gcm(),NULL,NULL,NULL,seal) ||
+        !EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_SET_IVLEN,cmeRenameNonceBytes,NULL) ||
+        !EVP_CipherInit_ex(ctx,NULL,NULL,derived,frame+cmeRenameSaltBytes,seal) ||
+        !EVP_CipherUpdate(ctx,NULL,&written,domain,sizeof(domain)) ||
+        !EVP_CipherUpdate(ctx,NULL,&written,binding,32) ||
+        (!seal && !EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_SET_TAG,cmeRenameTagBytes,tag)) ||
+        !EVP_CipherUpdate(ctx,seal ? frame+cmeRenameHeaderBytes : document,&written,
+            seal ? document : frame+cmeRenameHeaderBytes,length) || written!=length ||
+        !EVP_CipherFinal_ex(ctx,finalBlock,&final) || final ||
+        (seal && !EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_GET_TAG,cmeRenameTagBytes,tag))) goto done;
+    result=0;
+done:
+    OPENSSL_cleanse(derived,sizeof(derived));
+    OPENSSL_cleanse(finalBlock,sizeof(finalBlock));
+    EVP_CIPHER_CTX_free(ctx);
+    return(result);
+}
+
+int cmeColumnRenameSelectorSeal(const char *document, const char *key, const unsigned char binding[32],
+    char selector[cmeColumnRenameSelectorMax+1])
+{
+    static const char hex[]="0123456789abcdef";
+    unsigned char frame[cmeRenameFrameMax],plain[128];
+    size_t i,length,offset=sizeof(cmeRenameSelectorPrefix)-1;
+    int result=1;
+
+    _Static_assert(cmeColumnRenameSelectorMax==sizeof(cmeRenameSelectorPrefix)-1+2*cmeRenameFrameMax,
+        "rename selector bound");
+    selector[0]=0;
+    if (cmeRegText(document,128,0) || RAND_bytes(frame,cmeRenameHeaderBytes)!=1) return(1);
+    length=strlen(document);
+    memcpy(plain,document,length);
+    if (!cmeRenameSelectorCipher(frame,(int)length,key,binding,plain,1))
+    {
+        memcpy(selector,cmeRenameSelectorPrefix,offset);
+        for (i=0;i<cmeRenameHeaderBytes+length+cmeRenameTagBytes;i++)
+        {
+            selector[offset++]=hex[frame[i]>>4];
+            selector[offset++]=hex[frame[i]&15];
+        }
+        selector[offset]=0;
+        result=0;
+    }
+    OPENSSL_cleanse(plain,sizeof(plain));
+    return(result);
+}
+
+int cmeColumnRenameSelectorOpen(const char *selector, const char *key, const unsigned char binding[32], char document[129])
+{
+    unsigned char frame[cmeRenameFrameMax],plain[129]={0};
+    size_t offset=sizeof(cmeRenameSelectorPrefix)-1,length;
+    int result=1;
+
+    document[0]=0;
+    if (!selector || strncmp(selector,cmeRenameSelectorPrefix,offset)) return(1);
+    length=strnlen(selector+offset,2*sizeof(frame)+1);
+    if (length%2 || length>2*sizeof(frame) || length<=2*(cmeRenameHeaderBytes+cmeRenameTagBytes) ||
+        cmeOfflineDecodeHex(selector+offset,frame,length/2)) return(1);
+    length=length/2-cmeRenameHeaderBytes-cmeRenameTagBytes;
+    if (!cmeRenameSelectorCipher(frame,(int)length,key,binding,plain,0) &&
+        !memchr(plain,0,length) && !cmeRegText((const char *)plain,128,0))
+    {
+        memcpy(document,plain,length+1);
+        result=0;
+    }
+    OPENSSL_cleanse(plain,sizeof(plain));
+    return(result);
+}
+
 int cmeContextColumnRegistrationDigest(const cmeContextColumnTransformApproval *transform,
     const cmeContextColumnRegistrationApproval *approval, unsigned char digest[32])
 {
@@ -133,12 +221,35 @@ done:
     sqlite3_finalize(stmt); return(result);
 }
 
+static int cmeRegDocumentColumns(sqlite3_stmt *stmt);
+static int cmeRegRenameRowDigest(sqlite3_stmt *row, sqlite3_int64 id, unsigned char digest[32]);
+
+static int cmeRegDecodeRenameSelector(sqlite3_stmt *stmt, const char *value, const char *key, char **plain)
+{
+    const char *stored=cmeRegSQLText(stmt,15);
+    unsigned char binding[32];
+    char document[129],*lookup=NULL;
+    int result=1;
+
+    if (!stored || strlen(stored)!=64 || cmeRegRenameRowDigest(stmt,0,binding) ||
+        cmeColumnRenameSelectorOpen(value,key,binding,document) ||
+        cmeGetProtectDBLookupValue("documentId",document,key,&lookup) || !lookup ||
+        strlen(lookup)!=64 || CRYPTO_memcmp(stored,lookup,64)) goto done;
+    *plain=strdup(document);
+    result=(*plain==NULL);
+done:
+    OPENSSL_cleanse(document,sizeof(document)); free(lookup);
+    return(result);
+}
+
 static int cmeRegDecode(sqlite3_stmt *stmt, int column, const char *key, const char *profile, char **plain)
 {
     const char *value=cmeRegSQLText(stmt,column),*saltText=cmeRegSQLText(stmt,3);
     char *salt=NULL,*tag=NULL;
     int written=0,result=1;
     *plain=NULL;
+    if (column==7 && value && !strncmp(value,cmeRenameSelectorPrefix,sizeof(cmeRenameSelectorPrefix)-1))
+        return(cmeRegDocumentColumns(stmt) || cmeRegDecodeRenameSelector(stmt,value,key,plain));
     if (!value || strlen(value)<=64 || !saltText || strlen(saltText)!=32 || strspn(saltText,"0123456789abcdefABCDEF")!=32 ||
         !(salt=strdup(saltText)) || cmeHMACByteString((const unsigned char *)value+64,(unsigned char **)&tag,strlen(value+64),
         &written,"sha256",&salt,key) || written!=64 || CRYPTO_memcmp(value,tag,64)) goto done;
@@ -611,18 +722,24 @@ int cmeColumnCatalogMatchScoped(const cmeColumnCatalogSnapshot *snapshot, const 
 static int cmeRegRenameRowDigest(sqlite3_stmt *row, sqlite3_int64 id, unsigned char digest[32])
 {
     static const unsigned char domain[]="CDSE-HKX-FLOOR2-RENAME-ROW-v1";
+    static const unsigned char selectorDomain[]="CDSE-FLOOR2-RENAME-IMMUTABLE-ROW-v1";
     EVP_MD_CTX *hash=EVP_MD_CTX_new();
     unsigned char integer[8];
     unsigned int written=0;
     int column,i,result=1;
 
     for (i=0;i<8;i++) integer[i]=(unsigned char)((uint64_t)id>>(56-8*i));
-    if (!hash || !EVP_DigestInit_ex(hash,EVP_sha256(),NULL) || !EVP_DigestUpdate(hash,domain,sizeof(domain)) ||
-        !EVP_DigestUpdate(hash,integer,sizeof(integer))) goto done;
+    if (!hash || !EVP_DigestInit_ex(hash,EVP_sha256(),NULL) ||
+        (id ? (!EVP_DigestUpdate(hash,domain,sizeof(domain)) || !EVP_DigestUpdate(hash,integer,sizeof(integer))) :
+            !EVP_DigestUpdate(hash,selectorDomain,sizeof(selectorDomain)))) goto done;
     for (column=1;column<18;column++)
     {
-        const char *value=cmeRegSQLText(row,column);
+        const char *value;
         uint32_t length;
+        /* The payload identity is portable between the reviewed snapshot
+           and active database. Exact row approvals pin the local ID separately. */
+        if (!id && (column==7 || column==15)) continue;
+        value=cmeRegSQLText(row,column);
         if (!value) goto done;
         length=(uint32_t)strlen(value);
         for (i=0;i<4;i++) integer[i]=(unsigned char)(length>>(24-8*i));
@@ -637,17 +754,17 @@ done:
 
 static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present,
-    const char *destination, unsigned char oldRow[32])
+    const char *destination, cmeColumnRenamePreflight *proof)
 {
     if (present) *present=0;
-    if (oldRow) memset(oldRow,0,32);
+    if (proof) memset(proof,0,sizeof(*proof));
     if (!snapshot || !active || !query || !query->profile || !present ||
         cmeRegText(snapshot->payload,NAME_MAX,1) || imageLength>cmeContextColumnMaxImageBytes) return(1);
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
     sqlite3 *db=NULL;
     unsigned char *copy=NULL;
-    unsigned char rowDigest[32];
+    cmeColumnRenamePreflight checked={0};
     char *plain[18]={0},*destinationLookup=NULL;
     unsigned int budget=20000;
     sqlite3_int64 matchingId=0;
@@ -665,9 +782,14 @@ static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const 
         cmeRegOpen(active->resources,active->length,active->digest,&db,&copy,&budget) ||
         cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
         cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup) ||
-        (destination && (!matchingId || cmeRegRenameRowDigest(approved.row,matchingId,rowDigest))) ||
+        (destination && (!matchingId || cmeRegRenameRowDigest(approved.row,matchingId,checked.oldRow) ||
+            cmeRegRenameRowDigest(approved.row,0,checked.selectorBinding))) ||
         sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
-    if (destination) memcpy(oldRow,rowDigest,32);
+    if (destination)
+    {
+        memcpy(checked.lookup,destinationLookup,sizeof(checked.lookup));
+        *proof=checked;
+    }
     *present=(matchingId!=0);
     result=0;
 done:
@@ -693,11 +815,11 @@ int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeC
 
 int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength,
-    const char *destination, unsigned char oldRow[32])
+    const char *destination, cmeColumnRenamePreflight *proof)
 {
     int present;
-    if (!destination || !oldRow) return(1);
-    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,destination,oldRow));
+    if (!destination || !proof) return(1);
+    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,destination,proof));
 }
 
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,

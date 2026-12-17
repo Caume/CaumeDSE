@@ -1627,8 +1627,8 @@ typedef struct
     const unsigned char *approvedDigest;
     cmeCopyOwnerV2RegistrationAction action;
     cmeColumnCatalogQuery query;
-    const char *newDocument,*renamePreflight;
-    const unsigned char *registryKey;
+    const char *newDocument,*renamePreflight,*renameSelector;
+    const unsigned char *registryKey,*approvedPreflight;
 } cmeCopyOwnerV2Registration;
 
 typedef struct
@@ -1660,13 +1660,58 @@ typedef struct
 
 static int cmeCopyOwnerCheckV2Catalog(void *context);
 
+static int cmeCopyOwnerRenameSelector(const cmeCopyOwnerV2Registration *registration,
+    const char *key, const cmeColumnRenamePreflight *proof, unsigned char digest[32])
+{
+    static const unsigned char domain[]="CDSE-FLOOR2-RENAME-SELECTOR-REVIEW-v1";
+    enum { prefix=sizeof(domain)+32+64 };
+    unsigned char bytes[prefix+cmeColumnRenameSelectorMax+32],tag[32];
+    char selector[cmeColumnRenameSelectorMax+1],document[129],*stored=NULL;
+    cmeOfflineArtifact output={.file=-1,.directory=-1};
+    size_t length=0,selectorLength;
+    unsigned int written;
+    int result=1;
+
+    memcpy(bytes,domain,sizeof(domain));
+    memcpy(bytes+sizeof(domain),registration->approvedPreflight,32);
+    memcpy(bytes+sizeof(domain)+32,proof->lookup,64);
+    if (cmeOfflineOpen(registration->renameSelector,0,&output)) goto done;
+    if (!cmeOfflineAbsent(&output))
+    {
+        if (cmeColumnRenameSelectorSeal(registration->newDocument,key,proof->selectorBinding,selector)) goto done;
+        selectorLength=strlen(selector);
+        memcpy(bytes+prefix,selector,selectorLength);
+        length=prefix+selectorLength+32;
+        if (!HMAC(EVP_sha256(),registration->registryKey,32,bytes,length-32,bytes+length-32,&written) ||
+            written!=32 || cmeOwnerSave(&output,registration->renameSelector,bytes,length)) goto done;
+    }
+    if (cmeOfflineReadPrivate(registration->renameSelector,sizeof(bytes),&stored,&length,cmeOfflineDurableBinaryFile) ||
+        length<=prefix+32 || CRYPTO_memcmp(stored,bytes,prefix) ||
+        !HMAC(EVP_sha256(),registration->registryKey,32,(unsigned char *)stored,length-32,tag,&written) ||
+        written!=32 || CRYPTO_memcmp(tag,stored+length-32,32)) goto done;
+    selectorLength=length-prefix-32;
+    if (memchr(stored+prefix,0,selectorLength)) goto done;
+    memcpy(selector,stored+prefix,selectorLength); selector[selectorLength]=0;
+    if (cmeColumnRenameSelectorOpen(selector,key,proof->selectorBinding,document) ||
+        strcmp(document,registration->newDocument)) goto done;
+    cmeOfflineClose(&output);
+    result=(!EVP_Digest(stored,length,digest,&written,EVP_sha256(),NULL) || written!=32 ||
+        cmeCopyOwnerOpenV2Evidence(registration->renameSelector,length,digest,&output) ||
+        fsync(output.directory) || cmeCopyOwnerCheckV2ImagePath(registration->renameSelector,&output));
+done:
+    OPENSSL_cleanse(document,sizeof(document));
+    free(stored); cmeOfflineClose(&output);
+    return(result);
+}
+
 static int cmeCopyOwnerRenamePreflight(cmeCopyOwnerV2CatalogGuard *guard, const cmeColumnCatalogQuery *query,
     const cmeContextWitnessAnchor *witness, const unsigned char previewDigest[32],
-    const unsigned char oldRow[32], const char *resource, FILE *output)
+    const cmeColumnRenamePreflight *proof, const char *resource, FILE *output)
 {
     static const unsigned char domain[]="CDSE-HKX-FLOOR2-RENAME-PREFLIGHT-v1";
     const cmeCopyOwnerV2Registration *registration=guard->registration;
     const cmeOfflineArtifact *active=&guard->resources[1];
+    cmeOfflineArtifact preflight={.file=-1,.directory=-1};
     const uint64_t identity[]={active->parent.st_dev,active->parent.st_ino,active->status.st_dev,active->status.st_ino};
     const char *text[]={query->organization,query->storage,query->document,registration->newDocument,
         query->profile,guard->request->destinationMap,resource};
@@ -1689,7 +1734,7 @@ static int cmeCopyOwnerRenamePreflight(cmeCopyOwnerV2CatalogGuard *guard, const 
     memcpy(end,previewDigest,32); end+=32;
     memcpy(end,liveDigest,32); end+=32;
     memcpy(end,active->digest,32); end+=32;
-    memcpy(end,oldRow,32); end+=32;
+    memcpy(end,proof->oldRow,32); end+=32;
     for (i=0;i<sizeof(identity)/sizeof(*identity);i++)
         for (j=0;j<8;j++) *end++=(unsigned char)(identity[i]>>(56-8*j));
     for (i=0;i<sizeof(text)/sizeof(*text);i++)
@@ -1701,15 +1746,36 @@ static int cmeCopyOwnerRenamePreflight(cmeCopyOwnerV2CatalogGuard *guard, const 
     if (!HMAC(EVP_sha256(),registration->registryKey,32,bytes,(size_t)(end-bytes),end,&written) || written!=32) return(1);
     result=cmeCopyOwnerCheckV2Catalog(guard);
     if (result) return(result);
-    if (cmeOfflineVerify(active) ||
-        cmeCopyOwnerSaveV2Evidence(registration->renamePreflight,bytes,(size_t)(end-bytes)+32,digest) ||
+    if (cmeOfflineVerify(active)) return(1);
+    if (registration->renameSelector)
+    {
+        unsigned char selectorDigest[32];
+        size_t length=(size_t)(end-bytes)+32;
+        if (!cmeCopyOwnerOutsideV2(guard->approval,registration->renameSelector) ||
+            !cmeOwnerOutside(parent,registration->renameSelector) ||
+            !strcmp(registration->renameSelector,registration->renamePreflight) ||
+            !EVP_Digest(bytes,length,digest,&written,EVP_sha256(),NULL) || written!=32 ||
+            CRYPTO_memcmp(digest,registration->approvedPreflight,32)) return(1);
+        result=cmeCopyOwnerOpenV2Evidence(registration->renamePreflight,length,digest,&preflight) ||
+            fsync(preflight.directory) || cmeCopyOwnerCheckV2ImagePath(registration->renamePreflight,&preflight) ||
+            cmeCopyOwnerRenameSelector(registration,query->key,proof,selectorDigest) ||
+            cmeCopyOwnerCheckV2ImagePath(registration->renamePreflight,&preflight) || cmeOfflineVerify(active);
+        cmeOfflineClose(&preflight);
+        if (result) return(result);
+        result=cmeCopyOwnerCheckV2Catalog(guard);
+        if (result) return(result);
+        fputs("state=rename-selector-prepared-v2\nrename-selector-digest=",output);
+        cmeOwnerWriteHex(output,selectorDigest,32); fputc('\n',output);
+        return(fflush(output) || ferror(output));
+    }
+    if (cmeCopyOwnerSaveV2Evidence(registration->renamePreflight,bytes,(size_t)(end-bytes)+32,digest) ||
         cmeOfflineVerify(active)) return(1);
     result=cmeCopyOwnerCheckV2Catalog(guard);
     if (result) return(result);
     fputs("state=rename-preflight-v2\nrename-preflight-digest=",output);
     cmeOwnerWriteHex(output,digest,32);
     fputs("\nold-row-digest=",output);
-    cmeOwnerWriteHex(output,oldRow,32); fputc('\n',output);
+    cmeOwnerWriteHex(output,proof->oldRow,32); fputc('\n',output);
     return(fflush(output) || ferror(output));
 }
 
@@ -1790,11 +1856,12 @@ static int cmeCopyOwnerRegisterV2(cmeCopyOwnerV2CatalogGuard *guard, const unsig
     query.key=key;
     if (registration->action==cmeCopyOwnerV2RegistrationRenamePreflight)
     {
+        cmeColumnRenamePreflight proof;
         result=cmeColumnCatalogRenamePreflight(&snapshots[0],&snapshots[1],&query,
-            (const unsigned char *)bytes,length,registration->newDocument,digest);
+            (const unsigned char *)bytes,length,registration->newDocument,&proof);
         if (result) goto done;
         guard->resources=evidence;
-        result=cmeCopyOwnerRenamePreflight(guard,&query,witness,previewDigest,digest,resource,output);
+        result=cmeCopyOwnerRenamePreflight(guard,&query,witness,previewDigest,&proof,resource,output);
         goto done;
     }
     result=cmeColumnCatalogPreview(&snapshots[0],&snapshots[1],&query,(const unsigned char *)bytes,length,&present);
@@ -2127,6 +2194,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     const char *catalogPreviewDigestText=NULL,*approvedCatalogText=NULL;
     const char *catalogWitnessText=NULL,*readRow=NULL;
     const char *registrationDigestText=NULL;
+    const char *renamePreflightDigestText=NULL;
     const char *revocationTokenText=NULL,*revokedCatalogText=NULL;
     cmeCopyOwnerV2ReadRequest read={0};
     cmeCopyOwnerV2Registration registration={0};
@@ -2138,6 +2206,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     unsigned char publicationDigest[32],requestDigest[32],*intent=NULL;
     unsigned char imageDigest[32],receiptDigest[32],intentDigest[32],catalogPreviewDigest[32];
     unsigned char registrationDigest[32],revocationToken[32];
+    unsigned char renamePreflightDigest[32];
     size_t length=0,i,intentLength=0;
     int result=1,state=0,prepare=0,advance=0,check=0,registered=0,export=0,destination=0;
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
@@ -2195,6 +2264,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "  Schema 7: --preview-v2-rename takes the registration preview arguments plus\n"
              "    --new-document-id DOCUMENT --rename-preflight FILE. Retain the signed preflight\n"
              "    and review its digest. The current registration and authority stay read-only.\n"
+             "    Add --rename-preflight-digest SHA256 --rename-selector-file FILE to prepare\n"
+             "    the protected replacement selector after approving the saved preflight.\n"
              "  Schema 7: --preview-v2-catalog-revocation | --revoke-v2-catalog\n"
              "    require the original catalog proofs and --catalog-witness-token TOKEN.\n"
              "    Revoke also requires --revocation-token HMAC_SHA256 and --approved-revoked-catalog TOKEN.\n"
@@ -2275,6 +2346,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         else if (!strcmp(argv[i],"--document-id")) option=&registration.query.document;
         else if (!strcmp(argv[i],"--new-document-id")) option=&registration.newDocument;
         else if (!strcmp(argv[i],"--rename-preflight")) option=&registration.renamePreflight;
+        else if (!strcmp(argv[i],"--rename-preflight-digest")) option=&renamePreflightDigestText;
+        else if (!strcmp(argv[i],"--rename-selector-file")) option=&registration.renameSelector;
         else if (!strcmp(argv[i],"--publication-digest")) option=&publicationDigestText;
         else if (!strcmp(argv[i],"--current-registry")) option=&currentRegistryText;
         else if (!strcmp(argv[i],"--current-catalog")) option=&currentCatalogText;
@@ -2336,7 +2409,14 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         registrationStep!=!!registration.query.storage || registrationStep!=!!registration.query.document ||
         (registration.action!=cmeCopyOwnerV2RegistrationPreview && !renamePreflight)!=!!registrationDigestText ||
         renamePreflight!=!!registration.newDocument || renamePreflight!=!!registration.renamePreflight ||
+        (!!registration.renameSelector!=!!renamePreflightDigestText) ||
+        (registration.renameSelector && !renamePreflight) ||
         completeRevocation!=!!revocationTokenText || completeRevocation!=!!revokedCatalogText) goto done;
+    if (renamePreflightDigestText)
+    {
+        if (cmeOfflineDecodeHex(renamePreflightDigestText,renamePreflightDigest,32)) goto done;
+        registration.approvedPreflight=renamePreflightDigest;
+    }
     if (completeRevocation)
     {
         if (cmeOfflineDecodeHex(revocationTokenText,revocationToken,32) ||
