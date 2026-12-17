@@ -387,7 +387,8 @@ done:
 }
 
 static int cmeRegActiveConflicts(sqlite3 *db, const cmeRegApproved *approved,
-    const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query, sqlite3_int64 *matchingId)
+    const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query, sqlite3_int64 *matchingId,
+    const char *destination, const char *destinationLookup)
 {
     sqlite3_stmt *stmt=NULL;
     char *plain[18]={0};
@@ -412,6 +413,14 @@ static int cmeRegActiveConflicts(sqlite3 *db, const cmeRegApproved *approved,
             *matchingId=sqlite3_column_int64(stmt,0);
             continue;
         }
+        if (destinationLookup)
+        {
+            const char *documentLookup=cmeRegSQLText(stmt,15),*storageLookup=cmeRegSQLText(stmt,16);
+            orgLookup=cmeRegSQLText(stmt,17);
+            if (documentLookup && !strcmp(documentLookup,destinationLookup) &&
+                storageLookup && !strcmp(storageLookup,approved->lookups[1]) &&
+                orgLookup && !strcmp(orgLookup,approved->lookups[2])) goto done;
+        }
         /* Detect matching legacy rows even when their lookup cells are absent. */
         orgLookup=cmeRegSQLText(stmt,17);
         if (cmeRegDecode(stmt,9,query->key,query->profile,&plain[9]))
@@ -424,7 +433,8 @@ static int cmeRegActiveConflicts(sqlite3 *db, const cmeRegApproved *approved,
         if (strcmp(plain[8],query->storage)) continue;
         if (cmeRegDecode(stmt,7,query->key,query->profile,&plain[7]) ||
             cmeRegDecode(stmt,5,query->key,query->profile,&plain[5]) ||
-            !strcmp(plain[7],query->document) || !strcmp(plain[5],snapshot->payload)) goto done;
+            !strcmp(plain[7],query->document) || (destination && !strcmp(plain[7],destination)) ||
+            !strcmp(plain[5],snapshot->payload)) goto done;
     }
     result=(step!=SQLITE_DONE);
 done:
@@ -563,7 +573,7 @@ static int cmeRegCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cm
     if (guard)
     {
         if (sqlite3_exec(active,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK || cmeRegWritableDocuments(active) ||
-            cmeRegActiveScope(active,query) || cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId) ||
+            cmeRegActiveScope(active,query) || cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL) ||
             sqlite3_step(approved.row)!=SQLITE_DONE || cmeRegActiveIdentity(query->path,guard) ||
             cmeOfflineVerifyParent(query->path,guard)) goto done;
         result=matchingId ? 0 : cmeColumnCatalogMissing;
@@ -597,33 +607,72 @@ int cmeColumnCatalogMatchScoped(const cmeColumnCatalogSnapshot *snapshot, const 
     return(cmeRegCatalogMatch(snapshot,query,active));
 }
 
-int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
-    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present)
+#if defined(HAVE_SQLITE3_DESERIALIZE)
+static int cmeRegRenameRowDigest(sqlite3_stmt *row, sqlite3_int64 id, unsigned char digest[32])
+{
+    static const unsigned char domain[]="CDSE-HKX-FLOOR2-RENAME-ROW-v1";
+    EVP_MD_CTX *hash=EVP_MD_CTX_new();
+    unsigned char integer[8];
+    unsigned int written=0;
+    int column,i,result=1;
+
+    for (i=0;i<8;i++) integer[i]=(unsigned char)((uint64_t)id>>(56-8*i));
+    if (!hash || !EVP_DigestInit_ex(hash,EVP_sha256(),NULL) || !EVP_DigestUpdate(hash,domain,sizeof(domain)) ||
+        !EVP_DigestUpdate(hash,integer,sizeof(integer))) goto done;
+    for (column=1;column<18;column++)
+    {
+        const char *value=cmeRegSQLText(row,column);
+        uint32_t length;
+        if (!value) goto done;
+        length=(uint32_t)strlen(value);
+        for (i=0;i<4;i++) integer[i]=(unsigned char)(length>>(24-8*i));
+        if (!EVP_DigestUpdate(hash,integer,4) || !EVP_DigestUpdate(hash,value,length)) goto done;
+    }
+    result=(!EVP_DigestFinal_ex(hash,digest,&written) || written!=32);
+done:
+    EVP_MD_CTX_free(hash);
+    return(result);
+}
+#endif
+
+static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present,
+    const char *destination, unsigned char oldRow[32])
 {
     if (present) *present=0;
+    if (oldRow) memset(oldRow,0,32);
     if (!snapshot || !active || !query || !query->profile || !present ||
         cmeRegText(snapshot->payload,NAME_MAX,1) || imageLength>cmeContextColumnMaxImageBytes) return(1);
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
     sqlite3 *db=NULL;
     unsigned char *copy=NULL;
-    char *plain[18]={0};
+    unsigned char rowDigest[32];
+    char *plain[18]={0},*destinationLookup=NULL;
     unsigned int budget=20000;
     sqlite3_int64 matchingId=0;
     int i,result=1;
 
     if (cmeRegApprovedOpen(snapshot,query,&approved)) goto done;
+    if (destination && (cmeRegText(destination,128,0) || !strcmp(destination,query->document) ||
+        cmeGetProtectDBLookupValue("documentId",destination,query->key,&destinationLookup) ||
+        !destinationLookup || strlen(destinationLookup)!=64 ||
+        !CRYPTO_memcmp(destinationLookup,approved.lookups[0],64))) goto done;
     for (i=1;i<15;i++)
         if (i!=3 && cmeRegDecode(approved.row,i,query->key,query->profile,&plain[i])) goto done;
     if (cmeRegLookup(approved.row,query->key,plain) ||
         cmeRegPayloadMAC(approved.row,image,imageLength,query->key,plain[10]) ||
         cmeRegOpen(active->resources,active->length,active->digest,&db,&copy,&budget) ||
         cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
-        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId) || sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
+        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup) ||
+        (destination && (!matchingId || cmeRegRenameRowDigest(approved.row,matchingId,rowDigest))) ||
+        sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
+    if (destination) memcpy(oldRow,rowDigest,32);
     *present=(matchingId!=0);
     result=0;
 done:
     cmeRegPlainFree(plain);
+    free(destinationLookup);
     sqlite3_close(db);
     if (copy) OPENSSL_cleanse(copy,active->length);
     sqlite3_free(copy);
@@ -631,8 +680,24 @@ done:
     return(result);
 #else
     (void)image;
+    (void)destination;
     return(3);
 #endif
+}
+
+int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present)
+{
+    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,present,NULL,NULL));
+}
+
+int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength,
+    const char *destination, unsigned char oldRow[32])
+{
+    int present;
+    if (!destination || !oldRow) return(1);
+    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,destination,oldRow));
 }
 
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
@@ -661,7 +726,7 @@ int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeCo
             NULL,NULL,NULL)!=SQLITE_OK || cmeRegActiveIdentity(query->path,guard) ||
         (expectedPresent && cmeOfflineVerify(guard)) ||
         cmeRegWritableDocuments(active) || cmeRegActiveScope(active,query) ||
-        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId) ||
+        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL) ||
         (expectedPresent && *expectedPresent!=(matchingId!=0))) goto done;
     if (action==cmeColumnCatalogUnregister)
     {

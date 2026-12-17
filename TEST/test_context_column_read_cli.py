@@ -36,7 +36,7 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
+                       '--preview-v2-rename', '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -1364,6 +1364,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((ready.returncode, ready.stdout, ready.stderr),
                          (0, f'state=live-read-prepared-v2\nlive-read-digest={live_digest}\n'.encode(), b''))
         self.assertEqual(active.read_bytes(), exact)
+        self.check_floor_two_rename_preflight(run_registration, catalog_options, live_digest, destination, active,
+                                             current_rows[-1], old_row, alternate, alternate_name, previous_token)
         with closing(sqlite3.connect(active)) as db, db:
             db.execute('UPDATE documents SET resourceInfo=? WHERE id=?', (old_row[4], current_rows[-1][0]))
         conflicting = active.read_bytes()
@@ -1414,6 +1416,88 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         active.write_bytes(exact)
         self.check_floor_two_rename_catalog(destination, active, catalog_options, token, target_password_file.read_bytes())
         return active, snapshot, live_digest, retire_current, alternate, alternate_name
+
+    def check_floor_two_rename_preflight(self, run_registration, options, live_digest, image, active, row,
+                                        sibling, alternate, alternate_name, previous_token):
+        intent = active.parent.parent / 'rename.preflight'
+        old_name = 'fixture-copy'
+        authority = self.authority_files()
+        image_before = image.stat().st_ino, image.read_bytes()
+        active_bytes = active.read_bytes()
+
+        def rename(name=alternate_name, **overrides):
+            flags = {'new-document-id': name, 'rename-preflight': intent} | overrides
+            return run_registration('--preview-v2-rename', **flags)
+
+        for denied, status in (
+            (rename(old_name), 1),
+            (rename(name='bad\tname'), 1),
+            (rename(witness=previous_token), 2),
+            (rename(**{'rename-preflight': active.parent / 'rename.preflight'}), 1),
+            (rename(**{'registration-preview-digest': '00' * 32}), 1),
+        ):
+            self.assertEqual((denied.returncode, denied.stdout), (status, b''), denied.stderr)
+        self.assertFalse(intent.exists())
+
+        intent.symlink_to(active)
+        refused = rename()
+        self.assertEqual((refused.returncode, refused.stdout), (1, b''), refused.stderr)
+        intent.unlink()
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = rename(output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        result = rename()
+        self.assertEqual((result.returncode, result.stderr), (0, b''))
+        record = intent.read_bytes()
+        saved = intent.stat().st_ino
+        self.assertEqual(intent.stat().st_mode & 0o777, 0o600)
+        body = (b'CDSE-HKX-FLOOR2-RENAME-ROW-v1\0' + row[0].to_bytes(8, 'big') +
+                b''.join(len(value.encode()).to_bytes(4, 'big') + value.encode() for value in row[1:]))
+        row_digest = hashlib.sha256(body).digest()
+        active_identity = (active.parent.stat().st_dev, active.parent.stat().st_ino,
+                           active.stat().st_dev, active.stat().st_ino)
+        resource = json.loads(self.map_read(name=options['destination_map']).stdout)['resource']
+        fields = (self.registration_org, self.registration_storage, old_name, alternate_name, self.metadata_profile,
+                  options['destination_map'], resource)
+        body = (b'CDSE-HKX-FLOOR2-RENAME-PREFLIGHT-v1\0' +
+                bytes.fromhex(options['catalog_preview_digest'] + live_digest) + hashlib.sha256(active_bytes).digest() +
+                row_digest + b''.join(num.to_bytes(8, 'big') for num in active_identity) +
+                b''.join(field.encode() + b'\0' for field in fields))
+        self.assertEqual(record, body + hmac.digest(b'k' * 32, body, 'sha256'))
+        self.assertEqual(result.stdout.decode(), 'state=rename-preflight-v2\n'
+                         f'rename-preflight-digest={hashlib.sha256(record).hexdigest()}\n'
+                         f'old-row-digest={row_digest.hex()}\n')
+
+        def refused_without_write(result):
+            self.assertEqual((result.returncode, result.stdout), (1, b''), result.stderr)
+            self.assertEqual((intent.stat().st_ino, intent.read_bytes()), (saved, record))
+
+        refused_without_write(rename('different-vacant-name'))
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('PRAGMA user_version=41')
+        refused_without_write(rename())
+        active.write_bytes(active_bytes)
+        with closing(sqlite3.connect(alternate)) as db:
+            occupied = db.execute('SELECT documentIdLookup FROM documents WHERE id=2').fetchone()[0]
+        insert = 'INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')'
+        rejected_path = intent.with_suffix('.rejected')
+        for name, conflicting in ((alternate_name, (row[0] + 1, *row[1:])),
+                                  (alternate_name, (row[0] + 1, *sibling[1:15], occupied, *row[16:])),
+                                  ('fixture-document', (row[0] + 1, *sibling[1:15], None, *sibling[16:]))):
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute(insert, conflicting)
+            refused_without_write(rename(name, **{'rename-preflight': rejected_path}))
+            self.assertFalse(rejected_path.exists())
+            active.write_bytes(active_bytes)
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('DELETE FROM documents WHERE id=?', (row[0],))
+        refused_without_write(rename(**{'rename-preflight': rejected_path}))
+        self.assertFalse(rejected_path.exists())
+        active.write_bytes(active_bytes)
+        self.assertEqual(rename().stdout, result.stdout)
+        self.assertEqual((image.stat().st_ino, image.read_bytes(), active.read_bytes(), self.authority_files()),
+                         (*image_before, active_bytes, authority))
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

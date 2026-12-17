@@ -5437,14 +5437,36 @@ successor. Recovery at that successor checks the retained approval and
 accepts the original witness state or its exact acknowledged successor.
 Catalog readers from earlier versions reject the v6 tag.
 
+In 2.88.0, run `caumedse-admin context-copy-plan --preview-v2-rename` with
+the same offline confirmations, catalog proofs, retained witness pin and
+registration inputs as `--preview-v2-registration`. Add
+`--new-document-id DOCUMENT` and `--rename-preflight FILE`. Use an absolute
+path in a private owner directory outside the active ResourcesDB, source
+export and authority directories. Keep the engine and competing writers
+stopped. Review and independently retain the reported preflight digest.
+
+The command verifies the immutable registration and payload MAC, matches
+the active predecessor exactly, and checks for duplicate selectors and
+payload registrations, including rows without lookups. The signed evidence
+commits to the original catalog preview, witness, map and resource lookup,
+image and registration proof, active ResourcesDB inode and digest, exact
+predecessor row including its local ID, and requested new selector.
+The command syncs the file and its directory before reporting success.
+An exact repeat accepts the existing file. Changed evidence or an occupied
+path with different bytes fails closed. ResourcesDB, the catalog, and the
+witness retain their original state.
+
 The current CLI and HTTPS approvals still require their original
 registration. The CLI regression verifies that a conflicting registration
 blocks preview and apply under an alternate name. The HTTPS regression
 verifies that an alternate protected row with the old approval withholds
 plaintext. The owner workflow still needs to authenticate and retain the
-full rename intent, apply the ResourcesDB update, recover and advance the
-witness, and approve offline and HTTPS reads at the new selector. Guarded
-delete follows as a separate operation with retained revocation evidence.
+full rename intent including the exact replacement row, apply the
+ResourcesDB update, recover and advance the witness, and approve offline
+and HTTPS reads at the new selector. The legacy GCM encoder derives its
+key and IV from the row salt. The replacement selector needs an encoding
+that avoids reusing that IV under the same key. Guarded delete follows as
+a separate operation with retained revocation evidence.
 
 ## Verify a restored authority checkpoint (#147 phase 67)
 
