@@ -584,6 +584,31 @@ static void cmeFixtureCatalogPrint(const cmeContextMapAnchor *anchor)
     cmeFixturePrint(bytes,8); cmeFixturePrint(anchor->digest,32);
 }
 
+static int cmeFixtureRenameCatalog(cmeContextManager *manager, int argc, char **argv)
+{
+    cmeContextAnchor registry={0};
+    cmeContextMapAnchor catalog={0},token={0},approved={0},published,empty={0};
+    cmeContextWitnessAnchor retained={0};
+    cmeContextWitness *witness=NULL;
+    cmeContextRenameEvidence evidence;
+    unsigned char key[32];
+    int result=1;
+
+    if (argc!=14 || cmeFixtureRegistryToken(argv[5],&registry) || cmeFixtureCatalogToken(argv[6],&catalog) ||
+        cmeFixtureCatalogToken(argv[8],&token) || cmeFixtureDecode(argv[10],evidence.intent,32) ||
+        cmeFixtureDecode(argv[11],evidence.oldRow,32) || cmeFixtureDecode(argv[12],evidence.newRow,32) ||
+        (strcmp(argv[13],"-") && cmeFixtureCatalogToken(argv[13],&approved))) return(1);
+    retained.revision=token.revision; memcpy(retained.digest,token.digest,32); memset(key,'w',32);
+    if (cmeContextWitnessOpenReadOnly(argv[7],key,registry.deployment,registry.organization,&witness)) return(1);
+    memset(&published,0xff,sizeof(published));
+    result=cmeContextManagerRenameCatalog(manager,witness,&retained,argv[9],&registry,&catalog,&evidence,
+        strcmp(argv[13],"-") ? &approved : NULL,&published);
+    if (result && memcmp(&published,&empty,sizeof(empty))) result=3;
+    if (!result) { cmeFixtureCatalogPrint(&published); putchar('\n'); }
+    cmeContextWitnessClose(&witness);
+    return(result);
+}
+
 static int cmeFixtureAdmission(cmeContextManager *manager, int argc, char **argv)
 {
     cmeContextAnchor registry={0},original={0};
@@ -683,6 +708,7 @@ int main(int argc, char **argv)
     if (cmeFixtureDecode(argv[3],next.deployment,16) || cmeFixtureDecode(argv[4],next.organization,16)) return(2);
     if (cmeContextManagerOpen(argv[1],!strcmp(argv[2],"init"),key,next.deployment,next.organization,&manager)) goto done;
     if (!strcmp(argv[2],"init") && argc==5) { result=0; goto done; }
+    if (!strcmp(argv[2],"rename-catalog")) { result=cmeFixtureRenameCatalog(manager,argc,argv); goto done; }
     if (!strcmp(argv[2],"admission-map-read")) { result=cmeFixtureMaps(manager,argc,argv); goto done; }
     if (!strncmp(argv[2],"admission-",10)) { result=cmeFixtureAdmission(manager,argc,argv); goto done; }
     if (!strncmp(argv[2],"copy-install-",13)) { result=cmeFixtureCopyInstall(manager,argc,argv); goto done; }

@@ -1155,6 +1155,59 @@ done:
     sqlite3_finalize(stmt); return(result);
 }
 
+static int cmeRenameCatalogEnabled(cmeContextManager *manager, int *enabled)
+{
+    sqlite3_stmt *stmt=NULL;
+    int step,result=1;
+    *enabled=0;
+    if (sqlite3_prepare_v2(manager->db,"SELECT type FROM sqlite_master WHERE name='context_document_renames'",
+        -1,&stmt,NULL)!=SQLITE_OK) goto done;
+    step=sqlite3_step(stmt);
+    if (step==SQLITE_DONE) result=0;
+    else if (step==SQLITE_ROW && sqlite3_column_text(stmt,0) &&
+        !strcmp((const char *)sqlite3_column_text(stmt,0),"table") && sqlite3_step(stmt)==SQLITE_DONE)
+    {
+        *enabled=1;
+        result=0;
+    }
+done:
+    sqlite3_finalize(stmt);
+    return(result);
+}
+
+static int cmeRenameCatalogEncode(cmeContextManager *manager, uint64_t revision, cmeMapEncoding *encoding)
+{
+    sqlite3_stmt *stmt=NULL;
+    sqlite3_int64 count;
+    uint64_t previous=1;
+    int step,result=1;
+
+    if (sqlite3_prepare_v2(manager->db,"SELECT count(*) FROM context_document_renames",-1,&stmt,NULL)!=SQLITE_OK ||
+        sqlite3_step(stmt)!=SQLITE_ROW || (count=sqlite3_column_int64(stmt,0))<1 ||
+        count>cmeContextRegistryMaxEntries || cmeMapNumber(encoding,(uint64_t)count,4)) goto done;
+    sqlite3_finalize(stmt); stmt=NULL;
+    if (sqlite3_prepare_v2(manager->db,"SELECT revision,approval FROM context_document_renames ORDER BY revision",
+        -1,&stmt,NULL)!=SQLITE_OK) goto done;
+    while ((step=sqlite3_step(stmt))==SQLITE_ROW)
+    {
+        const unsigned char *key,*approval;
+        uint64_t recorded=0;
+        size_t i;
+
+        if (--count<0 || sqlite3_column_type(stmt,0)!=SQLITE_BLOB || sqlite3_column_bytes(stmt,0)!=8 ||
+            sqlite3_column_type(stmt,1)!=SQLITE_BLOB || sqlite3_column_bytes(stmt,1)!=32 ||
+            !(key=sqlite3_column_blob(stmt,0)) || !(approval=sqlite3_column_blob(stmt,1))) goto done;
+        for (i=0;i<8;i++) recorded=(recorded<<8)|key[i];
+        if (recorded<=previous || recorded>revision || cmeMapAppend(encoding,key,8) ||
+            cmeMapAppend(encoding,approval,32)) goto done;
+        previous=recorded;
+    }
+    if (step==SQLITE_DONE && !count) result=0;
+done:
+    sqlite3_finalize(stmt);
+    return(result);
+}
+
 static int cmeMapSign(cmeContextManager *manager, uint64_t revision,
                        cmeContextMapAnchor *anchor, unsigned char tag[32])
 {
@@ -1163,19 +1216,25 @@ static int cmeMapSign(cmeContextManager *manager, uint64_t revision,
     static const unsigned char pairDomain[]="CDSE-HKX-MAP-v3";
     static const unsigned char copyDomain[]="CDSE-HKX-MAP-v4";
     static const unsigned char witnessDomain[]="CDSE-HKX-MAP-v5";
+    static const unsigned char renameDomain[]="CDSE-HKX-MAP-v6";
+    const unsigned char *catalogDomain;
     cmeMapEncoding encoding={0};
     sqlite3_stmt *maps=NULL,*slots=NULL;
     sqlite3_int64 names,total,seen=0;
     unsigned int written;
-    int result=1,step,slotStep,extended,paired,copies,witness;
+    int result=1,step,slotStep,extended,paired,copies,witness,renames;
     encoding.bytes=malloc(cmeContextRegistryMaxBytes);
     if (!encoding.bytes || !revision || cmeShuffleVersion(manager,&extended) || cmePairVersion(manager,&paired) ||
-        cmeCopyVersion(manager,&copies) || cmeWitnessVersion(manager,&witness) || (witness && !copies) || (paired && !extended) || (copies && !paired) || sqlite3_prepare_v2(manager->db,
+        cmeCopyVersion(manager,&copies) || cmeWitnessVersion(manager,&witness) ||
+        cmeRenameCatalogEnabled(manager,&renames) || (renames && !witness) ||
+        (witness && !copies) || (paired && !extended) || (copies && !paired) || sqlite3_prepare_v2(manager->db,
         "SELECT (SELECT count(*) FROM context_maps),(SELECT count(*) FROM context_map_slots)",
         -1,&maps,NULL)!=SQLITE_OK || sqlite3_step(maps)!=SQLITE_ROW) goto done;
     names=sqlite3_column_int64(maps,0); total=sqlite3_column_int64(maps,1);
+    catalogDomain=renames ? renameDomain : (witness ? witnessDomain : (copies ? copyDomain :
+        (paired ? pairDomain : (extended ? extendedDomain : domain))));
     if (names<0 || names>cmeContextRegistryMaxEntries || total<0 || total>cmeContextRegistryMaxEntries ||
-        cmeMapAppend(&encoding,witness ? witnessDomain : (copies ? copyDomain : (paired ? pairDomain : (extended ? extendedDomain : domain))),sizeof(domain)) || cmeMapAppend(&encoding,manager->deployment,16) ||
+        cmeMapAppend(&encoding,catalogDomain,sizeof(domain)) || cmeMapAppend(&encoding,manager->deployment,16) ||
         cmeMapAppend(&encoding,manager->organization,16) || cmeMapNumber(&encoding,revision,8) ||
         cmeMapNumber(&encoding,(uint64_t)names,4)) goto done;
     sqlite3_finalize(maps); maps=NULL;
@@ -1209,6 +1268,7 @@ static int cmeMapSign(cmeContextManager *manager, uint64_t revision,
         (paired && cmePairEncode(manager,&encoding)) ||
         (copies && cmeCopyJobsEncode(manager,revision,&encoding)) ||
         (witness && cmeWitnessPolicyEncode(manager,&encoding)) ||
+        (renames && cmeRenameCatalogEncode(manager,revision,&encoding)) ||
         !HMAC(EVP_sha256(),manager->key,32,encoding.bytes,encoding.length,tag,&written) || written!=32 ||
         !EVP_Digest(encoding.bytes,encoding.length,anchor->digest,&written,EVP_sha256(),NULL) || written!=32) goto done;
     anchor->revision=revision; result=0;
@@ -2303,6 +2363,129 @@ int cmeContextManagerCopyV2RevocationToken(cmeContextManager *manager, const uns
         cmeMapNumber(&encoded,acknowledged->revision,8) || cmeMapAppend(&encoded,acknowledged->digest,32) ||
         cmeMapNumber(&encoded,next->revision,8) || cmeMapAppend(&encoded,next->digest,32) ||
         !HMAC(EVP_sha256(),manager->key,32,bytes,encoded.length,token,&written) || written!=32);
+}
+
+static int cmeRenameApprovalDigest(const cmeContextWitnessAnchor *retained, const char *name,
+    const cmeContextAnchor *registry, const cmeContextMapAnchor *catalog, const cmeContextRenameEvidence *evidence,
+    unsigned char digest[32])
+{
+    static const unsigned char domain[]="CDSE-HKX-FLOOR2-RENAME-APPROVAL-v1";
+    unsigned char bytes[sizeof(domain)+CME_ANCHOR_BYTES+40+40+129+96],packed[CME_ANCHOR_BYTES];
+    cmeMapEncoding encoding={bytes,0};
+    unsigned int written=0;
+
+    return(cmeManagerAnchorPack(registry,packed) || cmeMapAppend(&encoding,domain,sizeof(domain)) ||
+        cmeMapAppend(&encoding,packed,sizeof(packed)) || cmeMapNumber(&encoding,catalog->revision,8) ||
+        cmeMapAppend(&encoding,catalog->digest,32) || cmeMapNumber(&encoding,retained->revision,8) ||
+        cmeMapAppend(&encoding,retained->digest,32) || cmeCopyText(&encoding,name) ||
+        cmeMapAppend(&encoding,evidence->intent,32) || cmeMapAppend(&encoding,evidence->oldRow,32) ||
+        cmeMapAppend(&encoding,evidence->newRow,32) ||
+        !EVP_Digest(bytes,encoding.length,digest,&written,EVP_sha256(),NULL) || written!=32);
+}
+
+static int cmeRenameCatalogRecord(cmeContextManager *manager, uint64_t revision,
+    const unsigned char digest[32], int insert)
+{
+    sqlite3_stmt *stmt=NULL;
+    unsigned char key[8];
+    size_t i;
+    int result=1;
+
+    for (i=0;i<sizeof(key);i++) key[i]=(unsigned char)(revision>>(56-8*i));
+    if (sqlite3_prepare_v2(manager->db,insert ? "INSERT INTO context_document_renames VALUES(?1,?2)" :
+        "SELECT 1 FROM context_document_renames WHERE revision=?1 AND approval=?2",-1,&stmt,NULL)!=SQLITE_OK ||
+        sqlite3_bind_blob(stmt,1,key,sizeof(key),SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_blob(stmt,2,digest,32,SQLITE_STATIC)!=SQLITE_OK) goto done;
+    if (insert)
+    {
+        if (sqlite3_step(stmt)==SQLITE_DONE && sqlite3_changes(manager->db)==1) result=0;
+    }
+    else
+    {
+        int step=sqlite3_step(stmt);
+        if (step==SQLITE_DONE) result=2;
+        else if (step==SQLITE_ROW && sqlite3_step(stmt)==SQLITE_DONE) result=0;
+    }
+done:
+    sqlite3_finalize(stmt);
+    return(result);
+}
+
+int cmeContextManagerRenameCatalog(cmeContextManager *manager, cmeContextWitness *witness,
+    const cmeContextWitnessAnchor *retained, const char *name, const cmeContextAnchor *registry,
+    const cmeContextMapAnchor *catalog, const cmeContextRenameEvidence *evidence,
+    const cmeContextMapAnchor *approved, cmeContextMapAnchor *published)
+{
+    cmeManagerState state={0};
+    cmeContextMapAnchor current={0},next={0};
+    cmeContextWitnessAnchor observed={0};
+    cmeContextWitnessRecovery recovery=cmeWitnessRecoveryInvalid;
+    sqlite3_stmt *stmt=NULL;
+    unsigned char digest[32],tag[32];
+    int result=1,retry,pending,witnessed,renames;
+
+    if (published) memset(published,0,sizeof(*published));
+    if (!published || !manager || !witness || !retained || !retained->revision || retained->revision==UINT64_MAX ||
+        !registry || registry->minimumFormat!=2 || !catalog || !catalog->revision || catalog->revision==UINT64_MAX ||
+        !evidence || !CRYPTO_memcmp(evidence->oldRow,evidence->newRow,32) || cmeManagerName(name,1) ||
+        (approved && approved->revision!=catalog->revision+1) ||
+        cmeRenameApprovalDigest(retained,name,registry,catalog,evidence,digest)) return(1);
+
+    pthread_mutex_lock(&manager->mutex);
+    if (cmeManagerPrivate(manager) || sqlite3_exec(manager->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK ||
+        cmeManagerLoad(manager,&state)) goto done;
+    result=cmeManagerCurrentMatch(&state,registry); if (result) goto done;
+    result=1;
+    if (cmeMapLoad(manager,&current) || cmeWitnessVersion(manager,&witnessed) || !witnessed ||
+        cmeRenameCatalogEnabled(manager,&renames)) goto done;
+    retry=cmeMapMatch(&current,catalog)!=0;
+    if (retry && (!approved || cmeMapMatch(&current,approved))) { result=2; goto done; }
+
+    if (cmeShufflePending(manager,name,&pending) || pending ||
+        sqlite3_prepare_v2(manager->db,"SELECT 1 FROM context_maps WHERE name=?1 AND role=4 AND active=1",
+            -1,&stmt,NULL)!=SQLITE_OK || sqlite3_bind_text(stmt,1,name,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_step(stmt)!=SQLITE_ROW || sqlite3_step(stmt)!=SQLITE_DONE) goto done;
+    sqlite3_finalize(stmt); stmt=NULL;
+
+    result=cmeContextWitnessReconcile(witness,retained,registry,catalog,&recovery,&observed);
+    if (retry && result==2)
+    {
+        result=cmeContextWitnessReconcile(witness,retained,registry,approved,&recovery,&observed);
+        if (!result && recovery!=cmeWitnessRecoveryAlreadyAdvanced) result=2;
+    }
+    else if (!result && recovery!=cmeWitnessRecoveryCurrent) result=2;
+    if (result) goto done;
+    if (retry)
+    {
+        result=renames ? cmeRenameCatalogRecord(manager,current.revision,digest,0) : 2;
+        if (!result) *published=current;
+        goto done;
+    }
+
+    result=1;
+    cmeManagerCheckpoint("after-begin");
+    if ((!renames && sqlite3_exec(manager->db,"CREATE TABLE context_document_renames("
+            "revision BLOB PRIMARY KEY NOT NULL CHECK(length(revision)=8),"
+            "approval BLOB NOT NULL CHECK(length(approval)=32))",NULL,NULL,NULL)!=SQLITE_OK) ||
+        cmeRenameCatalogRecord(manager,current.revision+1,digest,1) ||
+        cmeMapSign(manager,current.revision+1,&next,tag)) goto done;
+    if (approved)
+    {
+        result=cmeMapMatch(&next,approved); if (result) goto done;
+        result=1;
+        if (cmeMapHead(manager,&next,tag)) goto done;
+        cmeManagerCheckpoint("after-write");
+        if (sqlite3_exec(manager->db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) goto done;
+        cmeManagerCheckpoint("after-commit");
+    }
+    *published=next; result=0;
+done:
+    sqlite3_finalize(stmt);
+    if (!sqlite3_get_autocommit(manager->db) && sqlite3_exec(manager->db,"ROLLBACK",NULL,NULL,NULL)!=SQLITE_OK)
+    { memset(published,0,sizeof(*published)); result=1; }
+    cmeManagerStateFree(&state);
+    pthread_mutex_unlock(&manager->mutex);
+    return(result);
 }
 
 int cmeContextManagerCopyV2CatalogStep(cmeContextManager *manager, cmeContextWitness *witness,
