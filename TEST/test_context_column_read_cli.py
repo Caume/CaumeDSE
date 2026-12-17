@@ -969,6 +969,99 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(registry_file.read_bytes(), durable)
         self.check_floor_two_map_revocation(approval, destination, current_token, new_token, options, step, read)
 
+    def check_floor_two_rename_catalog(self, destination, active, options, retained, password):
+        authority = self.root / 'rename-authority'
+        witness = self.root / 'rename-witness'
+        for target, source in ((authority, self.authority), (witness, self.witness)):
+            target.mkdir(mode=0o700)
+            for path in source.iterdir():
+                self.private(str((target / path.name).relative_to(self.root)), path.read_bytes())
+        registry = self.current()
+        catalog, name = options['approved_catalog'], options['destination_map']
+        authority_file = authority / 'registry.sqlite'
+        witness_file = witness / 'witness.sqlite'
+        approval_inputs = {'intent': '17' * 32, 'old_row': '28' * 32, 'new_row': '39' * 32}
+        unchanged = (witness_file, destination, active)
+        before = authority_file.read_bytes(), tuple((p.stat().st_ino, p.read_bytes()) for p in unchanged)
+
+        def rename(next_catalog='-', *, previous=catalog, token=retained, map_name=name, crash=None, **overrides):
+            evidence = approval_inputs | overrides
+            return self.command('rename-catalog', registry, previous, witness, token, map_name,
+                                *evidence.values(), next_catalog, directory=authority,
+                                env={'CDSE_CONTEXT_MANAGER_CRASH': crash} if crash else None)
+
+        preview = rename()
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        successor = preview.stdout.decode().strip()
+        self.assertEqual(int(successor[:16], 16), int(catalog[:16], 16) + 1)
+        self.assertEqual(rename().stdout, preview.stdout)
+        for field in approval_inputs:
+            changed = {field: '40' * 32}
+            self.assertNotEqual(rename(**changed).stdout, preview.stdout)
+            refused = rename(successor, **changed)
+            self.assertEqual((refused.returncode, refused.stdout), (2, b''))
+        for refused, status in ((rename(new_row=approval_inputs['old_row']), 1),
+                                (rename(map_name='missing'), 1),
+                                (rename(token=retained[:16] + '00' * 32), 2),
+                                (rename(successor, crash='after-write'), 86)):
+            self.assertEqual((refused.returncode, refused.stdout), (status, b''), refused.stderr)
+        self.assertEqual(authority_file.read_bytes(), before[0])
+        committed = rename(successor, crash='after-commit')
+        self.assertEqual((committed.returncode, committed.stdout), (86, b''), committed.stderr)
+        self.assertEqual(self.command('map-anchor', directory=authority).stdout, preview.stdout)
+        for map_name in (name, self.destination):
+            old_map = self.command('map-read', map_name, registry, catalog)
+            new_map = self.command('map-read', map_name, registry, successor, directory=authority)
+            self.assertEqual((new_map.returncode, new_map.stdout), (0, old_map.stdout))
+        self.assertEqual(self.command('witness-check', registry, successor, directory=witness).returncode, 2)
+        codec = self.codec_args(token=retained, password=password)
+        codec[1], codec[5:10] = str(authority), [registry, successor, str(witness), retained, name]
+        ordinal = next(i + 1 for i, slot in enumerate(self.ordered) if slot[1:] == ['data', 1, 'value'])
+        with closing(sqlite3.connect(destination.as_uri() + '?mode=ro', uri=True)) as db:
+            salt, frame = db.execute('SELECT salt,frame FROM cdse_column_v2_cells WHERE ordinal=?', (ordinal,)).fetchone()
+        codec[-2:] = [salt.hex(), frame.hex()]
+        blocked = self.invoke(codec)
+        self.assertEqual((blocked.returncode, blocked.stdout), (2, b''), blocked.stderr)
+        self.assertEqual(tuple((p.stat().st_ino, p.read_bytes()) for p in unchanged), before[1])
+
+        durable = authority_file.read_bytes()
+        for field in approval_inputs:
+            result = rename(successor, **{field: '40' * 32})
+            self.assertEqual((result.returncode, result.stdout), (2, b''))
+        retried = rename(successor)
+        self.assertEqual((retried.returncode, retried.stdout), (0, preview.stdout))
+        self.assertEqual(authority_file.read_bytes(), durable)
+        with closing(sqlite3.connect(authority_file)) as db, db:
+            revision, digest = db.execute('SELECT revision,approval FROM context_document_renames').fetchone()
+            parts = (b'CDSE-HKX-FLOOR2-RENAME-APPROVAL-v1\0', bytes.fromhex(registry),
+                     bytes.fromhex(catalog), bytes.fromhex(retained), bytes([len(name)]), name.encode(),
+                     *(bytes.fromhex(value) for value in approval_inputs.values()))
+            self.assertEqual((revision, digest), (bytes.fromhex(successor[:16]), hashlib.sha256(b''.join(parts)).digest()))
+
+        acknowledged = self.command('witness-advance', registry, successor, retained, directory=witness)
+        self.assertEqual(acknowledged.returncode, 0, acknowledged.stderr)
+        new_token = acknowledged.stdout.decode().strip()
+        codec[8] = new_token
+        opened = self.invoke(codec)
+        self.assertEqual((opened.returncode, opened.stdout), (0, b'fixture-alpha'.hex().encode() + b'\n'), opened.stderr)
+        retried = rename(successor)
+        self.assertEqual((retried.returncode, retried.stdout), (0, preview.stdout))
+        self.assertEqual(authority_file.read_bytes(), durable)
+
+        # A later catalog successor retains the earlier approval. Any retained
+        # record alteration invalidates even a read of unrelated map metadata.
+        later = rename(previous=successor, token=new_token, old_row=approval_inputs['new_row'], new_row='51' * 32)
+        self.assertEqual(later.returncode, 0, later.stderr)
+        later_anchor = later.stdout.decode().strip()
+        result = rename(later_anchor, previous=successor, token=new_token,
+                        old_row=approval_inputs['new_row'], new_row='51' * 32)
+        self.assertEqual((result.returncode, result.stdout), (0, later.stdout))
+        with closing(sqlite3.connect(authority_file)) as db, db:
+            self.assertEqual(db.execute('SELECT count(*) FROM context_document_renames').fetchone(), (2,))
+            db.execute('UPDATE context_document_renames SET approval=zeroblob(32) WHERE revision=?', (revision,))
+        refused = self.command('map-anchor', directory=authority)
+        self.assertEqual((refused.returncode, refused.stdout), (1, b''))
+
     def check_floor_two_map_revocation(self, approval, destination, previous_token, token, options, step, read):
         catalog, name = options['approved_catalog'], options['destination_map']
         registry, witness = self.authority / 'registry.sqlite', self.witness / 'witness.sqlite'
@@ -1319,6 +1412,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(active.read_bytes(), absent)
         self.assertEqual(snapshot.read_bytes(), snapshot_bytes)
         active.write_bytes(exact)
+        self.check_floor_two_rename_catalog(destination, active, catalog_options, token, target_password_file.read_bytes())
         return active, snapshot, live_digest, retire_current, alternate, alternate_name
 
     def test_supplied_pins_and_original_envelope_are_required(self):

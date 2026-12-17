@@ -5425,15 +5425,26 @@ and witness without rewriting the row. Test each interruption boundary,
 authorization for the new name, occupied-name and stale-preview rejection,
 unchanged image and identities, and rejection of a restored old registration.
 
-The existing commands still enforce the current registration and read
-approval. The CLI regression constructs an authenticated alternate snapshot
-for the same image, then verifies that an existing registration blocks
-preview and apply under the alternate name. The HTTPS regression substitutes
-that protected row in an isolated active catalog. The original route fails
-on the same-payload conflict, and the alternate route with the old approval
-withholds plaintext. Guarded rename apply, recovery, and serving require
-implementation of the authenticated catalog transition above. Guarded delete
-follows as a separate operation with retained revocation evidence.
+The internal manager implements the catalog step in 2.87.0. The caller
+supplies the current floor-2 registry, catalog and retained witness pins,
+the active ColumnFile map name, and SHA-256 digests of the reviewed intent
+and the exact old and new rows. The first transition creates a v6 catalog.
+Its HMAC covers the v5 fields and a bounded history of approvals in revision
+order. Each approval binds the original pins, map name and all three
+digests. The update preserves the registry, map entries and slots.
+Preview rolls back its transaction. Commit requires the exact approved
+successor. Recovery at that successor checks the retained approval and
+accepts the original witness state or its exact acknowledged successor.
+Catalog readers from earlier versions reject the v6 tag.
+
+The current CLI and HTTPS approvals still require their original
+registration. The CLI regression verifies that a conflicting registration
+blocks preview and apply under an alternate name. The HTTPS regression
+verifies that an alternate protected row with the old approval withholds
+plaintext. The owner workflow still needs to authenticate and retain the
+full rename intent, apply the ResourcesDB update, recover and advance the
+witness, and approve offline and HTTPS reads at the new selector. Guarded
+delete follows as a separate operation with retained revocation evidence.
 
 ## Verify a restored authority checkpoint (#147 phase 67)
 

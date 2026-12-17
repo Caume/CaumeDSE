@@ -340,6 +340,25 @@ int cmeContextManagerCopyV2CatalogMatch(cmeContextManager *manager, const unsign
    preview and witness are current before issuing a token. */
 int cmeContextManagerCopyV2RevocationToken(cmeContextManager *manager, const unsigned char previewDigest[32],
     const cmeContextWitnessAnchor *acknowledged, const cmeContextMapAnchor *next, unsigned char token[32]);
+
+typedef struct
+{
+    unsigned char intent[32],oldRow[32],newRow[32];
+} cmeContextRenameEvidence;
+
+/* Trusted offline catalog step, with readers and competing writers stopped.
+   The owner verifies and durably retains the exact rename intent and row
+   evidence before passing the separately approved successor to commit.
+   A NULL approved anchor previews the successor and rolls back. Exact
+   committed retries require the original pins and evidence. The operation
+   leaves map entries, ResourcesDB and witness unchanged. No lease is taken
+   across these stores. Outputs clear on failure; arguments may not overlap.
+   Returns 0 for success, 2 for an authority conflict and 1 for invalid input
+   or unavailable state. */
+int cmeContextManagerRenameCatalog(cmeContextManager *manager, cmeContextWitness *witness,
+    const cmeContextWitnessAnchor *retained, const char *name, const cmeContextAnchor *registry,
+    const cmeContextMapAnchor *catalog, const cmeContextRenameEvidence *evidence,
+    const cmeContextMapAnchor *approved, cmeContextMapAnchor *published);
 int cmeContextManagerCopyPlanStatus(cmeContextManager *manager, const unsigned char *plan,
     size_t length, const unsigned char digest[32], const cmeContextAnchor *expected,
     const cmeContextMapAnchor *catalog, int *state, cmeContextMap **copy, cmeContextAnchor *next);
