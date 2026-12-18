@@ -500,7 +500,7 @@ done:
 
 static int cmeRegActiveConflicts(sqlite3 *db, const cmeRegApproved *approved,
     const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query, sqlite3_int64 *matchingId,
-    const char *destination, const char *destinationLookup)
+    const char *destination, const char *destinationLookup, const cmeColumnRenameApply *renamed)
 {
     sqlite3_stmt *stmt=NULL;
     char *plain[18]={0};
@@ -513,6 +513,14 @@ static int cmeRegActiveConflicts(sqlite3 *db, const cmeRegApproved *approved,
     {
         const char *orgLookup;
         cmeRegPlainFree(plain);
+        if (renamed && sqlite3_column_type(stmt,0)==SQLITE_INTEGER && sqlite3_column_int64(stmt,0)==renamed->rowId)
+        {
+            unsigned char digest[32];
+            if (*matchingId || cmeRegRenameRowDigest(stmt,renamed->rowId,NULL,NULL,digest) ||
+                CRYPTO_memcmp(digest,renamed->evidence.newRow,32)) goto done;
+            *matchingId=renamed->rowId;
+            continue;
+        }
         for (i=0;i<3;i++)
         {
             const char *lookup=cmeRegSQLText(stmt,15+i);
@@ -685,7 +693,7 @@ static int cmeRegCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cm
     if (guard)
     {
         if (sqlite3_exec(active,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK || cmeRegWritableDocuments(active) ||
-            cmeRegActiveScope(active,query) || cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL) ||
+            cmeRegActiveScope(active,query) || cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL,NULL) ||
             sqlite3_step(approved.row)!=SQLITE_DONE || cmeRegActiveIdentity(query->path,guard) ||
             cmeOfflineVerifyParent(query->path,guard)) goto done;
         result=matchingId ? 0 : cmeColumnCatalogMissing;
@@ -783,7 +791,7 @@ static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const 
         cmeRegPayloadMAC(approved.row,image,imageLength,query->key,plain[10]) ||
         cmeRegOpen(active->resources,active->length,active->digest,&db,&copy,&budget) ||
         cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
-        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup) ||
+        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup,NULL) ||
         (destination && (!matchingId || cmeRegRenameRowDigest(approved.row,matchingId,NULL,NULL,checked.oldRow) ||
             cmeRegRenameRowDigest(approved.row,0,NULL,NULL,checked.selectorBinding))) ||
         sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
@@ -856,6 +864,79 @@ done:
 #endif
 }
 
+int cmeColumnCatalogRenameApply(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *guard, const char *destination, const cmeColumnRenameApply *rename,
+    int (*catalogStep)(void *, int), void *context)
+{
+#if defined(HAVE_SQLITE3_DESERIALIZE)
+    cmeRegApproved approved={0};
+    sqlite3 *db=NULL;
+    sqlite3_stmt *stmt=NULL;
+    sqlite3_int64 matchingId;
+    unsigned char digest[32],binding[32];
+    char document[129],*lookup=NULL;
+    unsigned int budget=20000;
+    int result=1,replaced,changes;
+    int flags=SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags|=SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (!catalogStep || rename->rowId<1 || cmeRegApprovedOpen(snapshot,query,&approved) ||
+        cmeRegRenameRowDigest(approved.row,rename->rowId,NULL,NULL,digest) ||
+        CRYPTO_memcmp(digest,rename->evidence.oldRow,32) ||
+        cmeRegRenameRowDigest(approved.row,0,NULL,NULL,binding) ||
+        cmeColumnRenameSelectorOpen(rename->selector,query->key,binding,document) || strcmp(document,destination) ||
+        cmeGetProtectDBLookupValue("documentId",document,query->key,&lookup) || !lookup ||
+        strcmp(lookup,rename->lookup) || !strcmp(lookup,approved.lookups[0]) ||
+        cmeRegRenameRowDigest(approved.row,rename->rowId,rename->selector,lookup,digest) ||
+        CRYPTO_memcmp(digest,rename->evidence.newRow,32) || cmeRegActiveIdentity(query->path,guard)) goto done;
+    if (sqlite3_open_v2(query->path,&db,flags,NULL)!=SQLITE_OK ||
+        sqlite3_db_config(db,SQLITE_DBCONFIG_DEFENSIVE,1,NULL)!=SQLITE_OK) goto done;
+    sqlite3_limit(db,SQLITE_LIMIT_LENGTH,cmeContextColumnMaxCellBytes);
+    sqlite3_progress_handler(db,1000,cmeRegBudget,&budget);
+    if (sqlite3_exec(db,"PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA;"
+            "PRAGMA cache_spill=OFF; BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK ||
+        cmeOfflineVerify(guard) || cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
+        sqlite3_prepare_v2(db,"SELECT * FROM main.documents WHERE id=?1",-1,&stmt,NULL)!=SQLITE_OK ||
+        cmeRegDocumentColumns(stmt) || sqlite3_bind_int64(stmt,1,rename->rowId)!=SQLITE_OK ||
+        sqlite3_step(stmt)!=SQLITE_ROW || cmeRegRenameRowDigest(stmt,rename->rowId,NULL,NULL,digest) ||
+        sqlite3_step(stmt)!=SQLITE_DONE) goto done;
+    sqlite3_finalize(stmt); stmt=NULL;
+    replaced=!CRYPTO_memcmp(digest,rename->evidence.newRow,32);
+    if ((!replaced && (CRYPTO_memcmp(digest,rename->evidence.oldRow,32) ||
+            CRYPTO_memcmp(guard->digest,rename->oldDatabase,32))) ||
+        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,lookup,replaced ? rename : NULL) ||
+        matchingId!=rename->rowId) goto done;
+    result=catalogStep(context,replaced);
+    if (result) goto done;
+    result=1;
+    if (!replaced)
+    {
+        changes=sqlite3_total_changes(db);
+        if (sqlite3_prepare_v2(db,"UPDATE OR ABORT main.documents SET documentId=?1,documentIdLookup=?2 WHERE id=?3",
+                -1,&stmt,NULL)!=SQLITE_OK || sqlite3_bind_text(stmt,1,rename->selector,-1,SQLITE_STATIC)!=SQLITE_OK ||
+            sqlite3_bind_text(stmt,2,lookup,-1,SQLITE_STATIC)!=SQLITE_OK ||
+            sqlite3_bind_int64(stmt,3,rename->rowId)!=SQLITE_OK || sqlite3_step(stmt)!=SQLITE_DONE ||
+            sqlite3_changes(db)!=1 || sqlite3_total_changes(db)-changes!=1 ||
+            cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,lookup,rename) ||
+            matchingId!=rename->rowId) goto done;
+        sqlite3_finalize(stmt); stmt=NULL;
+    }
+    result=(cmeRegActiveIdentity(query->path,guard) || cmeOfflineVerifyFile(guard) ||
+        sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK);
+done:
+    sqlite3_finalize(stmt);
+    if (db && !sqlite3_get_autocommit(db)) sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
+    sqlite3_close(db);
+    OPENSSL_cleanse(document,sizeof(document)); free(lookup);
+    cmeRegApprovedClose(&approved,snapshot->length);
+    return(result);
+#else
+    (void)snapshot; (void)query; (void)guard; (void)destination; (void)rename; (void)catalogStep; (void)context;
+    return(3);
+#endif
+}
+
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
     int (*recheck)(void *), void *context)
@@ -882,7 +963,7 @@ int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeCo
             NULL,NULL,NULL)!=SQLITE_OK || cmeRegActiveIdentity(query->path,guard) ||
         (expectedPresent && cmeOfflineVerify(guard)) ||
         cmeRegWritableDocuments(active) || cmeRegActiveScope(active,query) ||
-        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL) ||
+        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL,NULL) ||
         (expectedPresent && *expectedPresent!=(matchingId!=0))) goto done;
     if (action==cmeColumnCatalogUnregister)
     {
