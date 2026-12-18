@@ -147,6 +147,45 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
     def test_floor_two_copy_preview_and_witnessed_allocation_payload_cbc(self):
         super().test_floor_two_copy_preview_and_witnessed_allocation()
 
+    def check_floor_two_renamed_https(self, active, reviewed, response, manager, witness,
+                                    old_token, new_token, new_name, options, password_file):
+        old_data, old_key = self.data, self.key
+        self.data, self.key = active.parent, 'fixture-source-key'
+        for name in ('ca.pem', 'server.pem', 'server.key'):
+            shutil.copyfile(old_data / name, self.data / name)
+        route = ROUTE.replace('/released/', f'/{new_name}/')
+        old_route = ROUTE.replace('/released/', '/fixture-copy/')
+        digest = dict(line.split('=', 1) for line in response.decode().splitlines())['live-read-digest']
+        settings = {
+            'CDSE_DEFAULT_ENC_ALG': self.metadata_profile,
+            'CDSE_V2_READ_CATALOG': 'floor2',
+            'CDSE_V2_READ_DOCUMENT': new_name,
+            'CDSE_V2_READ_FLOOR2_IMAGE': str(options['destination_image']),
+            'CDSE_V2_READ_FLOOR2_REGISTRATION': str(reviewed),
+            'CDSE_V2_READ_FLOOR2_MAP': options['destination_map'],
+            'CDSE_V2_READ_REGISTRY_DIRECTORY': str(manager),
+            'CDSE_V2_READ_WITNESS_DIRECTORY': str(witness),
+            'CDSE_V2_READ_WITNESS_TOKEN': new_token,
+            'CDSE_V2_READ_RELEASE_DIGEST': digest,
+            'CDSE_V2_READ_PASSWORD_FILE': str(password_file),
+        }
+        try:
+            with self.server(**settings) as port:
+                status, headers, body = self.request(port, route=route)
+                self.assertEqual((status, headers.get('Cache-Control'), json.loads(body)),
+                                 (200, 'no-store', {'valueHex': PLAINTEXT.hex()}))
+                self.assert_refused(self.request(port, route=old_route), (404,))
+                self.assert_refused(self.request(port, route=route, cert=False), (401, 403))
+                with closing(sqlite3.connect(active)) as db, db:
+                    db.execute('UPDATE documents SET id=id+100')
+                self.assert_refused(self.request(port, route=route), (503,))
+            with self.server(**(settings | {'CDSE_V2_READ_WITNESS_TOKEN': old_token})) as port:
+                self.assert_refused(self.request(port, route=route), (503,))
+        finally:
+            with closing(sqlite3.connect(active)) as db:
+                self.assertEqual(db.execute('PRAGMA journal_mode=DELETE').fetchone()[0], 'delete')
+            self.data, self.key = old_data, old_key
+
     def check_floor_two_registration_preview(self, destination, previous_token, token, catalog_options, step, target_password_file):
         active, snapshot, digest, retire_current, alternate, alternate_name = super().check_floor_two_registration_preview(
             destination, previous_token, token, catalog_options, step, target_password_file)
