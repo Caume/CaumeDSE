@@ -1496,8 +1496,88 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertFalse(rejected_path.exists())
         active.write_bytes(active_bytes)
         self.assertEqual(rename().stdout, result.stdout)
+        self.check_floor_two_rename_selector(rename, run_registration, intent, record, active, row, alternate_name)
         self.assertEqual((image.stat().st_ino, image.read_bytes(), active.read_bytes(), self.authority_files()),
                          (*image_before, active_bytes, authority))
+
+    def check_floor_two_rename_selector(self, rename, registration, intent, preflight, active, row, new_name):
+        path = intent.with_suffix('.selector')
+        approved = hashlib.sha256(preflight).hexdigest()
+
+        def prepare(file=path, pin=approved, **kwargs):
+            return rename(**({'rename-selector-file': file, 'rename-preflight-digest': pin} | kwargs))
+
+        for rejected in (prepare(pin='00' * 32), prepare(pin=None), prepare(file=None),
+                         prepare(file=intent), prepare(file=active.parent / 'staged.selector')):
+            self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        self.assertFalse(path.exists())
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = prepare(output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        outcome = prepare()
+        self.assertEqual((outcome.returncode, outcome.stderr), (0, b''))
+        evidence = path.read_bytes()
+        inode = path.stat().st_ino
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(outcome.stdout, b'state=rename-selector-prepared-v2\nrename-selector-digest=' +
+                         hashlib.sha256(evidence).hexdigest().encode() + b'\n')
+        self.assertEqual(prepare().stdout, outcome.stdout)
+        self.assertEqual((path.stat().st_ino, path.read_bytes()), (inode, evidence))
+        domain = b'CDSE-FLOOR2-RENAME-SELECTOR-REVIEW-v1\0'
+        prefix = domain + bytes.fromhex(approved)
+        self.assertTrue(evidence.startswith(prefix))
+        self.assertEqual(evidence[-32:], hmac.digest(b'k' * 32, evidence[:-32], 'sha256'))
+        lookup = evidence[len(prefix):len(prefix) + 64].decode()
+        selector = evidence[len(prefix) + 64:-32].decode()
+        self.assertTrue(selector.startswith('cdsr1:'))
+        wire = bytes.fromhex(selector[6:])
+        self.assertEqual(len(wire), 32 + 12 + len(new_name.encode()) + 16)
+        self.assertNotIn(new_name.encode(), evidence)
+        fresh = path.with_suffix('.second')
+        self.assertEqual(prepare(file=fresh).returncode, 0)
+        alternative = bytes.fromhex(fresh.read_bytes()[len(prefix) + 64 + 6:-32].decode())
+        self.assertNotEqual(wire[:32], alternative[:32])
+        self.assertNotEqual(wire[32:44], alternative[32:44])
+        path.write_bytes(evidence[:-1] + bytes([evidence[-1] ^ 1]))
+        rejected = prepare()
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
+        self.assertNotEqual(path.read_bytes(), evidence)
+        path.write_bytes(evidence)
+
+        # Exercise the production scoped registration decoder with a private
+        # fixture containing the two replacement fields.
+        test_dir = active.parent.parent / 'selector-read'
+        test_dir.mkdir(mode=0o700)
+        read_path = test_dir / 'ResourcesDB'
+        for candidate, search, info, status in (
+            (selector, lookup, row[4], 0),
+            (selector[:-1] + ('0' if selector[-1] != '0' else '1'), lookup, row[4], 1),
+            (selector + 'A', lookup, row[4], 1),
+            (selector, lookup, row[4] + 'x', 1),
+            (selector, row[15], row[4], 1),
+        ):
+            if read_path.exists():
+                read_path.unlink()
+            self.private(str(read_path.relative_to(self.root)), active.read_bytes())
+            with closing(sqlite3.connect(read_path)) as db, db:
+                db.execute('UPDATE documents SET documentId=?,documentIdLookup=?,resourceInfo=? WHERE id=?',
+                           (candidate, search, info, row[0]))
+            snapshot = test_dir / 'ReviewedResourcesDB'
+            if snapshot.exists():
+                snapshot.unlink()
+            snapshot = self.private(str(snapshot.relative_to(self.root)), read_path.read_bytes())
+            checked = registration('--preview-v2-registration', **{
+                'registration-resources': snapshot,
+                'registration-resources-digest': hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                'active-resources': read_path,
+                'document-id': new_name if search == lookup else 'fixture-copy',
+            })
+            self.assertEqual(checked.returncode, status, checked.stderr)
+            if status == 0:
+                self.assertIn(b'registration-effect=present\n', checked.stdout)
+            else:
+                self.assertEqual(checked.stdout, b'')
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

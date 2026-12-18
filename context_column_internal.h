@@ -63,9 +63,21 @@ int cmeColumnCatalogMatchScoped(const cmeColumnCatalogSnapshot *snapshot, const 
 int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present);
 /* Authenticate the exact predecessor and require a vacant destination in its scope. */
+typedef struct
+{
+    unsigned char oldRow[32],selectorBinding[32];
+    char lookup[65];
+} cmeColumnRenamePreflight;
+
 int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength,
-    const char *destination, unsigned char oldRow[32]);
+    const char *destination, cmeColumnRenamePreflight *proof);
+
+#define cmeColumnRenameSelectorMax 382
+int cmeColumnRenameSelectorSeal(const char *document, const char *key, const unsigned char binding[32],
+    char selector[cmeColumnRenameSelectorMax+1]);
+int cmeColumnRenameSelectorOpen(const char *selector, const char *key, const unsigned char binding[32],
+    char document[129]);
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, cmeColumnCatalogAction action, const int *expectedPresent,
     int (*recheck)(void *), void *context);
