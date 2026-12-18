@@ -5474,15 +5474,33 @@ lookup. The exact local row ID belongs in the final row approval. The
 legacy row salt stays available for the other protected fields and payload
 MAC. [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018.html), [NIST SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)
 
+In 2.90.0, add `--rename-selector-digest SHA256` and
+`--rename-intent-file FILE` to the same command. Use the independently
+retained selector digest and an absolute intent path in a private owner
+directory outside the active ResourcesDB and authority directories.
+The command rechecks the preflight, authenticates the saved selector and
+its lookup, and derives the exact old and new row digests using the active
+row's local ID. The row digest includes every protected cell. The approved
+replacement changes only the two selector cells.
+
+The signed intent contains the registry, catalog and witness pins, the
+local row ID, the preflight and selector digests, both row digests, the
+preflight record and both replacement fields. The command previews the
+resulting catalog anchor in a transaction that rolls back. It syncs the
+intent file and its directory before reporting `rename-intent-digest`,
+`new-row-digest`, and `next-catalog`. Review and retain the intent digest
+and next catalog anchor separately. An exact retry returns the same
+values. The active registrations and witnessed authority remain in place.
+
 The current CLI and HTTPS approvals still require their original
 registration. The CLI regression verifies that a conflicting registration
 blocks preview and apply under an alternate name. The HTTPS regression
 verifies that an alternate protected row with the old approval withholds
-plaintext. The owner workflow still needs to authenticate and retain the
-full rename intent including the exact replacement row, apply the
-ResourcesDB update, recover and advance the witness, and approve offline
-and HTTPS reads at the new selector. Guarded delete follows as a separate
-operation with retained revocation evidence.
+plaintext. The owner workflow still needs to verify the retained intent
+and approved successor during apply, commit the catalog and ResourcesDB
+updates, recover and advance the witness, and approve offline and HTTPS
+reads at the new selector. Guarded delete follows as a separate operation
+with retained revocation evidence.
 
 ## Verify a restored authority checkpoint (#147 phase 67)
 
