@@ -65,6 +65,7 @@ int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeC
 /* Authenticate the exact predecessor and require a vacant destination in its scope. */
 typedef struct
 {
+    sqlite3_int64 rowId;
     unsigned char oldRow[32],selectorBinding[32];
     char lookup[65];
 } cmeColumnRenamePreflight;
@@ -72,6 +73,8 @@ typedef struct
 int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength,
     const char *destination, cmeColumnRenamePreflight *proof);
+int cmeColumnCatalogRenameReplacement(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeColumnRenamePreflight *proof, const char *destination, const char *selector, unsigned char newRow[32]);
 
 #define cmeColumnRenameSelectorMax 382
 int cmeColumnRenameSelectorSeal(const char *document, const char *key, const unsigned char binding[32],

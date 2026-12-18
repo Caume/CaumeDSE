@@ -1365,7 +1365,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                          (0, f'state=live-read-prepared-v2\nlive-read-digest={live_digest}\n'.encode(), b''))
         self.assertEqual(active.read_bytes(), exact)
         self.check_floor_two_rename_preflight(run_registration, catalog_options, live_digest, destination, active,
-                                             current_rows[-1], old_row, alternate, alternate_name, previous_token)
+                                             current_rows[-1], old_row, alternate, alternate_name, previous_token, token)
         with closing(sqlite3.connect(active)) as db, db:
             db.execute('UPDATE documents SET resourceInfo=? WHERE id=?', (old_row[4], current_rows[-1][0]))
         conflicting = active.read_bytes()
@@ -1418,7 +1418,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         return active, snapshot, live_digest, retire_current, alternate, alternate_name
 
     def check_floor_two_rename_preflight(self, run_registration, options, live_digest, image, active, row,
-                                        sibling, alternate, alternate_name, previous_token):
+                                        sibling, alternate, alternate_name, previous_token, token):
         intent = active.parent.parent / 'rename.preflight'
         old_name = 'fixture-copy'
         authority = self.authority_files()
@@ -1496,11 +1496,13 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertFalse(rejected_path.exists())
         active.write_bytes(active_bytes)
         self.assertEqual(rename().stdout, result.stdout)
-        self.check_floor_two_rename_selector(rename, run_registration, intent, record, active, row, alternate_name)
+        self.check_floor_two_rename_selector(rename, run_registration, intent, record, active, row, alternate_name,
+                                            options, token)
         self.assertEqual((image.stat().st_ino, image.read_bytes(), active.read_bytes(), self.authority_files()),
                          (*image_before, active_bytes, authority))
 
-    def check_floor_two_rename_selector(self, rename, registration, intent, preflight, active, row, new_name):
+    def check_floor_two_rename_selector(self, rename, registration, intent, preflight, active, row, new_name,
+                                       options, token):
         path = intent.with_suffix('.selector')
         approved = hashlib.sha256(preflight).hexdigest()
 
@@ -1544,6 +1546,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         self.assertNotEqual(path.read_bytes(), evidence)
         path.write_bytes(evidence)
+        self.check_floor_two_rename_intent(prepare, intent, preflight, path, fresh, active, row, selector, lookup,
+                                          options, token)
 
         # Exercise the production scoped registration decoder with a private
         # fixture containing the two replacement fields.
@@ -1578,6 +1582,65 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 self.assertIn(b'registration-effect=present\n', checked.stdout)
             else:
                 self.assertEqual(checked.stdout, b'')
+
+    def check_floor_two_rename_intent(self, prepare, preflight_path, preflight, selector_path, other_selector,
+                                     active, row, selector, lookup, options, token):
+        path = preflight_path.with_suffix('.intent')
+        reviewed = selector_path.read_bytes()
+        selector_digest = hashlib.sha256(reviewed).hexdigest()
+
+        def finalize(source=selector_path, pin=selector_digest, target=path, **kwargs):
+            return prepare(file=source, **({'rename-selector-digest': pin, 'rename-intent-file': target} | kwargs))
+
+        for result in (finalize(pin='00' * 32), finalize(pin=None), finalize(target=None),
+                       finalize(source=other_selector), finalize(source=path.with_suffix('.missing')),
+                       finalize(target=selector_path), finalize(target=preflight_path),
+                       finalize(target=active.parent / 'rename.intent')):
+            self.assertEqual((result.returncode, result.stdout), (1, b''), result.stderr)
+        self.assertFalse(path.exists())
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = finalize(output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        result = finalize()
+        self.assertEqual((result.returncode, result.stderr), (0, b''), result.stderr)
+        content, inode = path.read_bytes(), path.stat().st_ino
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        pins = dict(line.split('=', 1) for line in result.stdout.decode().splitlines())
+        self.assertEqual(pins['state'], 'rename-intent-prepared-v2')
+        self.assertEqual(pins['rename-intent-digest'], hashlib.sha256(content).hexdigest())
+
+        def row_digest(values):
+            cells = (value.encode() for value in values[1:])
+            return hashlib.sha256(b'CDSE-HKX-FLOOR2-RENAME-ROW-v1\0' + values[0].to_bytes(8, 'big') +
+                                  b''.join(len(cell).to_bytes(4, 'big') + cell for cell in cells)).digest()
+
+        old_digest = row_digest(row)
+        new_digest = row_digest((*row[:7], selector, *row[8:15], lookup, *row[16:]))
+        self.assertEqual(pins['new-row-digest'], new_digest.hex())
+        registry, catalog = self.current(), options['approved_catalog']
+        body = (b'CDSE-FLOOR2-RENAME-INTENT-v1\0' + bytes.fromhex(registry + catalog + token) +
+                row[0].to_bytes(8, 'big') + hashlib.sha256(preflight).digest() + bytes.fromhex(selector_digest) +
+                old_digest + new_digest + len(preflight).to_bytes(2, 'big') + preflight + lookup.encode() + selector.encode())
+        self.assertEqual(content, body + hmac.digest(b'k' * 32, body, 'sha256'))
+        manager = self.command('rename-catalog', registry, catalog, self.witness, token, options['destination_map'],
+                               pins['rename-intent-digest'], old_digest.hex(), new_digest.hex(), '-')
+        self.assertEqual((manager.returncode, manager.stdout), (0, (pins['next-catalog'] + '\n').encode()))
+        self.assertEqual(self.map_current(), catalog)
+        self.assertEqual(finalize().stdout, result.stdout)
+        self.assertEqual((path.stat().st_ino, path.read_bytes()), (inode, content))
+
+        # A different, valid selector for the same requested ID has a distinct
+        # exact replacement row and may only use its own new intent path.
+        other_digest = hashlib.sha256(other_selector.read_bytes()).hexdigest()
+        rejected = finalize(source=other_selector, pin=other_digest)
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b''))
+        alternate = finalize(source=other_selector, pin=other_digest, target=path.with_suffix('.other-intent'))
+        self.assertEqual(alternate.returncode, 0, alternate.stderr)
+        alternate_pins = dict(line.split('=', 1) for line in alternate.stdout.decode().splitlines())
+        self.assertNotEqual(alternate_pins['new-row-digest'], pins['new-row-digest'])
+        self.assertNotEqual(alternate_pins['next-catalog'], pins['next-catalog'])
+        self.assertEqual((path.stat().st_ino, path.read_bytes()), (inode, content))
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (
