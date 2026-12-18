@@ -5492,13 +5492,29 @@ intent file and its directory before reporting `rename-intent-digest`,
 and next catalog anchor separately. An exact retry returns the same
 values. The active registrations and witnessed authority remain in place.
 
+In 2.91.0, use `--apply-v2-rename` with the original registration preview
+pins and `--new-document-id DOCUMENT --rename-intent-file FILE
+--rename-intent-digest SHA256 --approved-rename-catalog TOKEN`. Supply the
+independently retained intent digest and successor anchor. Stop the engine
+and competing writers. The command holds a ResourcesDB write transaction
+while it checks the old or new row, commits the approved catalog, and
+changes the two selector fields. Keep the original intent and pins.
+Repeat the same command to recover from an interruption after the catalog
+commit or after the row commit. If SQLite left a sidecar, the command
+refuses to proceed until the database has been recovered offline.
+
+Use `--advance-v2-rename-witness` with those same original pins after apply.
+It verifies the exact replacement row and absence of conflicting
+registrations before advancing the witness. Retain the returned token
+independently. Repeating with the original pins after a lost response
+returns the same token. A restored old row after witness advancement is
+refused.
+
 The current CLI and HTTPS approvals still require their original
 registration. The CLI regression verifies that a conflicting registration
 blocks preview and apply under an alternate name. The HTTPS regression
 verifies that an alternate protected row with the old approval withholds
-plaintext. The owner workflow still needs to verify the retained intent
-and approved successor during apply, commit the catalog and ResourcesDB
-updates, recover and advance the witness, and approve offline and HTTPS
+plaintext. The owner workflow still needs to approve offline and HTTPS
 reads at the new selector. Guarded delete follows as a separate operation
 with retained revocation evidence.
 

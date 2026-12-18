@@ -36,7 +36,8 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-rename', '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
+                       '--preview-v2-rename', '--apply-v2-rename', '--advance-v2-rename-witness',
+                       '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
             self.assertEqual((result.returncode, result.stdout), (1, b''))
@@ -198,10 +199,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                     receipt_digest=None, destination_image=None, promotion_intent=None, intent_digest=None,
                     destination_map=None, catalog_preview=None, catalog_preview_digest=None, approved_catalog=None,
                     catalog_witness=None, table=None, row=None, field=None, registration=(), output=None,
-                    revocation_token=None, approved_revoked_catalog=None):
+                    revocation_token=None, approved_revoked_catalog=None, env=None):
             manifest.write_text(json.dumps(dict(approval, **(changes or {}))))
             args = [ADMIN, 'context-copy-plan', '--approval', manifest, '--confirmed-offline', manifest,
-                    '--registry-key-file', self.registry_key, '--witness-directory', self.witness,
+                    '--registry-key-file', self.registry_key, '--witness-directory', (changes or {}).get('witness', self.witness),
                     '--witness-key-file', self.witness_key, '--retained-witness-token', witness_token, action]
             if action in ('--preview-v2', '--stage-v2', '--approve-staged-v2', '--verify-staged-v2'):
                 args.extend(['--password-file', password])
@@ -218,8 +219,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 if value is not None:
                     args.extend([f'--{option}', str(value)])
             args.extend(registration)
-            result = self.invoke(args) if output is None else subprocess.run(args, stdout=output,
-                                                                            stderr=subprocess.PIPE, timeout=90)
+            result = self.invoke(args) if output is None and env is None else subprocess.run(args,
+                stdout=output if output is not None else subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=90, env=dict(os.environ, **(env or {})))
             self.assertNotIn(PASSWORD, result.stderr)
             self.assertNotIn(b'fixture-alpha', result.stderr)
             if action != '--read-v2-copy':
@@ -1209,10 +1211,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 'active-resources': active, 'registration-key-file': key, 'org-resource-id': self.registration_org,
                 'storage-id': self.registration_storage, 'document-id': 'fixture-copy', 'metadata-profile': self.metadata_profile}
 
-        def run_registration(action, witness=token, output=None, **overrides):
+        def run_registration(action, witness=token, output=None, changes=None, env=None, **overrides):
             options = args | overrides
             flags = tuple(arg for name, value in options.items() if value is not None for arg in (f'--{name}', str(value)))
-            result = step(action, catalog_witness=witness, registration=flags, output=output)
+            result = step(action, catalog_witness=witness, registration=flags, output=output, changes=changes, env=env)
             self.assertNotIn(b'fixture-source-key', (result.stdout or b'') + result.stderr)
             self.assertNotIn(str(self.root).encode(), result.stderr)
             return result
@@ -1546,8 +1548,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''), rejected.stderr)
         self.assertNotEqual(path.read_bytes(), evidence)
         path.write_bytes(evidence)
-        self.check_floor_two_rename_intent(prepare, intent, preflight, path, fresh, active, row, selector, lookup,
-                                          options, token)
+        rename_intent, pins = self.check_floor_two_rename_intent(prepare, intent, preflight, path, fresh, active,
+                                                               row, selector, lookup, options, token)
+        self.check_floor_two_rename_apply(registration, rename_intent, pins, active, row, selector, lookup,
+                                         new_name, options)
 
         # Exercise the production scoped registration decoder with a private
         # fixture containing the two replacement fields.
@@ -1641,6 +1645,87 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertNotEqual(alternate_pins['new-row-digest'], pins['new-row-digest'])
         self.assertNotEqual(alternate_pins['next-catalog'], pins['next-catalog'])
         self.assertEqual((path.stat().st_ino, path.read_bytes()), (inode, content))
+        return path, pins
+
+    def check_floor_two_rename_apply(self, registration, intent, pins, active, row, selector, lookup, new_name, options):
+        fork, witness = self.root / 'rename-apply-manager', self.root / 'rename-apply-witness'
+        for target, source in ((fork, self.authority), (witness, self.witness)):
+            target.mkdir(mode=0o700)
+            for file in source.iterdir():
+                self.private(str((target / file.name).relative_to(self.root)), file.read_bytes())
+        old_db, old_inode = active.read_bytes(), active.stat().st_ino
+        witness_file = witness / 'witness.sqlite'
+        retained_witness = witness_file.read_bytes()
+        catalog, registry, successor = options['approved_catalog'], self.current(), pins['next-catalog']
+        original_intent = intent.read_bytes()
+        flags = {'new-document-id': new_name, 'rename-intent-file': intent,
+                 'rename-intent-digest': pins['rename-intent-digest'], 'approved-rename-catalog': successor}
+
+        def run(action='--apply-v2-rename', interrupt=None, **overrides):
+            return registration(action, changes={'manager': str(fork), 'witness': str(witness)},
+                                env={'CDSE_DEBUG_RENAME_INTERRUPT': interrupt} if interrupt else None,
+                                **(flags | overrides))
+
+        def expect(result, code, stdout=b''):
+            self.assertEqual((result.returncode, result.stdout), (code, stdout), result.stderr)
+
+        def anchor():
+            return self.command('map-anchor', directory=fork).stdout.decode().strip()
+
+        advance = '--advance-v2-rename-witness'
+        try:
+            expect(run(advance), 2)
+            expect(run(**{'rename-intent-digest': '00' * 32}), 1)
+            expect(run(**{'approved-rename-catalog': successor[:16] + '00' * 32}), 2)
+            expect(run(**{'new-document-id': 'another-name'}), 1)
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute('PRAGMA user_version=42')
+            expect(run(), 1)
+            self.assertEqual(anchor(), catalog)
+            active.write_bytes(old_db)
+
+            interrupted = run(interrupt='after-catalog')
+            debug = interrupted.returncode==86
+            applied = f'state=rename-applied-v2\ncatalog={successor}\nwitness-state=advance-required\n'.encode()
+            if debug:
+                expect(interrupted, 86)
+                self.assertEqual(anchor(), successor)
+                self.assertEqual(active.read_bytes(), old_db)
+                self.assertEqual(witness_file.read_bytes(), retained_witness)
+                expect(run(advance), 2)
+                expect(run(interrupt='after-row'), 86)
+            else:
+                expect(interrupted, 0, applied)
+            expect(run(), 0, applied)
+            self.assertEqual(anchor(), successor)
+            self.assertEqual(witness_file.read_bytes(), retained_witness)
+            self.assertEqual(self.command('witness-check', registry, successor, directory=witness).returncode, 2)
+            with closing(sqlite3.connect(active)) as db:
+                self.assertEqual(db.execute('SELECT * FROM documents WHERE id=?', (row[0],)).fetchone(),
+                                 (*row[:7], selector, *row[8:15], lookup, *row[16:]))
+            current_db = active.read_bytes()
+            expect(run(), 0, applied)
+            self.assertEqual(active.read_bytes(), current_db)
+
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute('UPDATE documents SET resourceInfo=? WHERE id=?', (row[4] + 'x', row[0]))
+            expect(run(advance), 1)
+            self.assertEqual(witness_file.read_bytes(), retained_witness)
+            active.write_bytes(current_db)
+            if debug:
+                expect(run(advance, interrupt='after-witness'), 86)
+            result = run(advance)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout.startswith(f'state=rename-witness-advanced-v2\ncatalog={successor}\n'.encode()))
+            expect(run(advance), 0, result.stdout)
+            self.assertEqual(self.command('witness-check', registry, successor, directory=witness).returncode, 0)
+            expect(run(), 0, applied.replace(b'advance-required', b'already-advanced'))
+            active.write_bytes(old_db)
+            expect(run(), 2)
+            self.assertEqual(active.read_bytes(), old_db)
+            self.assertEqual((active.stat().st_ino, intent.read_bytes()), (old_inode, original_intent))
+        finally:
+            active.write_bytes(old_db)
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

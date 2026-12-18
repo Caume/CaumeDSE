@@ -75,8 +75,20 @@ int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, co
     const char *destination, cmeColumnRenamePreflight *proof);
 int cmeColumnCatalogRenameReplacement(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeColumnRenamePreflight *proof, const char *destination, const char *selector, unsigned char newRow[32]);
-
 #define cmeColumnRenameSelectorMax 382
+typedef struct
+{
+    sqlite3_int64 rowId;
+    unsigned char oldDatabase[32];
+    cmeContextRenameEvidence evidence;
+    char lookup[65],selector[cmeColumnRenameSelectorMax+1];
+} cmeColumnRenameApply;
+
+/* Run the catalog callback while the verified ResourcesDB write lock is held. */
+int cmeColumnCatalogRenameApply(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *active, const char *destination, const cmeColumnRenameApply *rename,
+    int (*catalogStep)(void *, int), void *context);
+
 int cmeColumnRenameSelectorSeal(const char *document, const char *key, const unsigned char binding[32],
     char selector[cmeColumnRenameSelectorMax+1]);
 int cmeColumnRenameSelectorOpen(const char *selector, const char *key, const unsigned char binding[32],
