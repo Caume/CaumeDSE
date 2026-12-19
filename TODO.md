@@ -1676,7 +1676,8 @@
   - **Exact row approval and rename intent added in 2.90.0.** Verify the independently retained selector digest, bind the old and replacement rows to the active local ID, and save the signed intent before reporting the previewed catalog successor.
   - **Guarded rename apply, recovery and witness advancement added in 2.91.0.** Authenticate the retained intent and approved successor. Hold the ResourcesDB write lock while committing the catalog and changing the two selector fields. Replay the exact original approval across catalog, row and witness commit boundaries. Advance the witness only after verifying the exact replacement row.
   - **Renamed readback added in 2.92.0.** Require the exact applied rename and current retained witness for offline CLI reads and to prepare an approved HTTPS registration snapshot. Verify the new selector, refusal of stale witness and old selector, and refusal of a replacement registration with a different local row ID.
-  - **Cover guarded delete.** Define deletion beyond registration retirement and map revocation, retain revocation evidence, and verify recovery after interruption.
+  - **Guarded delete design and revocation boundary coverage added in 2.92.1.** Define signed intent, registration retirement, witnessed tombstone, same-parent quarantine, removal authorization and retained completion. Verify that existing revocation retry requires the exact promoted inode.
+  - **Implement guarded delete.** Start with signed delete intent and preview for a witnessed local copy. Add retirement and revocation orchestration, quarantine and final removal, with exact recovery at each boundary.
   - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
 - [ ] #161 Integrate native cloud object storage as remote storage providers.
