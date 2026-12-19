@@ -62,6 +62,9 @@ int cmeColumnCatalogMatchScoped(const cmeColumnCatalogSnapshot *snapshot, const 
 /* Inspect two immutable ResourcesDB snapshots and the independently verified copy bytes. */
 int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present);
+int cmeColumnCatalogDeletePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength,
+    sqlite3_int64 *rowId, unsigned char rowDigest[32]);
 /* Authenticate the exact predecessor and require a vacant destination in its scope. */
 typedef struct
 {

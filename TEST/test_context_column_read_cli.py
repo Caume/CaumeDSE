@@ -36,7 +36,7 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-rename', '--apply-v2-rename', '--advance-v2-rename-witness',
+                       '--preview-v2-delete', '--preview-v2-rename', '--apply-v2-rename', '--advance-v2-rename-witness',
                        '--read-v2-renamed', '--prepare-v2-renamed-live-read',
                        '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
@@ -1387,6 +1387,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((ready.returncode, ready.stdout, ready.stderr),
                          (0, f'state=live-read-prepared-v2\nlive-read-digest={live_digest}\n'.encode(), b''))
         self.assertEqual(active.read_bytes(), exact)
+        self.check_floor_two_delete_preview(run_registration, catalog_options, token, previous_token,
+                                            destination, snapshot, active, current_rows[-1])
         self.check_floor_two_rename_preflight(run_registration, catalog_options, live_digest, destination, active,
                                              current_rows[-1], old_row, alternate, alternate_name, previous_token, token,
                                              target_password_file)
@@ -1440,6 +1442,82 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         active.write_bytes(exact)
         self.check_floor_two_rename_catalog(destination, active, catalog_options, token, target_password_file.read_bytes())
         return active, snapshot, live_digest, retire_current, alternate, alternate_name
+
+    def check_floor_two_delete_preview(self, register, options, token, stale_token, image, snapshot, active, row):
+        intent = snapshot.with_name('delete.intent')
+        quarantine = image.with_name('delete-quarantine.sqlite')
+        registry_file = self.authority / 'registry.sqlite'
+        witness_file = self.witness / 'witness.sqlite'
+        before = {path: (path.stat().st_ino, path.read_bytes())
+                  for path in (image, snapshot, active, registry_file, witness_file)}
+
+        def preview(**overrides):
+            flags = {'delete-intent-file': intent, 'delete-quarantine': quarantine}
+            return register('--preview-v2-delete', **(flags | overrides))
+
+        def refused(result, status=1):
+            self.assertEqual((result.returncode, result.stdout), (status, b''), result.stderr)
+
+        refused(preview(witness=stale_token), 2)
+        for flags in ({'delete-intent-file': None}, {'delete-quarantine': None},
+                      {'delete-intent-file': image.parent / 'delete.intent'},
+                      {'delete-intent-file': active.parent / 'delete.intent'},
+                      {'delete-quarantine': active.parent / quarantine.name}, {'delete-quarantine': image},
+                      {'delete-quarantine': image.with_name(image.name + '-wal')},
+                      {'registration-preview-digest': '00' * 32}):
+            refused(preview(**flags))
+        quarantine.symlink_to(image)
+        refused(preview())
+        quarantine.unlink()
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('DELETE FROM documents WHERE id=?', (row[0],))
+        refused(preview())
+        active.write_bytes(before[active][1])
+        self.assertFalse(intent.exists())
+
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as output:
+                lost = preview(output=output)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+            self.assertTrue(intent.exists())
+        result = preview()
+        self.assertEqual((result.returncode, result.stderr), (0, b''))
+        content, inode = intent.read_bytes(), intent.stat().st_ino
+        self.assertEqual(intent.stat().st_mode & 0o777, 0o600)
+        fields = dict(line.split('=', 1) for line in result.stdout.decode().splitlines())
+        self.assertEqual(fields['state'], 'delete-intent-prepared-v2')
+        self.assertEqual(fields['delete-intent-digest'], hashlib.sha256(content).hexdigest())
+        catalog, registry, name = options['approved_catalog'], self.current(), options['destination_map']
+        fork = self.root / 'delete-preview-authority'
+        fork.mkdir(mode=0o700)
+        self.private('delete-preview-authority/registry.sqlite', before[registry_file][1])
+        tombstone = self.command('map-remove', name, registry, catalog, directory=fork)
+        self.assertEqual(tombstone.returncode, 0, tombstone.stderr)
+        self.assertEqual(fields['next-catalog'], tombstone.stdout.decode().strip())
+        digest_inputs = bytes.fromhex(options['catalog_preview_digest'] + token + fields['next-catalog'])
+        revocation = hmac.digest(b'k' * 32, b'CDSE-HKX-FLOOR2-CATALOG-REVOCATION-v1\0' + digest_inputs, 'sha256')
+        cells = [value.encode() for value in row[1:]]
+        row_id = row[0].to_bytes(8, 'big')
+        row_digest = hashlib.sha256(b'CDSE-HKX-FLOOR2-RENAME-ROW-v1\0' + row_id +
+                                    b''.join(len(value).to_bytes(4, 'big') + value for value in cells)).digest()
+        identity = tuple(value for path in (active, image) for entry in (path.parent, path)
+                         for value in (entry.stat().st_dev, entry.stat().st_ino))
+        image_stat = image.stat()
+        identity += (image_stat.st_size, image_stat.st_uid, image_stat.st_gid, image_stat.st_mode, image_stat.st_nlink)
+        resource = json.loads(self.map_read(name=name).stdout)['resource']
+        text = (active, snapshot, image, quarantine, self.registration_org, self.registration_storage,
+                'fixture-copy', self.metadata_profile, name, resource)
+        body = (b'CDSE-FLOOR2-DELETE-INTENT-v1\0' + bytes.fromhex(registry + catalog + token + fields['next-catalog']) +
+                revocation + bytes.fromhex(options['catalog_preview_digest']) +
+                b''.join(hashlib.sha256(before[path][1]).digest() for path in (snapshot, active, image)) +
+                row_id + row_digest + b''.join(value.to_bytes(8, 'big') for value in identity) +
+                b''.join(os.fsencode(value) + b'\0' for value in text))
+        self.assertEqual(content, body + hmac.digest(b'k' * 32, body, 'sha256'))
+        self.assertEqual(preview().stdout, result.stdout)
+        refused(preview(**{'delete-quarantine': image.with_name('another-quarantine')}))
+        self.assertEqual((intent.stat().st_ino, intent.read_bytes()), (inode, content))
+        self.assertFalse(quarantine.exists())
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in before}, before)
 
     def check_floor_two_rename_preflight(self, run_registration, options, live_digest, image, active, row,
                                         sibling, alternate, alternate_name, previous_token, token, password_file):

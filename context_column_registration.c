@@ -797,13 +797,13 @@ static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const 
         cmeRegOpen(active->resources,active->length,active->digest,&db,&copy,&budget) ||
         cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
         cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup,NULL) ||
-        (destination && (!matchingId || cmeRegRenameRowDigest(approved.row,matchingId,NULL,NULL,checked.oldRow) ||
-            cmeRegRenameRowDigest(approved.row,0,NULL,NULL,checked.selectorBinding))) ||
+        (proof && (!matchingId || cmeRegRenameRowDigest(approved.row,matchingId,NULL,NULL,checked.oldRow))) ||
+        (destination && cmeRegRenameRowDigest(approved.row,0,NULL,NULL,checked.selectorBinding)) ||
         sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
-    if (destination)
+    if (proof)
     {
         checked.rowId=matchingId;
-        memcpy(checked.lookup,destinationLookup,sizeof(checked.lookup));
+        if (destination) memcpy(checked.lookup,destinationLookup,sizeof(checked.lookup));
         *proof=checked;
     }
     *present=(matchingId!=0);
@@ -836,6 +836,19 @@ int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, co
     int present;
     if (!destination || !proof) return(1);
     return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,destination,proof));
+}
+
+int cmeColumnCatalogDeletePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength,
+    sqlite3_int64 *rowId, unsigned char rowDigest[32])
+{
+    cmeColumnRenamePreflight proof;
+    int present,result;
+
+    result=cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,NULL,&proof);
+    *rowId=proof.rowId;
+    memcpy(rowDigest,proof.oldRow,32);
+    return(result);
 }
 
 int cmeColumnCatalogRenameReplacement(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,

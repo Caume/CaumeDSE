@@ -5555,6 +5555,20 @@ registration, intended map tombstone, approved image path, private parent
 and file identities, image digest, and an unused quarantine leaf in the
 same parent. Independently retain the intent digest.
 
+In 2.93.0, use `caumedse-admin context-copy-plan --preview-v2-delete` with
+the schema-7 registration preview inputs and `--delete-intent-file FILE
+--delete-quarantine FILE`. Put the intent in a private owner directory
+outside the active database, promoted image and authority directories.
+Choose an unused quarantine path in the promoted image's directory.
+Retain the printed `delete-intent-digest` and `next-catalog` independently.
+An exact repeat verifies the retained file and returns the same result.
+The preview leaves the registration, catalog, witness and promoted image
+in place. Its duplicate check covers the approved organization and
+storage. Before enabling physical removal, verify that the promoted
+directory is exclusive to that storage scope, including other configured
+local paths that could refer to the same directory. The remaining stages
+below describe the implementation to follow.
+
 | Boundary | Required state and retry behavior |
 | --- | --- |
 | Retire the registration | Remove only the approved row in a ResourcesDB transaction. An exact retry verifies absence and rechecks for conflicting registrations or reuse. Leave the image in place. |
