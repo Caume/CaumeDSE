@@ -5564,10 +5564,23 @@ Retain the printed `delete-intent-digest` and `next-catalog` independently.
 An exact repeat verifies the retained file and returns the same result.
 The preview leaves the registration, catalog, witness and promoted image
 in place. Its duplicate check covers the approved organization and
-storage. Before enabling physical removal, verify that the promoted
-directory is exclusive to that storage scope, including other configured
-local paths that could refer to the same directory. The remaining stages
-below describe the implementation to follow.
+storage.
+
+In 2.94.0, keep the engine and other writers stopped and repeat the
+preview arguments with `--apply-v2-delete` in place of
+`--preview-v2-delete`. Add `--delete-intent-digest SHA256` with the
+independently retained digest and `--approved-delete-catalog TOKEN` with
+the reviewed `next-catalog`. Keep the original `--catalog-witness-token`
+for this command. It verifies the signed intent, retires the exact row,
+and holds a ResourcesDB write lock while confirming row absence and
+publishing the witnessed tombstone. After success, retain the reported
+`witness-token` independently. If interrupted or if the response is
+lost, repeat the same command with the original approval to recover.
+The promoted file stays at its approved path.
+
+Before enabling physical removal, verify that the promoted directory is
+exclusive to that storage scope, including other configured local paths
+that could refer to the same directory.
 
 | Boundary | Required state and retry behavior |
 | --- | --- |

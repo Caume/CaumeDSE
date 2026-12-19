@@ -36,7 +36,8 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-delete', '--preview-v2-rename', '--apply-v2-rename', '--advance-v2-rename-witness',
+                       '--preview-v2-delete', '--apply-v2-delete', '--preview-v2-rename', '--apply-v2-rename',
+                       '--advance-v2-rename-witness',
                        '--read-v2-renamed', '--prepare-v2-renamed-live-read',
                        '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
@@ -1518,6 +1519,101 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((intent.stat().st_ino, intent.read_bytes()), (inode, content))
         self.assertFalse(quarantine.exists())
         self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in before}, before)
+        self.check_floor_two_delete_apply(register, options, token, stale_token, image, active, row,
+                                          intent, quarantine, fields)
+
+    def check_floor_two_delete_apply(self, register, options, token, stale_token, image, active, row,
+                                    intent, quarantine, fields):
+        fork, witness = self.root / 'delete-apply-manager', self.root / 'delete-apply-witness'
+        for target, source in ((fork, self.authority), (witness, self.witness)):
+            target.mkdir(mode=0o700)
+            for file in source.iterdir():
+                self.private(str((target / file.name).relative_to(self.root)), file.read_bytes())
+        registry_file, witness_file = fork / 'registry.sqlite', witness / 'witness.sqlite'
+        old_db, old_registry, old_witness = (path.read_bytes() for path in (active, registry_file, witness_file))
+        sibling = self.private(str(image.with_name('delete-sibling').relative_to(self.root)), b'sibling payload')
+        unchanged = {path: (path.stat().st_ino, path.read_bytes()) for path in (image, sibling, intent)}
+        successor = fields['next-catalog']
+        flags = {'delete-intent-file': intent, 'delete-quarantine': quarantine,
+                 'delete-intent-digest': fields['delete-intent-digest'], 'approved-delete-catalog': successor}
+
+        def apply(*, interrupt=None, witness_token=token, output=None, **overrides):
+            env = {'CDSE_DEBUG_DELETE_INTERRUPT': interrupt} if interrupt else None
+            return register('--apply-v2-delete', witness=witness_token, changes={'manager': str(fork),
+                            'witness': str(witness)}, env=env, output=output, **(flags | overrides))
+
+        def expect(result, code, stdout=b''):
+            self.assertEqual((result.returncode, result.stdout), (code, stdout), result.stderr)
+
+        def layout():
+            with closing(sqlite3.connect(active)) as db:
+                return db.execute('SELECT * FROM documents ORDER BY id').fetchall()
+
+        original_rows = layout()
+        try:
+            for overrides in ({'delete-intent-digest': None}, {'delete-intent-digest': '00' * 32},
+                              {'approved-delete-catalog': None}, {'approved-delete-catalog': '00' * 40},
+                              {'delete-quarantine': image.with_name('other-quarantine')}):
+                expect(apply(**overrides), 1)
+            expect(apply(witness_token=stale_token), 1)
+            quarantine.symlink_to(image)
+            expect(apply(), 1)
+            quarantine.unlink()
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute('UPDATE documents SET id=? WHERE id=?', (max(r[0] for r in original_rows) + 1, row[0]))
+            expect(apply(), 1)
+            active.write_bytes(old_db)
+            self.assertEqual((active.read_bytes(), registry_file.read_bytes(), witness_file.read_bytes()),
+                             (old_db, old_registry, old_witness))
+
+            interrupted = apply(interrupt='after-row')
+            debug = interrupted.returncode == 86
+            if debug:
+                expect(interrupted, 86)
+                self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), (old_registry, old_witness))
+                self.assertEqual(layout(), [sibling_row for sibling_row in original_rows if sibling_row != row])
+                expect(apply(interrupt='after-catalog'), 86)
+                self.assertEqual(self.command('map-anchor', directory=fork).stdout.decode().strip(), successor)
+                self.assertEqual(witness_file.read_bytes(), old_witness)
+                retired = active.read_bytes()
+                active.write_bytes(old_db)
+                expect(apply(), 2)
+                self.assertEqual((active.read_bytes(), witness_file.read_bytes()), (old_db, old_witness))
+                active.write_bytes(retired)
+                expect(apply(interrupt='after-witness'), 86)
+            else:
+                self.assertEqual(interrupted.returncode, 0, interrupted.stderr)
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as sink:
+                    lost = apply(output=sink)
+                self.assertEqual(lost.returncode, 1, lost.stderr)
+
+            durable = tuple(path.read_bytes() for path in (active, registry_file, witness_file))
+            result = apply()
+            self.assertEqual((result.returncode, result.stderr), (0, b''))
+            output = dict(line.split('=', 1) for line in result.stdout.decode().splitlines())
+            self.assertEqual(output['state'], 'delete-revoked-v2')
+            self.assertEqual(output['catalog'], successor)
+            self.assertEqual(int(output['witness-token'][:16], 16), int(token[:16], 16) + 1)
+            self.assertEqual(self.command('witness-check', self.current(), successor, directory=witness).returncode, 0)
+            expect(apply(), 0, result.stdout)
+            self.assertEqual(tuple(path.read_bytes() for path in (active, registry_file, witness_file)), durable)
+            self.assertEqual(layout(), [sibling_row for sibling_row in original_rows if sibling_row != row])
+            active.write_bytes(old_db)
+            expect(apply(), 2)
+            self.assertEqual((active.read_bytes(), registry_file.read_bytes(), witness_file.read_bytes()),
+                             (old_db, *durable[1:]))
+            active.write_bytes(durable[0])
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')', row)
+                db.execute('UPDATE documents SET resourceInfo=? WHERE id=?', ('unrelated', row[0]))
+            expect(apply(), 1)
+            self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), durable[1:])
+            self.assertFalse(quarantine.exists())
+            self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in unchanged}, unchanged)
+        finally:
+            active.write_bytes(old_db)
+            sibling.unlink()
 
     def check_floor_two_rename_preflight(self, run_registration, options, live_digest, image, active, row,
                                         sibling, alternate, alternate_name, previous_token, token, password_file):
