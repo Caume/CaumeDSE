@@ -955,14 +955,15 @@ done:
 #endif
 }
 
-int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+static int cmeRegCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
-    int (*recheck)(void *), void *context)
+    const cmeColumnDeleteRow *retirement, int (*recheck)(void *), void *context)
 {
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
     sqlite3 *active=NULL;
     sqlite3_stmt *currentRow=NULL;
+    unsigned char digest[32];
     unsigned int budget=20000;
     sqlite3_int64 matchingId;
     int result=1,flags=SQLITE_OPEN_READWRITE|SQLITE_OPEN_FULLMUTEX;
@@ -983,6 +984,22 @@ int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeCo
         cmeRegWritableDocuments(active) || cmeRegActiveScope(active,query) ||
         cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL,NULL) ||
         (expectedPresent && *expectedPresent!=(matchingId!=0))) goto done;
+    if (retirement)
+    {
+        if (cmeRegRenameRowDigest(approved.row,retirement->rowId,NULL,NULL,digest) ||
+            CRYPTO_memcmp(digest,retirement->rowDigest,32)) goto done;
+        if (matchingId)
+        {
+            if (matchingId!=retirement->rowId || CRYPTO_memcmp(guard->digest,retirement->oldDatabase,32)) goto done;
+        }
+        else
+        {
+            if (sqlite3_prepare_v2(active,"SELECT 1 FROM main.documents WHERE id=?1",-1,&currentRow,NULL)!=SQLITE_OK ||
+                sqlite3_bind_int64(currentRow,1,retirement->rowId)!=SQLITE_OK ||
+                sqlite3_step(currentRow)!=SQLITE_DONE) goto done;
+            sqlite3_finalize(currentRow); currentRow=NULL;
+        }
+    }
     if (action==cmeColumnCatalogUnregister)
     {
         if ((matchingId && cmeRegRemoveApproved(active,matchingId)) ||
@@ -1009,10 +1026,26 @@ done:
     (void)guard;
     (void)action;
     (void)expectedPresent;
+    (void)retirement;
     (void)recheck;
     (void)context;
     return(3);
 #endif
+}
+
+int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
+    int (*recheck)(void *), void *context)
+{
+    return(cmeRegCatalogUpdate(snapshot,query,guard,action,expectedPresent,NULL,recheck,context));
+}
+
+int cmeColumnCatalogDeleteRow(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present,
+    int (*recheck)(void *), void *context)
+{
+    if (!row || row->rowId<1) return(1);
+    return(cmeRegCatalogUpdate(snapshot,query,active,cmeColumnCatalogUnregister,&present,row,recheck,context));
 }
 
 static int cmeRegCheck(cmeContextManager *manager, const cmeContextCopyTarget *target,

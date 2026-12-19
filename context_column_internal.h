@@ -99,6 +99,15 @@ int cmeColumnRenameSelectorOpen(const char *selector, const char *key, const uns
 int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, cmeColumnCatalogAction action, const int *expectedPresent,
     int (*recheck)(void *), void *context);
+typedef struct
+{
+    sqlite3_int64 rowId;
+    unsigned char rowDigest[32],oldDatabase[32];
+} cmeColumnDeleteRow;
+
+int cmeColumnCatalogDeleteRow(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
+    const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present,
+    int (*recheck)(void *), void *context);
 int cmeColumnUpdateRegistration(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,
     cmeColumnCatalogAction action);
 int cmeColumnReadRegistered(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,
