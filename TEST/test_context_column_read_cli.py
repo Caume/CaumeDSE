@@ -1145,6 +1145,25 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(self.current(), registry_token)
         self.assertEqual(self.map_read(name=approval['map']).stdout, source_map)
         self.assertEqual(tuple((path.read_bytes(), path.stat().st_ino) for path in retained), preserved)
+
+        # Existing revocation retries verify the original image even after
+        # acknowledgment. Delete will need separate durable completion proof.
+        held = destination.with_name('held-after-revocation.sqlite')
+        destination.rename(held)
+        try:
+            missing = complete()
+            self.assertEqual((missing.returncode, missing.stdout), (1, b''), missing.stderr)
+            replacement = self.private(str(destination.relative_to(self.root)), held.read_bytes())
+            self.assertNotEqual(replacement.stat().st_ino, held.stat().st_ino)
+            substituted = complete()
+            self.assertEqual((substituted.returncode, substituted.stdout), (1, b''), substituted.stderr)
+            self.assertEqual((registry.read_bytes(), witness.read_bytes()), (committed, finished))
+        finally:
+            os.replace(held, destination)
+        recovered = complete()
+        self.assertEqual((recovered.returncode, recovered.stdout, recovered.stderr), (0, expected, b''))
+        self.assertEqual((registry.read_bytes(), witness.read_bytes()), (committed, finished))
+        self.assertEqual(tuple((path.read_bytes(), path.stat().st_ino) for path in retained), preserved)
         self.check_restored_floor_two_checkpoint(authority, registry_token, successor, token, acknowledged)
 
     def check_restored_floor_two_checkpoint(self, previous_pair, registry, catalog, previous_token, acknowledged):

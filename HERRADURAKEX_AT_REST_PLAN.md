@@ -5529,8 +5529,48 @@ witness token through the existing witness settings. Keep the image,
 map and normal mutual-TLS authorization settings. Scoped reads verify
 the registered replacement fields and local row ID. The old selector
 returns 404, and stale witness or inconsistent registration withholds
-plaintext. Guarded delete follows as a separate operation with retained
-revocation evidence.
+plaintext.
+
+### Guarded floor-2 delete design (#160)
+
+Delete removes one promoted local ColumnFile from its approved storage
+directory after its registration has been retired and its map tombstone
+has been witnessed. It leaves the original export, other registrations,
+authority history and independently retained recovery evidence in place.
+The deletion guarantee covers the managed directory entry. Backup
+expiration and secure media erasure are separate operations.
+
+The first implementation should target the existing schema-7 witnessed
+copy and its single-part local registration. A later adapter can use the
+same order for a renamed registration after establishing the exact current
+selector and witnessed map successor. Keep the engine and other writers
+stopped throughout the operation.
+
+Before changing anything, verify that the active registration is the
+exact approved row, that no other registration claims the promoted
+payload, and that the promoted file has the approved identity and digest.
+Durably retain a signed intent outside the engine and both authority
+directories. It binds the original authority and witness pins, exact
+registration, intended map tombstone, approved image path, private parent
+and file identities, image digest, and an unused quarantine leaf in the
+same parent. Independently retain the intent digest.
+
+| Boundary | Required state and retry behavior |
+| --- | --- |
+| Retire the registration | Remove only the approved row in a ResourcesDB transaction. An exact retry verifies absence and rechecks for conflicting registrations or reuse. Leave the image in place. |
+| Commit and acknowledge revocation | Commit the approved tombstone and independently retain its witness token. Repeat with the original approval if the acknowledgment is lost. Keep the image in place so the existing revocation command can still verify its promotion proof. |
+| Move to quarantine | Recheck the witnessed tombstone and row absence, then move the exact file to the intent's quarantine leaf without replacement. Sync the private parent directory. Retry by verifying the approved inode and digest at either the original path or the quarantine leaf. Refuse both present, conflicting bytes, and unexpected absence. |
+| Authorize final removal | Durably record successful quarantine verification and authorization to unlink. Recheck the witnessed tombstone and quarantine file identity, unlink the approved leaf and sync the parent. An exact retry may accept both names absent once the authenticated removal authorization exists and current authority still proves revocation. |
+| Retain completion | Persist a signed completion record bound to the intent and witnessed tombstone. Retain it and the witness pin independently. After authenticated completion, status checks use the retained evidence and absence checks because the original promotion proof requires a present image. |
+
+Retain the tombstone and the retired row identity so downstream recovery
+can reject a restored pre-delete checkpoint or a conflicting registration.
+Verify stale witness refusal, restored rows, wrong paths, changed and
+same-byte replacement inodes, occupied quarantine, lost acknowledgments
+at each boundary, and preservation of sibling files. Existing map
+revocation already retains the promoted file. The regression confirms
+that a missing or substituted promoted image blocks a revocation retry
+and that retry succeeds once the same approved inode returns.
 
 ## Verify a restored authority checkpoint (#147 phase 67)
 
