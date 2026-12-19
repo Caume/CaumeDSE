@@ -37,6 +37,7 @@ class CommandTests(unittest.TestCase):
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
                        '--preview-v2-rename', '--apply-v2-rename', '--advance-v2-rename-witness',
+                       '--read-v2-renamed', '--prepare-v2-renamed-live-read',
                        '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
             self.assertIn(action.encode(), usage.stdout)
             result = subprocess.run([*args, action], capture_output=True, timeout=30)
@@ -224,7 +225,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 stderr=subprocess.PIPE, timeout=90, env=dict(os.environ, **(env or {})))
             self.assertNotIn(PASSWORD, result.stderr)
             self.assertNotIn(b'fixture-alpha', result.stderr)
-            if action != '--read-v2-copy':
+            if action not in ('--read-v2-copy', '--read-v2-renamed'):
                 self.assertNotIn(b'fixture-alpha', result.stdout or b'')
             return result
 
@@ -1211,10 +1212,11 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 'active-resources': active, 'registration-key-file': key, 'org-resource-id': self.registration_org,
                 'storage-id': self.registration_storage, 'document-id': 'fixture-copy', 'metadata-profile': self.metadata_profile}
 
-        def run_registration(action, witness=token, output=None, changes=None, env=None, **overrides):
+        def run_registration(action, witness=token, output=None, changes=None, env=None, cell=None, **overrides):
             options = args | overrides
             flags = tuple(arg for name, value in options.items() if value is not None for arg in (f'--{name}', str(value)))
-            result = step(action, catalog_witness=witness, registration=flags, output=output, changes=changes, env=env)
+            result = step(action, catalog_witness=witness, registration=flags, output=output, changes=changes, env=env,
+                          **(cell or {}))
             self.assertNotIn(b'fixture-source-key', (result.stdout or b'') + result.stderr)
             self.assertNotIn(str(self.root).encode(), result.stderr)
             return result
@@ -1367,7 +1369,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                          (0, f'state=live-read-prepared-v2\nlive-read-digest={live_digest}\n'.encode(), b''))
         self.assertEqual(active.read_bytes(), exact)
         self.check_floor_two_rename_preflight(run_registration, catalog_options, live_digest, destination, active,
-                                             current_rows[-1], old_row, alternate, alternate_name, previous_token, token)
+                                             current_rows[-1], old_row, alternate, alternate_name, previous_token, token,
+                                             target_password_file)
         with closing(sqlite3.connect(active)) as db, db:
             db.execute('UPDATE documents SET resourceInfo=? WHERE id=?', (old_row[4], current_rows[-1][0]))
         conflicting = active.read_bytes()
@@ -1420,7 +1423,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         return active, snapshot, live_digest, retire_current, alternate, alternate_name
 
     def check_floor_two_rename_preflight(self, run_registration, options, live_digest, image, active, row,
-                                        sibling, alternate, alternate_name, previous_token, token):
+                                        sibling, alternate, alternate_name, previous_token, token, password_file):
         intent = active.parent.parent / 'rename.preflight'
         old_name = 'fixture-copy'
         authority = self.authority_files()
@@ -1499,12 +1502,12 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         active.write_bytes(active_bytes)
         self.assertEqual(rename().stdout, result.stdout)
         self.check_floor_two_rename_selector(rename, run_registration, intent, record, active, row, alternate_name,
-                                            options, token)
+                                            options | {'destination_image': image}, token, password_file)
         self.assertEqual((image.stat().st_ino, image.read_bytes(), active.read_bytes(), self.authority_files()),
                          (*image_before, active_bytes, authority))
 
     def check_floor_two_rename_selector(self, rename, registration, intent, preflight, active, row, new_name,
-                                       options, token):
+                                       options, token, password_file):
         path = intent.with_suffix('.selector')
         approved = hashlib.sha256(preflight).hexdigest()
 
@@ -1551,7 +1554,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         rename_intent, pins = self.check_floor_two_rename_intent(prepare, intent, preflight, path, fresh, active,
                                                                row, selector, lookup, options, token)
         self.check_floor_two_rename_apply(registration, rename_intent, pins, active, row, selector, lookup,
-                                         new_name, options)
+                                         new_name, options, token, password_file)
 
         # Exercise the production scoped registration decoder with a private
         # fixture containing the two replacement fields.
@@ -1647,7 +1650,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((path.stat().st_ino, path.read_bytes()), (inode, content))
         return path, pins
 
-    def check_floor_two_rename_apply(self, registration, intent, pins, active, row, selector, lookup, new_name, options):
+    def check_floor_two_rename_apply(self, registration, intent, pins, active, row, selector, lookup, new_name, options,
+                                    old_token, password_file):
         fork, witness = self.root / 'rename-apply-manager', self.root / 'rename-apply-witness'
         for target, source in ((fork, self.authority), (witness, self.witness)):
             target.mkdir(mode=0o700)
@@ -1673,6 +1677,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             return self.command('map-anchor', directory=fork).stdout.decode().strip()
 
         advance = '--advance-v2-rename-witness'
+        readback = '--read-v2-renamed'
+        cell = dict(target_password=password_file, table='data', row=1, field='value')
+        reviewed = intent.with_suffix('.renamed-resources')
+        prepare_live = '--prepare-v2-renamed-live-read'
         try:
             expect(run(advance), 2)
             expect(run(**{'rename-intent-digest': '00' * 32}), 1)
@@ -1700,6 +1708,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(anchor(), successor)
             self.assertEqual(witness_file.read_bytes(), retained_witness)
             self.assertEqual(self.command('witness-check', registry, successor, directory=witness).returncode, 2)
+            expect(run(readback, cell=cell, **{'renamed-witness-token': old_token}), 2)
+            expect(run(prepare_live, **{'renamed-witness-token': old_token, 'renamed-registration': reviewed}), 2)
+            self.assertFalse(reviewed.exists())
             with closing(sqlite3.connect(active)) as db:
                 self.assertEqual(db.execute('SELECT * FROM documents WHERE id=?', (row[0],)).fetchone(),
                                  (*row[:7], selector, *row[8:15], lookup, *row[16:]))
@@ -1720,12 +1731,30 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             expect(run(advance), 0, result.stdout)
             self.assertEqual(self.command('witness-check', registry, successor, directory=witness).returncode, 0)
             expect(run(), 0, applied.replace(b'advance-required', b'already-advanced'))
+            new_token = dict(line.split('=', 1) for line in result.stdout.decode().splitlines())['witness-token']
+            current = {'renamed-witness-token': new_token}
+            expect(run(readback, cell=cell, **current), 0, b'fixture-alpha')
+            expect(run(readback, cell=cell | {'row': 2}, **current), 0, b'fixture-beta')
+            expect(run(readback, cell=cell | {'target_password': self.password_file}, **current), 1)
+            expect(run(readback, cell=cell, **{'renamed-witness-token': old_token}), 2)
+            expect(run(readback, cell=cell, **(current | {'new-document-id': 'fixture-copy'})), 1)
+            prepared = run(prepare_live, **(current | {'renamed-registration': reviewed}))
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            self.assertEqual(reviewed.read_bytes(), current_db)
+            self.assertEqual(reviewed.stat().st_mode & 0o777, 0o600)
+            expect(run(prepare_live, **(current | {'renamed-registration': reviewed})), 0, prepared.stdout)
+            self.check_floor_two_renamed_https(active, reviewed, prepared.stdout, fork, witness,
+                                              old_token, new_token, new_name, options, password_file)
             active.write_bytes(old_db)
             expect(run(), 2)
+            expect(run(readback, cell=cell, **current), 2)
             self.assertEqual(active.read_bytes(), old_db)
             self.assertEqual((active.stat().st_ino, intent.read_bytes()), (old_inode, original_intent))
         finally:
             active.write_bytes(old_db)
+
+    def check_floor_two_renamed_https(self, *args):
+        """The live test suite supplies the mutual-TLS harness."""
 
     def test_supplied_pins_and_original_envelope_are_required(self):
         for options, code in (

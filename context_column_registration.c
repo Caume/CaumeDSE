@@ -676,9 +676,10 @@ static int cmeRegCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cm
     cmeRegApproved approved={0};
     sqlite3 *active=NULL;
     sqlite3_stmt *currentRow=NULL;
-    sqlite3_int64 matchingId=0;
+    sqlite3_int64 matchingId=0,approvedId;
+    const char *selector;
     unsigned int activeBudget=20000;
-    int result,flags=SQLITE_OPEN_READONLY|SQLITE_OPEN_FULLMUTEX;
+    int result,renamed,flags=SQLITE_OPEN_READONLY|SQLITE_OPEN_FULLMUTEX;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags|=SQLITE_OPEN_NOFOLLOW;
 #endif
@@ -692,8 +693,12 @@ static int cmeRegCatalogMatch(const cmeColumnCatalogSnapshot *snapshot, const cm
     sqlite3_progress_handler(active,1000,cmeRegBudget,&activeBudget);
     if (guard)
     {
+        approvedId=sqlite3_column_int64(approved.row,0);
+        selector=cmeRegSQLText(approved.row,7);
+        renamed=selector && !strncmp(selector,cmeRenameSelectorPrefix,sizeof(cmeRenameSelectorPrefix)-1);
         if (sqlite3_exec(active,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK || cmeRegWritableDocuments(active) ||
             cmeRegActiveScope(active,query) || cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL,NULL) ||
+            (matchingId && renamed && matchingId!=approvedId) ||
             sqlite3_step(approved.row)!=SQLITE_DONE || cmeRegActiveIdentity(query->path,guard) ||
             cmeOfflineVerifyParent(query->path,guard)) goto done;
         result=matchingId ? 0 : cmeColumnCatalogMissing;

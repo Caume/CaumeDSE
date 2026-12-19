@@ -5510,13 +5510,27 @@ independently. Repeating with the original pins after a lost response
 returns the same token. A restored old row after witness advancement is
 refused.
 
-The current CLI and HTTPS approvals still require their original
-registration. The CLI regression verifies that a conflicting registration
-blocks preview and apply under an alternate name. The HTTPS regression
-verifies that an alternate protected row with the old approval withholds
-plaintext. The owner workflow still needs to approve offline and HTTPS
-reads at the new selector. Guarded delete follows as a separate operation
-with retained revocation evidence.
+In 2.92.0, use the same original intent and catalog pins with
+`--read-v2-renamed --renamed-witness-token TOKEN`. Supply the independently
+retained token from rename advancement, the target password file, table,
+row and field. The command checks the exact replacement registration and
+reads the mapped cell under the current witnessed catalog. Stdout
+contains the authenticated cell bytes.
+
+For HTTPS, use `--prepare-v2-renamed-live-read --renamed-witness-token TOKEN
+--renamed-registration FILE` with the same original intent and catalog
+pins. Use a private owner directory outside the active database and
+authority directories. The command saves a verified post-rename
+ResourcesDB snapshot and reports its live read digest. Set
+`CDSE_V2_READ_DOCUMENT` to the new document ID,
+`CDSE_V2_READ_FLOOR2_REGISTRATION` to that snapshot,
+`CDSE_V2_READ_RELEASE_DIGEST` to the reported digest, and supply the new
+witness token through the existing witness settings. Keep the image,
+map and normal mutual-TLS authorization settings. Scoped reads verify
+the registered replacement fields and local row ID. The old selector
+returns 404, and stale witness or inconsistent registration withholds
+plaintext. Guarded delete follows as a separate operation with retained
+revocation evidence.
 
 ## Verify a restored authority checkpoint (#147 phase 67)
 

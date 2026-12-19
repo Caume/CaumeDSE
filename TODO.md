@@ -1675,7 +1675,7 @@
   - **Protected replacement selector added in 2.89.0.** Prepare the encrypted document ID and its lookup from a separately retained preflight digest. Use a fresh key salt and nonce, authenticate the immutable row fields, and retain a signed, retryable selector file.
   - **Exact row approval and rename intent added in 2.90.0.** Verify the independently retained selector digest, bind the old and replacement rows to the active local ID, and save the signed intent before reporting the previewed catalog successor.
   - **Guarded rename apply, recovery and witness advancement added in 2.91.0.** Authenticate the retained intent and approved successor. Hold the ResourcesDB write lock while committing the catalog and changing the two selector fields. Replay the exact original approval across catalog, row and witness commit boundaries. Advance the witness only after verifying the exact replacement row.
-  - **Verify renamed readback.** Use the witnessed rename and approved post-rename registration to authorize offline CLI and HTTPS reads under the new selector. Verify refusal of the old selector and stale approvals.
+  - **Renamed readback added in 2.92.0.** Require the exact applied rename and current retained witness for offline CLI reads and to prepare an approved HTTPS registration snapshot. Verify the new selector, refusal of stale witness and old selector, and refusal of a replacement registration with a different local row ID.
   - **Cover guarded delete.** Define deletion beyond registration retirement and map revocation, retain revocation evidence, and verify recovery after interruption.
   - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
