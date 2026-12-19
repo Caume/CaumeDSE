@@ -5578,9 +5578,23 @@ publishing the witnessed tombstone. After success, retain the reported
 lost, repeat the same command with the original approval to recover.
 The promoted file stays at its approved path.
 
-Before enabling physical removal, verify that the promoted directory is
-exclusive to that storage scope, including other configured local paths
-that could refer to the same directory.
+In 2.95.0, use `--quarantine-v2-delete` with the apply arguments and add
+`--delete-witness-token TOKEN` from the successful apply. Keep the engine,
+storage directory writers, and authority writers stopped. Under the
+ResourcesDB write lock, the command verifies the retired row is absent
+and resolves each configured local storage path to its directory device
+and inode. Only the approved organization and storage may resolve to the
+promoted directory. The command refuses unreadable storage records and
+local paths that are relative, unavailable, or shared with another scope.
+The supplied registration key and metadata profile must authenticate the
+storage inventory.
+
+After checking the witnessed tombstone, the command moves the exact file
+to the approved name in the same directory using Linux's atomic
+no-replace rename and syncs the directory. If the response is lost,
+repeat the command with the same pins. Success reports
+`state=delete-quarantined-v2` after verifying the exact file at the
+quarantine name. The file stays there pending final removal.
 
 | Boundary | Required state and retry behavior |
 | --- | --- |

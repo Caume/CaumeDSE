@@ -36,7 +36,7 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-delete', '--apply-v2-delete', '--preview-v2-rename', '--apply-v2-rename',
+                       '--preview-v2-delete', '--apply-v2-delete', '--quarantine-v2-delete', '--preview-v2-rename', '--apply-v2-rename',
                        '--advance-v2-rename-witness',
                        '--read-v2-renamed', '--prepare-v2-renamed-live-read',
                        '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
@@ -1611,9 +1611,85 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), durable[1:])
             self.assertFalse(quarantine.exists())
             self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in unchanged}, unchanged)
+            if debug:
+                # Quarantine changes image ctime, which the earlier live-read approval pins.
+                self.addCleanup(self.check_floor_two_delete_quarantine, register, fork, witness, token,
+                                output['witness-token'], flags, active, image, quarantine, row, durable[0])
         finally:
             active.write_bytes(old_db)
             sibling.unlink()
+
+    def check_floor_two_delete_quarantine(self, register, fork, witness, original_token, token,
+                                         flags, active, image, quarantine, row, retired):
+        def move(interrupt=None, **overrides):
+            flags_with_token = flags | {'delete-witness-token': token} | overrides
+            return register('--quarantine-v2-delete', witness=original_token,
+                            changes={'manager': str(fork), 'witness': str(witness)},
+                            env={'CDSE_DEBUG_DELETE_INTERRUPT': interrupt} if interrupt else None, **flags_with_token)
+
+        def expect(result, code, stdout=b''):
+            self.assertEqual((result.returncode, result.stdout), (code, stdout), result.stderr)
+            if code == 0:
+                self.assertEqual(result.stderr, b'')
+
+        def set_path(path, alias=None):
+            env = dict(self.reg_env, CDSE_FIXTURE_STORAGE_PATH=str(path))
+            if alias:
+                env['CDSE_FIXTURE_STORAGE_ALIAS'] = alias
+            result = subprocess.run([PAYLOAD, active.parent, 'test-storage-path'], env=env, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        registry_file, witness_file = fork / 'registry.sqlite', witness / 'witness.sqlite'
+        authority = registry_file.read_bytes(), witness_file.read_bytes()
+        image_stat, payload = image.stat(), image.read_bytes()
+        sibling = self.private(str(image.with_name('quarantine-sibling').relative_to(self.root)), b'sibling payload')
+        alias = self.root / 'aliased-delete-storage'
+        parked = image.with_name('delete-parked.sqlite')
+        active_before = active.read_bytes()
+        try:
+            active.write_bytes(retired)
+            set_path(active.parent)
+            expect(move(), 1)
+            set_path(image.parent)
+            baseline = active.read_bytes()
+            expect(move(**{'delete-witness-token': None}), 1)
+            expect(move(**{'delete-witness-token': original_token}), 2)
+            alias.symlink_to(image.parent, target_is_directory=True)
+            set_path(alias, 'test-alias-storage')
+            expect(move(), 1)
+            alias.unlink()
+            active.write_bytes(baseline)
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')', row)
+            expect(move(), 2)
+            active.write_bytes(baseline)
+            self.private(str(quarantine.relative_to(self.root)), payload)
+            expect(move(), 1)
+            quarantine.unlink()
+            image.rename(parked)
+            expect(move(), 1)
+            self.private(str(quarantine.relative_to(self.root)), payload)
+            expect(move(), 1)
+            quarantine.unlink()
+            parked.rename(image)
+            self.assertEqual(image.stat().st_ino, image_stat.st_ino)
+            expect(move(interrupt='after-quarantine-move'), 86)
+            self.assertFalse(image.exists())
+            self.assertEqual((quarantine.stat().st_ino, quarantine.read_bytes()), (image_stat.st_ino, payload))
+            expect(move(), 0, b'state=delete-quarantined-v2\n')
+            expect(move(), 0, b'state=delete-quarantined-v2\n')
+            self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), authority)
+            self.assertEqual(active.read_bytes(), baseline)
+            self.assertEqual(sibling.read_bytes(), b'sibling payload')
+        finally:
+            active.write_bytes(active_before)
+            sibling.unlink()
+            if not image.exists():
+                held = parked if parked.exists() else quarantine
+                if held.exists():
+                    held.rename(image)
+            if alias.is_symlink():
+                alias.unlink()
 
     def check_floor_two_rename_preflight(self, run_registration, options, live_digest, image, active, row,
                                         sibling, alternate, alternate_name, previous_token, token, password_file):

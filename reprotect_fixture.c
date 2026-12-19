@@ -69,6 +69,40 @@ static const char *cmeFixtureKey(void)
     return(getenv("CDSE_FIXTURE_LEGACY_RAW") ? "Password" : "fixture-source-key");
 }
 
+#if defined(DEBUG)
+static int cmeFixtureStoragePath(const char *root, const char *path, const char *alias)
+{
+    char database[PATH_MAX],*salt=NULL,*cipher=NULL,*tag=NULL,*cell=NULL;
+    const char *values[]={path,alias};
+    sqlite3 *db=NULL;
+    sqlite3_stmt *read=NULL,*write=NULL;
+    int i,written,result=1;
+
+    if (!path || snprintf(database,sizeof(database),"%s/ResourcesDB",root)>=(int)sizeof(database) ||
+        sqlite3_open(database,&db)!=SQLITE_OK ||
+        sqlite3_prepare_v2(db,"SELECT salt FROM storage WHERE id=1",-1,&read,NULL)!=SQLITE_OK ||
+        sqlite3_step(read)!=SQLITE_ROW || !(salt=strdup((const char *)sqlite3_column_text(read,0)))) goto done;
+    sqlite3_finalize(read); read=NULL;
+    if (sqlite3_prepare_v2(db,alias ?
+        "INSERT INTO storage SELECT NULL,userId,orgId,salt,resourceInfo,location,type,?2,?1,accessUser,accessPassword,"
+        "orgResourceId FROM storage WHERE id=1" : "UPDATE storage SET accessPath=?1 WHERE id=1",
+        -1,&write,NULL)!=SQLITE_OK) goto done;
+    for (i=0;i<(alias ? 2 : 1);i++)
+    {
+        if (cmeProtectDBSaltedValue(values[i],&cipher,cmeDefaultEncAlg,&salt,cmeFixtureKey(),&written) ||
+            cmeHMACByteString((const unsigned char *)cipher,(unsigned char **)&tag,strlen(cipher),&written,"sha256",
+                &salt,cmeFixtureKey()) || cmeStrConstrAppend(&cell,"%s%s",tag,cipher) ||
+            sqlite3_bind_text(write,i+1,cell,-1,SQLITE_TRANSIENT)!=SQLITE_OK) goto done;
+        cmeFree(cipher); cmeFree(tag); cmeFree(cell);
+    }
+    result=(sqlite3_step(write)!=SQLITE_DONE || sqlite3_changes(db)!=1);
+done:
+    sqlite3_finalize(read); sqlite3_finalize(write); sqlite3_close(db);
+    cmeFree(salt); cmeFree(cipher); cmeFree(tag); cmeFree(cell);
+    return(result);
+}
+#endif
+
 static int cmeFixtureCancel(void *context)
 {
     (void)context;
@@ -382,6 +416,8 @@ int main(int argc, char **argv)
     if (argc!=3) return(2);
     cmeInitDefaultEncAlg();
 #ifdef DEBUG
+    if (!strcmp(argv[2],"test-storage-path"))
+        return(cmeFixtureStoragePath(argv[1],getenv("CDSE_FIXTURE_STORAGE_PATH"),getenv("CDSE_FIXTURE_STORAGE_ALIAS")));
     if (!strcmp(argv[2],"init-test-engine"))
     {
         if (cmeSetDebugTestDataDirectory(argv[1])) return(1);
