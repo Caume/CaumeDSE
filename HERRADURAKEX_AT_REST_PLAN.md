@@ -5596,6 +5596,23 @@ repeat the command with the same pins. Success reports
 `state=delete-quarantined-v2` after verifying the exact file at the
 quarantine name. The file stays there pending final removal.
 
+In 2.96.0, use `--finalize-v2-delete` with the quarantine arguments and add
+`--delete-authorization-file FILE` and `--delete-completion-file FILE`.
+Choose distinct files in private owner directories outside the promoted
+image, active database, and authority directories. Keep the engine,
+storage directory writers, and authority writers stopped. The command
+rechecks the directory scope, retired row, and witnessed tombstone under
+the ResourcesDB write lock. It durably saves signed removal authorization
+before unlinking the approved quarantine leaf, then syncs the directory
+and saves a signed completion record.
+
+Retain both records and their reported digests independently with the
+witness token, intent, and original proof files. Repeat the same command
+with the same paths and pins to recover an interrupted removal or confirm
+completion. If both payload names are absent, the command requires the
+existing signed authorization and rechecks the directory, registration,
+and witnessed tombstone before returning `state=delete-completed-v2`.
+
 | Boundary | Required state and retry behavior |
 | --- | --- |
 | Retire the registration | Remove only the approved row in a ResourcesDB transaction. An exact retry verifies absence and rechecks for conflicting registrations or reuse. Leave the image in place. |
