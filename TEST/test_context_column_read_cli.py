@@ -38,6 +38,7 @@ class CommandTests(unittest.TestCase):
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
                        '--preview-v2-delete', '--preview-v2-renamed-delete', '--apply-v2-delete', '--apply-v2-renamed-delete',
                        '--quarantine-v2-delete', '--finalize-v2-delete',
+                       '--quarantine-v2-renamed-delete',
                        '--preview-v2-rename', '--apply-v2-rename',
                        '--advance-v2-rename-witness',
                        '--read-v2-renamed', '--prepare-v2-renamed-live-read',
@@ -1622,11 +1623,21 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             active.write_bytes(old_db)
             sibling.unlink()
 
+    def set_floor_two_delete_storage_path(self, active, path, alias=None):
+        env = dict(self.reg_env, CDSE_FIXTURE_STORAGE_PATH=str(path))
+        if alias:
+            env['CDSE_FIXTURE_STORAGE_ALIAS'] = alias
+        result = subprocess.run([PAYLOAD, active.parent, 'test-storage-path'], env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def check_floor_two_delete_quarantine(self, register, fork, witness, original_token, token,
-                                         flags, active, image, quarantine, row, retired):
+                                         flags, active, image, quarantine, row, retired, renamed=False):
+        action = '--quarantine-v2-renamed-delete' if renamed else '--quarantine-v2-delete'
+        state = b'state=renamed-delete-quarantined-v2\n' if renamed else b'state=delete-quarantined-v2\n'
+
         def move(interrupt=None, **overrides):
             flags_with_token = flags | {'delete-witness-token': token} | overrides
-            return register('--quarantine-v2-delete', witness=original_token,
+            return register(action, witness=original_token,
                             changes={'manager': str(fork), 'witness': str(witness)},
                             env={'CDSE_DEBUG_DELETE_INTERRUPT': interrupt} if interrupt else None, **flags_with_token)
 
@@ -1634,13 +1645,6 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((result.returncode, result.stdout), (code, stdout), result.stderr)
             if code == 0:
                 self.assertEqual(result.stderr, b'')
-
-        def set_path(path, alias=None):
-            env = dict(self.reg_env, CDSE_FIXTURE_STORAGE_PATH=str(path))
-            if alias:
-                env['CDSE_FIXTURE_STORAGE_ALIAS'] = alias
-            result = subprocess.run([PAYLOAD, active.parent, 'test-storage-path'], env=env, capture_output=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
 
         registry_file, witness_file = fork / 'registry.sqlite', witness / 'witness.sqlite'
         authority = registry_file.read_bytes(), witness_file.read_bytes()
@@ -1651,14 +1655,17 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         active_before = active.read_bytes()
         try:
             active.write_bytes(retired)
-            set_path(active.parent)
+            self.set_floor_two_delete_storage_path(active, active.parent)
             expect(move(), 1)
-            set_path(image.parent)
+            self.set_floor_two_delete_storage_path(active, image.parent)
             baseline = active.read_bytes()
             expect(move(**{'delete-witness-token': None}), 1)
             expect(move(**{'delete-witness-token': original_token}), 2)
+            if renamed:
+                expect(move(**{'rename-intent-digest': '00' * 32}), 1)
+                expect(move(**{'renamed-witness-token': original_token}), 1)
             alias.symlink_to(image.parent, target_is_directory=True)
-            set_path(alias, 'test-alias-storage')
+            self.set_floor_two_delete_storage_path(active, alias, 'test-alias-storage')
             expect(move(), 1)
             alias.unlink()
             active.write_bytes(baseline)
@@ -1679,13 +1686,21 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             expect(move(interrupt='after-quarantine-move'), 86)
             self.assertFalse(image.exists())
             self.assertEqual((quarantine.stat().st_ino, quarantine.read_bytes()), (image_stat.st_ino, payload))
-            expect(move(), 0, b'state=delete-quarantined-v2\n')
-            expect(move(), 0, b'state=delete-quarantined-v2\n')
+            expect(move(), 0, state)
+            expect(move(), 0, state)
+            if renamed:
+                quarantine.rename(parked)
+                self.private(str(quarantine.relative_to(self.root)), payload)
+                expect(move(), 1)
+                self.assertNotEqual(quarantine.stat().st_ino, image_stat.st_ino)
+                os.replace(parked, quarantine)
+                expect(move(), 0, state)
             self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), authority)
             self.assertEqual(active.read_bytes(), baseline)
             self.assertEqual(sibling.read_bytes(), b'sibling payload')
-            self.check_floor_two_delete_finalization(register, fork, witness, original_token, token,
-                                                     flags, active, image, quarantine, row)
+            if not renamed:
+                self.check_floor_two_delete_finalization(register, fork, witness, original_token, token,
+                                                         flags, active, image, quarantine, row)
             self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), authority)
             self.assertEqual(active.read_bytes(), baseline)
             self.assertEqual(sibling.read_bytes(), b'sibling payload')
@@ -2229,6 +2244,11 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                        output=output, env={'CDSE_DEBUG_DELETE_INTERRUPT': interrupt} if interrupt else None,
                        **(flags | overrides))
 
+        def quarantine_before_witness():
+            return run('--quarantine-v2-renamed-delete',
+                       changes={'manager': str(manager_copy), 'witness': str(witness_copy)},
+                       **(flags | {'delete-witness-token': token}))
+
         def expect(result, code, stdout=b''):
             self.assertEqual((result.returncode, result.stdout), (code, stdout), result.stderr)
             if code == 0:
@@ -2250,15 +2270,21 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             active.write_bytes(current_db)
             self.assertEqual((manager_file.read_bytes(), witness_file.read_bytes()), (old_manager, old_witness))
             self.assertEqual(self.command('map-anchor', directory=manager_copy).stdout.decode().strip(), catalog)
+            expect(quarantine_before_witness(), 2)
 
             interrupted = apply(interrupt='after-row')
             if interrupted.returncode == 86:
                 expect(interrupted, 86)
                 self.assertEqual((manager_file.read_bytes(), witness_file.read_bytes()), (old_manager, old_witness))
                 retired = active.read_bytes()
+                self.set_floor_two_delete_storage_path(active, image.parent)
+                expect(quarantine_before_witness(), 2)
+                active.write_bytes(retired)
                 expect(apply(interrupt='after-catalog'), 86)
                 self.assertEqual(self.command('map-anchor', directory=manager_copy).stdout.decode().strip(), successor)
                 self.assertEqual(witness_file.read_bytes(), old_witness)
+                self.set_floor_two_delete_storage_path(active, image.parent)
+                expect(quarantine_before_witness(), 2)
                 active.write_bytes(current_db)
                 expect(apply(), 2)
                 self.assertEqual((active.read_bytes(), witness_file.read_bytes()), (current_db, old_witness))
@@ -2290,6 +2316,12 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((manager_file.read_bytes(), witness_file.read_bytes()), durable[1:])
             self.assertEqual((image.stat().st_ino, image.read_bytes()), image_identity)
             self.assertFalse(pins['delete-quarantine'].exists())
+            if interrupted.returncode == 86:
+                renamed_row = next(other for other in before_rows if other[0] == row[0])
+                # Run the physical move after all checks that pin the image ctime.
+                self.addCleanup(self.check_floor_two_delete_quarantine, run, manager_copy, witness_copy,
+                                stale_token, output['witness-token'], flags, active, image,
+                                pins['delete-quarantine'], renamed_row, durable[0], renamed=True)
         finally:
             active.write_bytes(current_db)
 

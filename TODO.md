@@ -1683,7 +1683,8 @@
   - **Guarded final removal added in 2.96.0.** Persist signed authorization before unlinking, sync the approved directory, and retain signed completion evidence. Verify replay across authorization, unlink, and completion.
   - **Renamed guarded delete preview added in 2.97.0.** Verify the signed rename, exact replacement row and acknowledged catalog successor. Issue a distinct signed delete intent for the renamed selector and preview its tombstone.
   - **Renamed guarded delete apply added in 2.98.0.** Retire the exact replacement row, commit the tombstone and advance the witness. Recover across each durable boundary with the promoted image in place.
-  - **Complete guarded deletion for renamed registrations.** Extend quarantine, final removal, and recovery to the signed renamed-delete intent.
+  - **Renamed guarded delete quarantine added in 2.99.0.** Verify the witnessed tombstone, row absence and directory exclusivity. Quarantine the approved image and recover interrupted moves using its retained identity and digest.
+  - **Complete guarded deletion for renamed registrations.** Extend final removal and signed completion recovery to the signed renamed-delete intent.
   - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
 - [ ] #161 Integrate native cloud object storage as remote storage providers.

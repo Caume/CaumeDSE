@@ -5632,8 +5632,17 @@ witnesses the approved tombstone. It reports
 `state=renamed-delete-revoked-v2`. Retain its `witness-token`
 independently. If interrupted, repeat the command with the original
 pins, including the token issued after the rename. The promoted image
-stays in place for verification. Quarantine and final removal for the
-renamed intent remain follow-up work.
+stays in place for verification.
+
+In 2.99.0, use `--quarantine-v2-renamed-delete` with the renamed apply
+arguments and add `--delete-witness-token TOKEN` from that apply's output.
+With all writers stopped, the command checks the signed approvals, row
+absence, storage-directory exclusivity, and the witnessed tombstone.
+It moves the approved image to the same-parent quarantine name and
+reports `state=renamed-delete-quarantined-v2`. An exact retry verifies the
+file at the quarantine name using the signed delete intent and promotion
+proof, which remain usable after the move changes the file's ctime.
+Final removal of the renamed image remains follow-up work.
 
 | Boundary | Required state and retry behavior |
 | --- | --- |
