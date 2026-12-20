@@ -119,6 +119,7 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     const char *witnessToken=getenv("CDSE_V2_READ_WITNESS_TOKEN");
     const char *witnessTokenFile=getenv("CDSE_V2_READ_WITNESS_TOKEN_FILE");
     const char *witnessKeyIdFile=getenv("CDSE_V2_READ_WITNESS_KEY_ID_FILE");
+    const char *witnessCustodyFile=getenv("CDSE_V2_READ_WITNESS_CUSTODY_FILE");
     cmeOfflineArtifact source={.file=-1,.directory=-1};
     cmeOfflineArtifact published={.file=-1,.directory=-1};
     cmeContextColumnCustodyRoot roots[2];
@@ -149,8 +150,7 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     if (pthread_mutex_trylock(&cmeContextLiveLock)) return(503);
 
     if ((witnessToken && witnessTokenFile) ||
-        (witnessTokenFile ? cmeContextWitnessReadToken(witnessTokenFile,registryDirectory,witnessDirectory,&acknowledged) :
-            cmeContextWitnessDecodeToken(witnessToken,&acknowledged)) ||
+        (witnessCustodyFile && (witnessToken || witnessTokenFile || witnessKeyIdFile)) ||
         cmeOfflineDecodeHex(getenv("CDSE_V2_READ_DEPLOYMENT"),deployment,sizeof(deployment)) ||
         cmeOfflineDecodeHex(getenv("CDSE_V2_READ_ORGANIZATION"),organization,sizeof(organization)) ||
         cmeOfflineDecodeHex(getenv("CDSE_V2_READ_RELEASE_DIGEST"),digest,sizeof(digest)) ||
@@ -159,6 +159,10 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
         !CRYPTO_memcmp(registryKey,witnessKey,sizeof(registryKey)) ||
         (witnessKeyIdFile && cmeContextWitnessCheckKeyId(witnessKeyIdFile,registryDirectory,witnessDirectory,witnessKey)) ||
         cmeOfflineReadPrivate(getenv("CDSE_V2_READ_PASSWORD_FILE"),256,&password,&passwordLength,cmeOfflineBinaryFile)) goto done;
+    if (witnessCustodyFile ?
+        cmeContextWitnessReadCustody(witnessCustodyFile,registryDirectory,witnessDirectory,deployment,organization,witnessKey,&acknowledged) :
+        (witnessTokenFile ? cmeContextWitnessReadToken(witnessTokenFile,registryDirectory,witnessDirectory,&acknowledged) :
+            cmeContextWitnessDecodeToken(witnessToken,&acknowledged))) goto done;
     if (floorTwo)
     {
         if (cmeContextManagerOpenReadOnly(registryDirectory,registryKey,deployment,organization,&manager) ||
@@ -182,9 +186,11 @@ int cmeContextLiveRead(const char *org, const char *storage, const char *documen
     else
         result=cmeContextColumnRead(release,"data",row,"value",(const unsigned char *)password,passwordLength,value);
 outcome:
-    if (!result && ((witnessTokenFile &&
-        (cmeContextWitnessReadToken(witnessTokenFile,registryDirectory,witnessDirectory,&retained) ||
-         retained.revision!=acknowledged.revision || CRYPTO_memcmp(retained.digest,acknowledged.digest,sizeof(retained.digest)))) ||
+    if (!result && ((witnessCustodyFile ?
+        cmeContextWitnessReadCustody(witnessCustodyFile,registryDirectory,witnessDirectory,deployment,organization,witnessKey,&retained) :
+        (witnessTokenFile && cmeContextWitnessReadToken(witnessTokenFile,registryDirectory,witnessDirectory,&retained))) ||
+        ((witnessCustodyFile || witnessTokenFile) && (retained.revision!=acknowledged.revision ||
+            CRYPTO_memcmp(retained.digest,acknowledged.digest,sizeof(retained.digest)))) ||
         (witnessKeyIdFile && cmeContextWitnessCheckKeyId(witnessKeyIdFile,registryDirectory,witnessDirectory,witnessKey))))
     {
         cmeContextV2BufferFree(value);

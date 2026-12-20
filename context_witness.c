@@ -96,6 +96,47 @@ int cmeContextWitnessCheckKeyId(const char *path, const char *registryDirectory,
     return(CRYPTO_memcmp(expected,actual,sizeof(expected)) ? 2 : 0);
 }
 
+int cmeContextWitnessReadCustody(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, const unsigned char deployment[16], const unsigned char organization[16],
+    const unsigned char key[32], cmeContextWitnessAnchor *token)
+{
+    static const char *const fields[]={"deployment=","organization=","witness-token=","witness-key-id="};
+    const char *values[sizeof(fields)/sizeof(*fields)];
+    unsigned char recordDeployment[16],recordOrganization[16],recordKeyId[32],actualKeyId[32];
+    cmeContextWitnessAnchor candidate;
+    char *text=NULL,*cursor,*line;
+    size_t i,length;
+    int result=1;
+
+    *token=(cmeContextWitnessAnchor){0};
+    if (cmeWitnessRetainedPath(path,registryDirectory,witnessDirectory) ||
+        cmeOfflineReadPrivate(path,320,&text,NULL,cmeOfflineTextFile)) return(1);
+    cursor=text;
+    if (strcmp(strsep(&cursor,"\n"),"CDSE-WITNESS-CUSTODY-v1")) goto done;
+    for (i=0;i<sizeof(fields)/sizeof(*fields);i++)
+    {
+        line=strsep(&cursor,"\n");
+        length=strlen(fields[i]);
+        if (!line || strncmp(line,fields[i],length)) goto done;
+        values[i]=line+length;
+    }
+    if (!cursor || *cursor ||
+        cmeOfflineDecodeHex(values[0],recordDeployment,sizeof(recordDeployment)) ||
+        cmeOfflineDecodeHex(values[1],recordOrganization,sizeof(recordOrganization)) ||
+        cmeContextWitnessDecodeToken(values[2],&candidate) ||
+        cmeOfflineDecodeHex(values[3],recordKeyId,sizeof(recordKeyId)) ||
+        cmeWitnessKeyId(key,actualKeyId)) goto done;
+    result=2;
+    if (memcmp(recordDeployment,deployment,sizeof(recordDeployment)) ||
+        memcmp(recordOrganization,organization,sizeof(recordOrganization)) ||
+        CRYPTO_memcmp(recordKeyId,actualKeyId,sizeof(recordKeyId))) goto done;
+    *token=candidate;
+    result=0;
+done:
+    free(text);
+    return(result);
+}
+
 static int cmeWitnessPair(cmeContextWitness *witness, const cmeContextAnchor *registry,
                           const cmeContextMapAnchor *catalog, unsigned char bytes[113])
 {

@@ -25,6 +25,11 @@ int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
    Return 0 exact match, 2 mismatch, or 1 invalid/unavailable. */
 int cmeContextWitnessCheckKeyId(const char *path, const char *registryDirectory,
     const char *witnessDirectory, const unsigned char key[32]);
+/* Read both pins from one independently retained, scoped record.
+   Return 0 exact scope and key match, 2 mismatch, or 1 invalid/unavailable. */
+int cmeContextWitnessReadCustody(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, const unsigned char deployment[16], const unsigned char organization[16],
+    const unsigned char key[32], cmeContextWitnessAnchor *token);
 
 /* Independently protected local checkpoint, outside manager/export backups.
    Separate random key and private canonical uid-owned 0700 directory required.

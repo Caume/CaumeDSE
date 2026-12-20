@@ -53,6 +53,11 @@ def witness_key_id(key):
     return hmac.digest(key, b'CDSE-HKX-WITNESS-KEY-ID-v1\0', 'sha256')
 
 
+def witness_custody_record(deployment, organization, token, key_id):
+    return (f'CDSE-WITNESS-CUSTODY-v1\ndeployment={deployment}\norganization={organization}\n'
+            f'witness-token={token}\nwitness-key-id={key_id}\n').encode()
+
+
 def witness_key_preview_output(registry, catalog, retained, current_key, new_key):
     current_id = witness_key_id(current_key)
     new_id = witness_key_id(new_key)
@@ -137,6 +142,63 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
             before = [path.read_bytes() for path in paths]
             self.verify(2, registry=registry, witness=witness)
             self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_scoped_custody_record_refuses_stale_restore_and_invalid_inputs(self):
+        key_id = witness_key_id(b'w' * 32).hex()
+        token = self.retained.read_text().strip()
+        body = witness_custody_record(self.anchor.deployment, self.anchor.organization, token, key_id)
+        custody = self.private('witness.custody', body)
+        args = self.checkpoint_command()
+        args[-2:] = ['--retained-witness-custody-file', str(custody)]
+
+        def verify(expected=0, *, extra=()):
+            result = subprocess.run([*args, *extra], capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            if expected:
+                self.assertEqual(result.stdout, b'')
+            return result.stdout
+
+        self.assertEqual(verify(), self.verify().stdout)
+        for extra in (('--retained-witness-token-file', str(self.retained)),
+                      ('--retained-witness-key-id-file', str(self.retained))):
+            verify(1, extra=extra)
+        for malformed in (body[:-1], body + b'\n', body + b'\0', body + b'x' * 320,
+                          body.replace(b'deployment=', b'organization='),
+                          body.replace(key_id.encode(), key_id.upper().encode())):
+            custody.write_bytes(malformed)
+            verify(1)
+        for deployment, organization, pin in (('ff' * 16, self.anchor.organization, key_id),
+                                              (self.anchor.deployment, 'ff' * 16, key_id),
+                                              (self.anchor.deployment, self.anchor.organization, 'ff' * 32)):
+            custody.write_bytes(witness_custody_record(deployment, organization, token, pin))
+            verify(2)
+        custody.write_bytes(body)
+        custody.chmod(0o644)
+        verify(1)
+        custody.chmod(0o600)
+        alias = self.root / 'custody-alias'
+        alias.symlink_to(custody)
+        embedded = self.private('authority/witness.custody', body)
+        for path in (alias, embedded, self.root / 'missing.custody'):
+            args[-1] = str(path)
+            verify(1)
+        args[-1] = str(custody)
+
+        old_registry, old_witness = self.root / 'old-registry', self.root / 'old-witness'
+        shutil.copytree(self.authority, old_registry)
+        shutil.copytree(self.witness, old_witness)
+        changed = self.map_store([('column/record/value', 'data', 1, 'value')], resource='column/record/value')
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        advanced = self.command('witness-advance', self.current(), self.map_current(), token, directory=self.witness)
+        self.assertEqual(advanced.returncode, 0, advanced.stderr)
+        verify(2)
+        current = witness_custody_record(self.anchor.deployment, self.anchor.organization,
+                                         advanced.stdout.decode().strip(), key_id)
+        os.replace(self.private('new.custody', current), custody)
+        self.assertIn(b'witness-token=' + advanced.stdout, verify())
+        args[3], args[5] = str(old_registry), str(old_witness)
+        verify(2)
+        self.assertEqual(custody.read_bytes(), current)
 
     def test_checkpoint_rejects_invalid_files_scope_and_sidecars(self):
         wrong = self.private('wrong.key', (b'x' * 32).hex().encode())
