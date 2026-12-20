@@ -1666,7 +1666,7 @@
   - **Verify recovery.** Exercise restores with current and older authority backups, unavailable or stale custody records, and interrupted key cutover. Confirm that readers fail closed whenever they cannot verify the current pins. Document provisioning, backup, and recovery for the chosen backend.
   - **Starting point.** Use the restore, retention, and cutover procedures from #147 phases 67–73 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
-- [ ] #160 Broaden witnessed floor-2 migration and lifecycle acceptance.
+- [x] #160 Broaden witnessed floor-2 migration and lifecycle acceptance.
   - **Expanded preserved companions in 2.86.0.** Validate complete profiled multipart CSV inventories and single-part RAW siblings. The witnessed CLI lifecycle verifies migrated data and metadata, legacy readback, and preservation of the two CSV parts and RAW bytes. Keep selected multipart conversion, multipart RAW, and other sibling types outside the supported export scope.
   - **Broadened provider coverage in 2.86.1.** Exercise interrupted release recovery, idempotent witness acknowledgment, floor advancement, and persisted legacy readback with both pinned compatible providers. The provider-disabled regression verifies publication and admission refusal, unchanged authority and files, and readable legacy CSV and RAW companions.
   - **Guarded rename design and refusal tests added in 2.86.2.** Specify review, authenticated catalog transition, active row update, witness acknowledgment, and recovery while preserving mapped identities. Verify that current CLI and HTTPS approvals withhold access under an alternate registration name.
@@ -1684,7 +1684,7 @@
   - **Renamed guarded delete preview added in 2.97.0.** Verify the signed rename, exact replacement row and acknowledged catalog successor. Issue a distinct signed delete intent for the renamed selector and preview its tombstone.
   - **Renamed guarded delete apply added in 2.98.0.** Retire the exact replacement row, commit the tombstone and advance the witness. Recover across each durable boundary with the promoted image in place.
   - **Renamed guarded delete quarantine added in 2.99.0.** Verify the witnessed tombstone, row absence and directory exclusivity. Quarantine the approved image and recover interrupted moves using its retained identity and digest.
-  - **Complete guarded deletion for renamed registrations.** Extend final removal and signed completion recovery to the signed renamed-delete intent.
+  - **Renamed guarded delete final removal added in 2.100.0.** Persist signed authorization before unlinking the approved quarantine leaf, sync the directory, and record signed completion. Verify replay after authorization, unlink, and completion against the retained rename and delete approvals.
   - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
 - [ ] #161 Integrate native cloud object storage as remote storage providers.

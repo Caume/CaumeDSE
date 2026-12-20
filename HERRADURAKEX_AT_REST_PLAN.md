@@ -5642,7 +5642,18 @@ It moves the approved image to the same-parent quarantine name and
 reports `state=renamed-delete-quarantined-v2`. An exact retry verifies the
 file at the quarantine name using the signed delete intent and promotion
 proof, which remain usable after the move changes the file's ctime.
-Final removal of the renamed image remains follow-up work.
+In 2.100.0, use `--finalize-v2-renamed-delete` with the renamed quarantine
+arguments and add distinct `--delete-authorization-file FILE` and
+`--delete-completion-file FILE` paths in private owner directories.
+Keep all writers stopped. The command verifies the retained rename and
+delete intents, the witnessed tombstone, directory exclusivity, and the
+exact quarantined inode. It saves signed authorization before unlinking,
+syncs the directory, and saves signed completion. It reports
+`state=renamed-delete-completed-v2` and the two evidence digests.
+Retain both records and digests independently. Repeat the same command
+with the same pins and paths after an interruption. If both payload
+names are absent, recovery requires the existing signed authorization
+and rechecks the retained intents, row absence, and witnessed tombstone.
 
 | Boundary | Required state and retry behavior |
 | --- | --- |
