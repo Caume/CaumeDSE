@@ -36,7 +36,7 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-delete', '--preview-v2-renamed-delete', '--apply-v2-delete',
+                       '--preview-v2-delete', '--preview-v2-renamed-delete', '--apply-v2-delete', '--apply-v2-renamed-delete',
                        '--quarantine-v2-delete', '--finalize-v2-delete',
                        '--preview-v2-rename', '--apply-v2-rename',
                        '--advance-v2-rename-witness',
@@ -2031,9 +2031,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         flags = {'new-document-id': new_name, 'rename-intent-file': intent,
                  'rename-intent-digest': pins['rename-intent-digest'], 'approved-rename-catalog': successor}
 
-        def run(action='--apply-v2-rename', interrupt=None, output=None, **overrides):
-            return registration(action, changes={'manager': str(fork), 'witness': str(witness)},
-                                env={'CDSE_DEBUG_RENAME_INTERRUPT': interrupt} if interrupt else None, output=output,
+        def run(action='--apply-v2-rename', interrupt=None, output=None, changes=None, env=None, **overrides):
+            return registration(action, changes=changes or {'manager': str(fork), 'witness': str(witness)},
+                                env={'CDSE_DEBUG_RENAME_INTERRUPT': interrupt} if interrupt else env, output=output,
                                 **(flags | overrides))
 
         def expect(result, code, stdout=b''):
@@ -2206,6 +2206,92 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((intent.stat().st_ino, intent.read_bytes()), (inode, record))
         self.assertFalse(quarantine.exists())
         self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in before}, before)
+        self.check_floor_two_renamed_delete_apply(run, active, image, row, old_db, old_token, token,
+                                                  catalog, fields, pins, fork, witness_file.parent)
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in before}, before)
+
+    def check_floor_two_renamed_delete_apply(self, run, active, image, row, original_db, stale_token, token,
+                                             catalog, fields, pins, fork, witness):
+        manager_copy, witness_copy = self.root / 'renamed-delete-apply-manager', self.root / 'renamed-delete-apply-witness'
+        for target, source in ((manager_copy, fork), (witness_copy, witness)):
+            target.mkdir(mode=0o700)
+            for path in source.iterdir():
+                self.private(str((target / path.name).relative_to(self.root)), path.read_bytes())
+        manager_file, witness_file = manager_copy / 'registry.sqlite', witness_copy / 'witness.sqlite'
+        successor = fields['next-catalog']
+        flags = pins | {'renamed-witness-token': token, 'delete-intent-digest': fields['delete-intent-digest'],
+                        'approved-delete-catalog': successor}
+        current_db, old_manager, old_witness = (path.read_bytes() for path in (active, manager_file, witness_file))
+        image_identity = image.stat().st_ino, image.read_bytes()
+
+        def apply(interrupt=None, output=None, **overrides):
+            return run('--apply-v2-renamed-delete', changes={'manager': str(manager_copy), 'witness': str(witness_copy)},
+                       output=output, env={'CDSE_DEBUG_DELETE_INTERRUPT': interrupt} if interrupt else None,
+                       **(flags | overrides))
+
+        def expect(result, code, stdout=b''):
+            self.assertEqual((result.returncode, result.stdout), (code, stdout), result.stderr)
+            if code == 0:
+                self.assertEqual(result.stderr, b'')
+
+        with closing(sqlite3.connect(active)) as db:
+            before_rows = db.execute('SELECT * FROM documents ORDER BY id').fetchall()
+        try:
+            for overrides in ({'delete-intent-digest': None}, {'delete-intent-digest': '00' * 32},
+                              {'rename-intent-digest': '00' * 32}, {'renamed-witness-token': stale_token},
+                              {'delete-quarantine': image.with_name('other-renamed-quarantine.sqlite')}):
+                expect(apply(**overrides), 1)
+            active.write_bytes(original_db)
+            expect(apply(), 1)
+            active.write_bytes(current_db)
+            with closing(sqlite3.connect(active)) as db, db:
+                db.execute('UPDATE documents SET id=id+100 WHERE id=?', (row[0],))
+            expect(apply(), 1)
+            active.write_bytes(current_db)
+            self.assertEqual((manager_file.read_bytes(), witness_file.read_bytes()), (old_manager, old_witness))
+            self.assertEqual(self.command('map-anchor', directory=manager_copy).stdout.decode().strip(), catalog)
+
+            interrupted = apply(interrupt='after-row')
+            if interrupted.returncode == 86:
+                expect(interrupted, 86)
+                self.assertEqual((manager_file.read_bytes(), witness_file.read_bytes()), (old_manager, old_witness))
+                retired = active.read_bytes()
+                expect(apply(interrupt='after-catalog'), 86)
+                self.assertEqual(self.command('map-anchor', directory=manager_copy).stdout.decode().strip(), successor)
+                self.assertEqual(witness_file.read_bytes(), old_witness)
+                active.write_bytes(current_db)
+                expect(apply(), 2)
+                self.assertEqual((active.read_bytes(), witness_file.read_bytes()), (current_db, old_witness))
+                active.write_bytes(retired)
+                expect(apply(interrupt='after-witness'), 86)
+            else:
+                self.assertEqual(interrupted.returncode, 0, interrupted.stderr)
+
+            result = apply()
+            self.assertEqual((result.returncode, result.stderr), (0, b''))
+            output = dict(line.split('=', 1) for line in result.stdout.decode().splitlines())
+            self.assertEqual(output['state'], 'renamed-delete-revoked-v2')
+            self.assertEqual(output['catalog'], successor)
+            self.assertEqual(int(output['witness-token'][:16], 16), int(token[:16], 16) + 1)
+            self.assertEqual(self.command('witness-check', self.current(), successor, directory=witness_copy).returncode, 0)
+            durable = tuple(path.read_bytes() for path in (active, manager_file, witness_file))
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as sink:
+                    self.assertEqual(apply(output=sink).returncode, 1)
+            expect(apply(), 0, result.stdout)
+            self.assertEqual(tuple(path.read_bytes() for path in (active, manager_file, witness_file)), durable)
+            with closing(sqlite3.connect(active)) as db:
+                self.assertEqual(db.execute('SELECT * FROM documents ORDER BY id').fetchall(),
+                                 [other for other in before_rows if other[0] != row[0]])
+            active.write_bytes(original_db)
+            expect(apply(), 1)
+            active.write_bytes(current_db)
+            expect(apply(), 2)
+            self.assertEqual((manager_file.read_bytes(), witness_file.read_bytes()), durable[1:])
+            self.assertEqual((image.stat().st_ino, image.read_bytes()), image_identity)
+            self.assertFalse(pins['delete-quarantine'].exists())
+        finally:
+            active.write_bytes(current_db)
 
     def check_floor_two_renamed_https(self, *args):
         """The live test suite supplies the mutual-TLS harness."""

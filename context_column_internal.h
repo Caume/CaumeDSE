@@ -91,6 +91,9 @@ typedef struct
 int cmeColumnCatalogRenameApply(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, const char *destination, const cmeColumnRenameApply *rename,
     const cmeContextV2Buffer *payload, int (*catalogStep)(void *, int), void *context);
+int cmeColumnCatalogRenamedDeleteInspect(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const cmeContextV2Buffer *payload, const char *destination,
+    const cmeColumnRenameApply *rename, int *present);
 
 int cmeColumnRenameSelectorSeal(const char *document, const char *key, const unsigned char binding[32],
     char selector[cmeColumnRenameSelectorMax+1]);
@@ -107,7 +110,7 @@ typedef struct
 
 int cmeColumnCatalogDeleteRow(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present, const struct stat *directory,
-    int (*recheck)(void *), void *context);
+    const char *destination, const cmeColumnRenameApply *rename, int (*recheck)(void *), void *context);
 int cmeColumnUpdateRegistration(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,
     cmeColumnCatalogAction action);
 int cmeColumnReadRegistered(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,

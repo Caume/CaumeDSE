@@ -5622,8 +5622,18 @@ tombstone from that catalog and signs the new intent, which binds the
 rename approval digest, both selectors, and the current row digest.
 Retain the reported `delete-intent-digest` and `next-catalog`.
 The preview leaves the row, catalog, witness, and image in place.
-Applying the renamed intent and moving or removing the file are
-follow-up work.
+
+In 2.98.0, use `--apply-v2-renamed-delete` with the renamed preview
+arguments plus `--delete-intent-digest SHA256` and
+`--approved-delete-catalog TOKEN` from the preview. Keep the engine and
+other writers stopped. The command rechecks the signed rename and
+delete approvals, retires the exact replacement row, and commits and
+witnesses the approved tombstone. It reports
+`state=renamed-delete-revoked-v2`. Retain its `witness-token`
+independently. If interrupted, repeat the command with the original
+pins, including the token issued after the rename. The promoted image
+stays in place for verification. Quarantine and final removal for the
+renamed intent remain follow-up work.
 
 | Boundary | Required state and retry behavior |
 | --- | --- |
