@@ -4807,7 +4807,7 @@ typedef enum
 static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction action)
 {
     enum { registryDir,witnessDir,deploymentId,organizationId,registryKey,witnessKey,tokenFile,
-        keyIdFile,previousToken,approvedToken,newWitnessKey,rotationDigest,stagingDir,optionCount };
+        keyIdFile,custodyFile,previousToken,approvedToken,newWitnessKey,rotationDigest,stagingDir,optionCount };
     static const struct { const char *name; unsigned int actions; } options[optionCount]={
         [registryDir]={"--registry-directory",cmeCheckpointAll},
         [witnessDir]={"--witness-directory",cmeCheckpointAll},
@@ -4817,6 +4817,7 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
         [witnessKey]={"--witness-key-file",cmeCheckpointAll},
         [tokenFile]={"--retained-witness-token-file",cmeCheckpointAll},
         [keyIdFile]={"--retained-witness-key-id-file",cmeCheckpointAll},
+        [custodyFile]={"--retained-witness-custody-file",cmeCheckpointVerify},
         [previousToken]={"--previous-witness-token",cmeCheckpointRetain},
         [approvedToken]={"--approved-witness-token",cmeCheckpointRetain},
         [newWitnessKey]={"--new-witness-key-file",cmeCheckpointKeyRotation},
@@ -4852,9 +4853,13 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     if (argc==3 && !strcmp(argv[2],"--help"))
     {
         printf("Usage: caumedse-admin %s --registry-directory DIRECTORY --witness-directory DIRECTORY\n"
-               "  --deployment HEX32 --organization HEX32 --registry-key-file FILE --witness-key-file FILE\n"
-               "  --retained-witness-token-file FILE %s\n",argv[1],keyRetain ? "--retained-witness-key-id-file FILE" :
-               "[--retained-witness-key-id-file FILE]");
+               "  --deployment HEX32 --organization HEX32 --registry-key-file FILE --witness-key-file FILE\n",argv[1]);
+        if (action==cmeCheckpointVerify)
+            puts("  --retained-witness-custody-file FILE\n"
+                 "  or --retained-witness-token-file FILE [--retained-witness-key-id-file FILE]");
+        else
+            printf("  --retained-witness-token-file FILE %s\n",keyRetain ? "--retained-witness-key-id-file FILE" :
+                   "[--retained-witness-key-id-file FILE]");
         if (retain)
             puts("  --previous-witness-token HEX80 --approved-witness-token HEX80\n"
                  "Retain one independently approved witness advance. Stop readers and authority writers first.");
@@ -4881,7 +4886,10 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
             values[j] || ++i>=(size_t)argc || !*argv[i]) goto done;
         values[j]=argv[i];
     }
-    for (j=0;j<optionCount;j++) if ((j!=keyIdFile || keyRetain) && (options[j].actions&action) && !values[j]) goto done;
+    if (values[custodyFile] && (values[tokenFile] || values[keyIdFile])) goto done;
+    for (j=0;j<optionCount;j++)
+        if ((options[j].actions&action) && !values[j] &&
+            j!=custodyFile && (j!=keyIdFile || keyRetain) && (j!=tokenFile || !values[custodyFile])) goto done;
     if (!cmeOwnerOutside(values[registryDir],values[witnessDir]) ||
         !cmeOwnerOutside(values[witnessDir],values[registryDir]) ||
         cmeOfflineDecodeHex(values[deploymentId],deployment,sizeof(deployment)) ||
@@ -4916,7 +4924,11 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     if (custodyPath && (cmeOfflineOpen(custodyPath,0,&custody) || flock(custody.directory,LOCK_EX|LOCK_NB) ||
         cmeOfflineOpenPayload(custodyPath,&retainedFile) || custody.parent.st_dev!=retainedFile.parent.st_dev ||
         custody.parent.st_ino!=retainedFile.parent.st_ino)) goto done;
-    if (cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&expected)) goto done;
+    result=values[custodyFile] ?
+        cmeContextWitnessReadCustody(values[custodyFile],values[registryDir],values[witnessDir],deployment,organization,keys[1],&expected) :
+        cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&expected);
+    if (result) goto done;
+    result=1;
     if (retain && !cmeOwnerCheckpointSame(&expected,&previous) && !cmeOwnerCheckpointSame(&expected,&approved))
     { result=2; goto done; }
     if (!retain) previous=approved=expected;
@@ -4946,8 +4958,12 @@ static int cmeOwnerCheckpoint(int argc, char **argv, cmeOwnerCheckpointAction ac
     result=1;
     for (j=0;j<2;j++)
         if (cmeOfflineVerifyParent(paths[j],&files[j]) || cmeOfflineVerify(&files[j])) goto done;
-    if (cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&current)) goto done;
+    result=values[custodyFile] ?
+        cmeContextWitnessReadCustody(values[custodyFile],values[registryDir],values[witnessDir],deployment,organization,keys[1],&current) :
+        cmeContextWitnessReadToken(values[tokenFile],values[registryDir],values[witnessDir],&current);
+    if (result) goto done;
     if (!cmeOwnerCheckpointSame(&expected,&current)) { result=2; goto done; }
+    result=1;
     if (values[keyIdFile] && !keyRetain)
     {
         result=cmeContextWitnessCheckKeyId(values[keyIdFile],values[registryDir],values[witnessDir],keys[1]);

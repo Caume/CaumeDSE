@@ -4602,7 +4602,7 @@ quiesce their writers while the route is enabled.
 | `CDSE_V2_READ_REGISTRY_DIRECTORY`, `CDSE_V2_READ_WITNESS_DIRECTORY` | Absolute canonical paths to the existing authority and separate witness directories. |
 | `CDSE_V2_READ_SOURCE_EXPORT`, `CDSE_V2_READ_PUBLISHED_EXPORT` | Absolute canonical paths to the original source and published exports. |
 | `CDSE_V2_READ_RELEASE_ENVELOPE`, `CDSE_V2_READ_RELEASE_DIGEST` | Original phase-42 envelope path and independently retained SHA-256 digest, 64 lowercase hexadecimal digits. |
-| `CDSE_V2_READ_WITNESS_TOKEN` or `CDSE_V2_READ_WITNESS_TOKEN_FILE` | Choose one source for the independently retained W2 token printed on completing the release. See [witness token files](#supply-the-https-witness-token-from-a-private-file-147-phase-68). |
+| `CDSE_V2_READ_WITNESS_TOKEN`, `CDSE_V2_READ_WITNESS_TOKEN_FILE`, or `CDSE_V2_READ_WITNESS_CUSTODY_FILE` | Choose one source for the independently retained W2 token printed on completing the release. See [witness token files](#supply-the-https-witness-token-from-a-private-file-147-phase-68) and [scoped custody](#use-a-scoped-witness-custody-record-159). |
 | `CDSE_V2_READ_REGISTRY_KEY_FILE`, `CDSE_V2_READ_WITNESS_KEY_FILE` | Paths to files with distinct keys, each 64 lowercase hexadecimal digits with an optional trailing newline. |
 | `CDSE_V2_READ_WITNESS_KEY_ID_FILE` | Optional path to the independently retained current witness key ID. Configure it for [witness key cutover](#pin-the-current-witness-key-at-cutover-147-phase-72). |
 | `CDSE_V2_READ_PASSWORD_FILE` | Path to the exact 1–256 target password bytes, including any newline present in the password. |
@@ -5225,7 +5225,7 @@ Set the following values for the floor-2 copy.
 | `CDSE_V2_READ_CATALOG` | `floor2` |
 | `CDSE_V2_READ_DOCUMENT` | Exact reviewed document ID, together with the reviewed organization and storage IDs |
 | `CDSE_V2_READ_RELEASE_DIGEST` | Independently retained `live-read-digest` |
-| `CDSE_V2_READ_WITNESS_TOKEN` or `CDSE_V2_READ_WITNESS_TOKEN_FILE` | Choose one source for the independently retained catalog witness token from phase 59 |
+| `CDSE_V2_READ_WITNESS_TOKEN`, `CDSE_V2_READ_WITNESS_TOKEN_FILE`, or `CDSE_V2_READ_WITNESS_CUSTODY_FILE` | Choose one source for the independently retained catalog witness token from phase 59. See [scoped custody](#use-a-scoped-witness-custody-record-159). |
 | `CDSE_V2_READ_FLOOR2_MAP` | Reviewed destination map name |
 | `CDSE_V2_READ_FLOOR2_IMAGE` | Absolute canonical promoted image path |
 | `CDSE_V2_READ_FLOOR2_REGISTRATION` | Absolute canonical phase-61 ResourcesDB snapshot path |
@@ -5709,8 +5709,8 @@ token and both keys.
 
 ## Supply the HTTPS witness token from a private file (#147 phase 68)
 
-For any witnessed HTTPS read mode, set exactly one of
-`CDSE_V2_READ_WITNESS_TOKEN` and `CDSE_V2_READ_WITNESS_TOKEN_FILE`.
+To supply a standalone token for a witnessed HTTPS read mode, set exactly
+one of `CDSE_V2_READ_WITNESS_TOKEN` and `CDSE_V2_READ_WITNESS_TOKEN_FILE`.
 The first accepts the inline 80 lowercase hex digits. The second
 accepts the absolute canonical path of the same private token file used
 by `context-checkpoint-verify`. Unset the inline variable when using
@@ -5926,3 +5926,65 @@ directory, and approval until you have confirmed the result. Follow the
 phase-72 verification and reader configuration steps with the staged
 witness key. Protect the custody directory and its recovery history
 independently of the authority backups.
+
+## Use a scoped witness custody record (#159)
+
+Starting with 2.101.0, the offline checkpoint verifier and HTTPS reader can
+read both independently retained pins from one file. The record contains
+five ASCII lines in the following order, each ending in LF. Replace the
+placeholders with lowercase hexadecimal values. Deployment and organization
+are 32 digits each, the witness token is 80 digits, and the key ID is 64
+digits. The record contains the key ID only. Keep the key in its own private
+file.
+
+```text
+CDSE-WITNESS-CUSTODY-v1
+deployment=<deployment>
+organization=<organization>
+witness-token=<approved current witness token>
+witness-key-id=<approved current witness key ID>
+```
+
+For recovery, retrieve the current record for the exact deployment and
+organization through independent custody. Materialize it as a canonical,
+single-link mode-`0600` file under a canonical mode-`0700` parent outside both
+authority directories. The reader's account must own the file and parent.
+Publish an updated record by synchronizing the replacement file and atomically
+renaming it within that parent, then synchronizing the parent. Exclude the
+materialized file from authority backups and refresh it from custody before
+starting the service after a restore.
+
+```bash
+caumedse-admin context-checkpoint-verify \
+    --registry-directory "$restored_registry" --witness-directory "$restored_witness" \
+    --deployment "$deployment" --organization "$organization" \
+    --registry-key-file "$registry_key_file" --witness-key-file "$witness_key_file" \
+    --retained-witness-custody-file "$current_custody_record"
+```
+
+Use the same record path for `CDSE_V2_READ_WITNESS_CUSTODY_FILE`. Unset
+`CDSE_V2_READ_WITNESS_TOKEN`, `CDSE_V2_READ_WITNESS_TOKEN_FILE`, and
+`CDSE_V2_READ_WITNESS_KEY_ID_FILE` when using this setting. The CLI also requires
+that the record be the sole source of retained pins. A malformed or unavailable
+record exits 1 in the CLI. A well-formed record with a scope, key, or checkpoint
+mismatch exits 2. Both outcomes produce no checkpoint output. HTTPS refusals
+return `503` without cell data. Both consumers recheck the record before
+reporting success.
+
+The existing advancement and rotation commands still use the separate pin
+files to verify approvals. Take the starting pins from current custody and
+use the exact approved command outputs to prepare the successor record. An
+ordinary advance changes the token and preserves the key ID. A key cutover
+changes the key ID and preserves the token. Keep readers stopped until the
+complete successor record is current in custody and the resulting configuration
+passes offline verification. If publication is interrupted, retrieve custody's
+current record and reconcile it with the exact approved predecessor and
+successor before enabling service.
+
+The custody backend must authenticate publishers, authorize records by scope,
+and change the current record only if it still equals the approved predecessor.
+Reading back the exact approved successor should allow a publication retry.
+Custody must recover independently of the authority databases. The local file
+is a delivery format and can itself be replayed if it is restored alongside old
+authority data. Backend integration and deployment verification are tracked in
+#159.

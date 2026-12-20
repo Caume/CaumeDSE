@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 import test_context_column_read_cli as read_cli
 from test_context_crypto import available
 from test_context_column import PAYLOAD
-from test_context_owner import checkpoint_args, witness_key_id
+from test_context_owner import checkpoint_args, witness_custody_record, witness_key_id
 
 
 SERVER = Path(os.environ.get('CDSE_CONTEXT_LIVE_SERVER', './CaumeDSE-debug-tests')).resolve()
@@ -80,6 +80,7 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         env = dict(os.environ, **self.environment)
         env.pop('CDSE_V2_READ_WITNESS_TOKEN_FILE', None)
         env.pop('CDSE_V2_READ_WITNESS_KEY_ID_FILE', None)
+        env.pop('CDSE_V2_READ_WITNESS_CUSTODY_FILE', None)
         env['CDSE_DEBUG_TEST_SKIP_AUTHZ'] = '0'
         env['CDSE_V2_READ_CATALOG'] = '0'
         env[f'CDSE_DEBUG_TEST_{protocol.upper()}_PORT'] = str(port)
@@ -412,6 +413,65 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
             os.replace(self.private('verified-key.id', next_id), pin)
             accepted(port)
             self.assert_refused(self.request(port, cert=False), (401, 403))
+        self.assertEqual(self.authority_files(), before)
+
+    def test_live_reader_rechecks_scoped_custody_across_key_cutover(self):
+        deployment, organization = self.anchor.deployment, self.anchor.organization
+        current_id, next_id = (witness_key_id(key).hex() for key in (b'w' * 32, b'n' * 32))
+        body = witness_custody_record(deployment, organization, self.final_token, current_id)
+        custody = self.private('https-witness.custody', body)
+        token = self.private('https-rotation.token', self.final_token.encode() + b'\n')
+        pin = self.private('https-rotation.id', current_id.encode() + b'\n')
+        new_key = self.private('https-rotation.key', (b'n' * 32).hex().encode())
+        rotated = self.root / 'https-rotated-witness'
+        before = self.authority_files()
+
+        def rotate(**options):
+            result = self.invoke(checkpoint_args(self.authority, self.witness, deployment, organization,
+                                                 self.registry_key, self.witness_key, token,
+                                                 new_witness_key=new_key, witness_key_id_file=pin, **options))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        def accepted(port):
+            status, headers, payload = self.request(port)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(headers.get('Cache-Control'), 'no-store')
+            self.assertEqual(json.loads(payload), {'valueHex': PLAINTEXT.hex()})
+
+        approval = rotate().decode().splitlines()[-1].removeprefix('rotation-digest=')
+        rotate(stage=(rotated, approval))
+        settings = dict(CDSE_V2_READ_WITNESS_TOKEN=None, CDSE_V2_READ_WITNESS_CUSTODY_FILE=str(custody))
+        with self.server(**settings) as port:
+            accepted(port)
+            custody.unlink()
+            self.assert_refused(self.request(port), (503,))
+            for record in (witness_custody_record(deployment, 'ff' * 16, self.final_token, current_id),
+                           witness_custody_record(deployment, organization, self.acknowledged, current_id),
+                           body):
+                os.replace(self.private('replacement.custody', record), custody)
+                if record != body:
+                    self.assert_refused(self.request(port), (503,))
+            accepted(port)
+            rotate(stage=(rotated, approval), retain_key_id=True)
+            successor = witness_custody_record(deployment, organization, self.final_token, next_id)
+            os.replace(self.private('replacement.custody', successor), custody)
+            self.assert_refused(self.request(port), (503,))
+
+        args = checkpoint_args(self.authority, rotated, deployment, organization, self.registry_key, new_key, token)
+        args[-2:] = ['--retained-witness-custody-file', str(custody)]
+        verified = self.invoke(args)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        with self.server(**settings, CDSE_V2_READ_WITNESS_DIRECTORY=str(rotated),
+                         CDSE_V2_READ_WITNESS_KEY_FILE=str(new_key)) as port:
+            accepted(port)
+            self.assert_refused(self.request(port, cert=False), (401, 403))
+        for conflicts in ({'CDSE_V2_READ_WITNESS_TOKEN': ''},
+                          {'CDSE_V2_READ_WITNESS_TOKEN_FILE': str(token)},
+                          {'CDSE_V2_READ_WITNESS_KEY_ID_FILE': str(pin)}):
+            with self.server(**(settings | conflicts), CDSE_V2_READ_WITNESS_DIRECTORY=str(rotated),
+                             CDSE_V2_READ_WITNESS_KEY_FILE=str(new_key)) as port:
+                self.assert_refused(self.request(port), (503,))
         self.assertEqual(self.authority_files(), before)
 
     def initialize_catalog(self):
