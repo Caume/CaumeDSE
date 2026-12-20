@@ -145,6 +145,7 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         self.assertNotIn(PLAINTEXT.hex().encode(), body)
 
     def test_floor_two_copy_preview_and_witnessed_allocation_payload_cbc(self):
+        self.finalize_renamed_delete = True
         super().test_floor_two_copy_preview_and_witnessed_allocation()
 
     def check_floor_two_renamed_https(self, active, reviewed, response, manager, witness,

@@ -38,7 +38,7 @@ class CommandTests(unittest.TestCase):
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
                        '--preview-v2-delete', '--preview-v2-renamed-delete', '--apply-v2-delete', '--apply-v2-renamed-delete',
                        '--quarantine-v2-delete', '--finalize-v2-delete',
-                       '--quarantine-v2-renamed-delete',
+                       '--quarantine-v2-renamed-delete', '--finalize-v2-renamed-delete',
                        '--preview-v2-rename', '--apply-v2-rename',
                        '--advance-v2-rename-witness',
                        '--read-v2-renamed', '--prepare-v2-renamed-live-read',
@@ -88,6 +88,7 @@ class CommandTests(unittest.TestCase):
 
 
 class ReleasedReadCommandTests(released.ReleasedReadTests):
+    finalize_renamed_delete = False
     registration_org = 'EngineOrg'
     registration_storage = 'EngineStorage'
 
@@ -313,6 +314,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         for name, profile in self.companion_profiles.items():
             self.assert_legacy_document_readback(self.published / name, profile)
         self.assertEqual(retained_state(), before_upgrade)
+
+    def test_floor_two_copy_preview_and_witnessed_allocation_renamed_finalization(self):
+        self.finalize_renamed_delete = True
+        self.test_floor_two_copy_preview_and_witnessed_allocation()
 
     def test_floor_two_copy_preview_and_witnessed_allocation_extended_export_pending(self):
         self.assertEqual(set(self.companion_profiles),
@@ -1615,7 +1620,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), durable[1:])
             self.assertFalse(quarantine.exists())
             self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in unchanged}, unchanged)
-            if debug:
+            if debug and not self.finalize_renamed_delete:
                 # Quarantine changes image ctime, which the earlier live-read approval pins.
                 self.addCleanup(self.check_floor_two_delete_quarantine, register, fork, witness, token,
                                 output['witness-token'], flags, active, image, quarantine, row, durable[0])
@@ -1698,9 +1703,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), authority)
             self.assertEqual(active.read_bytes(), baseline)
             self.assertEqual(sibling.read_bytes(), b'sibling payload')
-            if not renamed:
-                self.check_floor_two_delete_finalization(register, fork, witness, original_token, token,
-                                                         flags, active, image, quarantine, row)
+            self.check_floor_two_delete_finalization(register, fork, witness, original_token, token,
+                                                     flags, active, image, quarantine, row, renamed=renamed)
             self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), authority)
             self.assertEqual(active.read_bytes(), baseline)
             self.assertEqual(sibling.read_bytes(), b'sibling payload')
@@ -1715,14 +1719,16 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 alias.unlink()
 
     def check_floor_two_delete_finalization(self, register, fork, witness, original_token, token,
-                                            flags, active, image, quarantine, row):
-        authorization = flags['delete-intent-file'].with_name('delete.authorization')
-        completion = authorization.with_name('delete.completion')
+                                            flags, active, image, quarantine, row, *, renamed):
+        action = '--finalize-v2-renamed-delete' if renamed else '--finalize-v2-delete'
+        state = 'renamed-delete-completed-v2' if renamed else 'delete-completed-v2'
+        authorization = flags['delete-intent-file'].with_suffix('.authorization')
+        completion = authorization.with_suffix('.completion')
         pins = flags | {'delete-witness-token': token, 'delete-authorization-file': authorization,
                         'delete-completion-file': completion}
 
         def finalize(interrupt=None, output=None, **overrides):
-            return register('--finalize-v2-delete', witness=original_token, output=output,
+            return register(action, witness=original_token, output=output,
                             changes={'manager': str(fork), 'witness': str(witness)},
                             env={'CDSE_DEBUG_DELETE_INTERRUPT': interrupt} if interrupt else None,
                             **(pins | overrides))
@@ -1776,6 +1782,17 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertFalse(image.exists())
         self.assertFalse(quarantine.exists())
         self.assertFalse(completion.exists())
+        if renamed:
+            expect(finalize(**{'rename-intent-digest': '00' * 32}), 1)
+            expect(finalize(**{'renamed-witness-token': original_token}), 1)
+            expect(finalize(**{'delete-witness-token': original_token}), 2)
+            saved = authorization.with_suffix('.held')
+            authorization.rename(saved)
+            try:
+                expect(finalize(), 1)
+            finally:
+                saved.rename(authorization)
+            self.assertFalse(completion.exists())
         with closing(sqlite3.connect(active)) as db, db:
             db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')', row)
         expect(finalize(), 1)
@@ -1785,7 +1802,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         expect(finalize(interrupt='after-removal-completion'), 86)
         record = evidence(completion, 2)
         completed_inode = completion.stat().st_ino
-        stdout = (f'state=delete-completed-v2\nremoval-authorization-digest={hashlib.sha256(proof).hexdigest()}\n'
+        stdout = (f'state={state}\nremoval-authorization-digest={hashlib.sha256(proof).hexdigest()}\n'
                   f'completion-digest={hashlib.sha256(record).hexdigest()}\n').encode()
         if Path('/dev/full').exists():
             with open('/dev/full', 'wb') as sink:
@@ -2316,7 +2333,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((manager_file.read_bytes(), witness_file.read_bytes()), durable[1:])
             self.assertEqual((image.stat().st_ino, image.read_bytes()), image_identity)
             self.assertFalse(pins['delete-quarantine'].exists())
-            if interrupted.returncode == 86:
+            if interrupted.returncode == 86 and self.finalize_renamed_delete:
                 renamed_row = next(other for other in before_rows if other[0] == row[0])
                 # Run the physical move after all checks that pin the image ctime.
                 self.addCleanup(self.check_floor_two_delete_quarantine, run, manager_copy, witness_copy,
