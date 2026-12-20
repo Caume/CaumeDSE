@@ -563,6 +563,39 @@ done:
     return(result);
 }
 
+/* The engine treats storage types other than https-archive as local paths. */
+static int cmeRegExclusiveDirectory(sqlite3 *db, const cmeColumnCatalogQuery *query, const struct stat *directory)
+{
+    sqlite3_stmt *stmt=NULL;
+    char *plain[18]={0};
+    const int fields[]={6,7,8,11};
+    struct stat resolved;
+    int step,result=1,found=0,selected,alias;
+    size_t i;
+
+    if (sqlite3_prepare_v2(db,"SELECT * FROM main.storage",-1,&stmt,NULL)!=SQLITE_OK) goto done;
+    while ((step=sqlite3_step(stmt))==SQLITE_ROW)
+    {
+        cmeRegPlainFree(plain);
+        for (i=0;i<sizeof(fields)/sizeof(*fields);i++)
+            if (cmeRegDecode(stmt,fields[i],query->key,query->profile,&plain[fields[i]])) goto done;
+        selected=!strcmp(plain[7],query->storage) && !strcmp(plain[11],query->organization);
+        if (!strcmp(plain[6],"https-archive"))
+        {
+            if (selected) goto done;
+            continue;
+        }
+        if (plain[8][0]!='/' || stat(plain[8],&resolved) || !S_ISDIR(resolved.st_mode)) goto done;
+        alias=cmeCustodyIdentity(directory,&resolved);
+        if (selected!=alias || (selected && (strcmp(plain[6],"local") || ++found!=1))) goto done;
+    }
+    result=(step!=SQLITE_DONE || found!=1);
+done:
+    cmeRegPlainFree(plain);
+    sqlite3_finalize(stmt);
+    return(result);
+}
+
 static int cmeRegInsertApproved(sqlite3 *db, sqlite3_stmt *approved)
 {
     static const char sql[]="INSERT OR ABORT INTO main.documents "
@@ -957,7 +990,7 @@ done:
 
 static int cmeRegCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
-    const cmeColumnDeleteRow *retirement, int (*recheck)(void *), void *context)
+    const cmeColumnDeleteRow *retirement, const struct stat *directory, int (*recheck)(void *), void *context)
 {
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
@@ -983,7 +1016,8 @@ static int cmeRegCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const c
         (expectedPresent && cmeOfflineVerify(guard)) ||
         cmeRegWritableDocuments(active) || cmeRegActiveScope(active,query) ||
         cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL,NULL) ||
-        (expectedPresent && *expectedPresent!=(matchingId!=0))) goto done;
+        (expectedPresent && *expectedPresent!=(matchingId!=0)) ||
+        (directory && cmeRegExclusiveDirectory(active,query,directory))) goto done;
     if (retirement)
     {
         if (cmeRegRenameRowDigest(approved.row,retirement->rowId,NULL,NULL,digest) ||
@@ -1027,6 +1061,7 @@ done:
     (void)action;
     (void)expectedPresent;
     (void)retirement;
+    (void)directory;
     (void)recheck;
     (void)context;
     return(3);
@@ -1037,15 +1072,15 @@ int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeCo
     const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
     int (*recheck)(void *), void *context)
 {
-    return(cmeRegCatalogUpdate(snapshot,query,guard,action,expectedPresent,NULL,recheck,context));
+    return(cmeRegCatalogUpdate(snapshot,query,guard,action,expectedPresent,NULL,NULL,recheck,context));
 }
 
 int cmeColumnCatalogDeleteRow(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
-    const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present,
+    const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present, const struct stat *directory,
     int (*recheck)(void *), void *context)
 {
     if (!row || row->rowId<1) return(1);
-    return(cmeRegCatalogUpdate(snapshot,query,active,cmeColumnCatalogUnregister,&present,row,recheck,context));
+    return(cmeRegCatalogUpdate(snapshot,query,active,cmeColumnCatalogUnregister,&present,row,directory,recheck,context));
 }
 
 static int cmeRegCheck(cmeContextManager *manager, const cmeContextCopyTarget *target,

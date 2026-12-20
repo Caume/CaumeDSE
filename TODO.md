@@ -1679,7 +1679,8 @@
   - **Guarded delete design and revocation boundary coverage added in 2.92.1.** Define signed intent, registration retirement, witnessed tombstone, same-parent quarantine, removal authorization and retained completion. Verify that existing revocation retry requires the exact promoted inode.
   - **Signed guarded delete preview added in 2.93.0.** Verify the original witnessed local copy and exact active registration, preview the map tombstone, and retain a signed intent for a vacant same-parent quarantine path.
   - **Guarded delete retirement and revocation added in 2.94.0.** Apply the retained signed intent to retire the exact row, commit the approved tombstone and advance the witness. Verify exact retries across all three commits and refuse restored or reused rows. Keep the promoted image in place for proof verification.
-  - **Complete guarded delete.** Verify storage-directory exclusivity, quarantine the approved file, authorize and sync final removal, and retain signed completion evidence. Verify recovery at each boundary. Extend the completed workflow to renamed registrations.
+  - **Guarded delete quarantine added in 2.95.0.** Verify directory exclusivity, the witnessed tombstone, and absence of the retired row. Move the approved inode to the same-parent quarantine name and verify exact retry after the move.
+  - **Complete guarded delete.** Authorize and sync final removal, retain signed completion evidence, and verify recovery at each remaining boundary. Extend the completed workflow to renamed registrations.
   - **Starting point.** Use the acceptance limits and mixed-profile lifecycle tests from #147, including phase 66 in `HERRADURAKEX_AT_REST_PLAN.md`.
 
 - [ ] #161 Integrate native cloud object storage as remote storage providers.

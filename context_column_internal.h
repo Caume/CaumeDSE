@@ -106,7 +106,7 @@ typedef struct
 } cmeColumnDeleteRow;
 
 int cmeColumnCatalogDeleteRow(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
-    const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present,
+    const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present, const struct stat *directory,
     int (*recheck)(void *), void *context);
 int cmeColumnUpdateRegistration(cmeContextColumnReadRelease *release, const cmeColumnCatalogQuery *query,
     cmeColumnCatalogAction action);
