@@ -36,7 +36,8 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-delete', '--apply-v2-delete', '--quarantine-v2-delete', '--finalize-v2-delete',
+                       '--preview-v2-delete', '--preview-v2-renamed-delete', '--apply-v2-delete',
+                       '--quarantine-v2-delete', '--finalize-v2-delete',
                        '--preview-v2-rename', '--apply-v2-rename',
                        '--advance-v2-rename-witness',
                        '--read-v2-renamed', '--prepare-v2-renamed-live-read',
@@ -1391,7 +1392,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(active.read_bytes(), exact)
         self.check_floor_two_delete_preview(run_registration, catalog_options, token, previous_token,
                                             destination, snapshot, active, current_rows[-1])
-        self.check_floor_two_rename_preflight(run_registration, catalog_options, live_digest, destination, active,
+        self.check_floor_two_rename_preflight(run_registration, catalog_options | {'registration_snapshot': snapshot},
+                                             live_digest, destination, active,
                                              current_rows[-1], old_row, alternate, alternate_name, previous_token, token,
                                              target_password_file)
         with closing(sqlite3.connect(active)) as db, db:
@@ -2029,9 +2031,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         flags = {'new-document-id': new_name, 'rename-intent-file': intent,
                  'rename-intent-digest': pins['rename-intent-digest'], 'approved-rename-catalog': successor}
 
-        def run(action='--apply-v2-rename', interrupt=None, **overrides):
+        def run(action='--apply-v2-rename', interrupt=None, output=None, **overrides):
             return registration(action, changes={'manager': str(fork), 'witness': str(witness)},
-                                env={'CDSE_DEBUG_RENAME_INTERRUPT': interrupt} if interrupt else None,
+                                env={'CDSE_DEBUG_RENAME_INTERRUPT': interrupt} if interrupt else None, output=output,
                                 **(flags | overrides))
 
         def expect(result, code, stdout=b''):
@@ -2045,7 +2047,13 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         cell = dict(target_password=password_file, table='data', row=1, field='value')
         reviewed = intent.with_suffix('.renamed-resources')
         prepare_live = '--prepare-v2-renamed-live-read'
+        delete_intent = intent.with_suffix('.renamed-delete')
+        quarantine = options['destination_image'].with_name('renamed-delete-quarantine.sqlite')
+        delete_pins = {'delete-intent-file': delete_intent, 'delete-quarantine': quarantine}
         try:
+            expect(run('--preview-v2-renamed-delete', **(delete_pins | {'renamed-witness-token': old_token})), 2)
+            self.assertFalse(delete_intent.exists())
+            self.assertEqual((anchor(), active.read_bytes()), (catalog, old_db))
             expect(run(advance), 2)
             expect(run(**{'rename-intent-digest': '00' * 32}), 1)
             expect(run(**{'approved-rename-catalog': successor[:16] + '00' * 32}), 2)
@@ -2079,6 +2087,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                 self.assertEqual(db.execute('SELECT * FROM documents WHERE id=?', (row[0],)).fetchone(),
                                  (*row[:7], selector, *row[8:15], lookup, *row[16:]))
             current_db = active.read_bytes()
+            expect(run('--preview-v2-renamed-delete', **(delete_pins | {'renamed-witness-token': old_token})), 2)
+            self.assertFalse(delete_intent.exists())
             expect(run(), 0, applied)
             self.assertEqual(active.read_bytes(), current_db)
 
@@ -2097,6 +2107,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             expect(run(), 0, applied.replace(b'advance-required', b'already-advanced'))
             new_token = dict(line.split('=', 1) for line in result.stdout.decode().splitlines())['witness-token']
             current = {'renamed-witness-token': new_token}
+            self.check_floor_two_renamed_delete_preview(run, active, row, selector, lookup, new_name, options,
+                                                        successor, old_token, new_token, old_db, intent, fork,
+                                                        witness_file, delete_pins)
             expect(run(readback, cell=cell, **current), 0, b'fixture-alpha')
             expect(run(readback, cell=cell | {'row': 2}, **current), 0, b'fixture-beta')
             expect(run(readback, cell=cell | {'target_password': self.password_file}, **current), 1)
@@ -2116,6 +2129,83 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((active.stat().st_ino, intent.read_bytes()), (old_inode, original_intent))
         finally:
             active.write_bytes(old_db)
+
+    def check_floor_two_renamed_delete_preview(self, run, active, row, selector, lookup, new_name, options,
+                                               catalog, old_token, token, old_db, rename_intent, fork,
+                                               witness_file, pins):
+        image, snapshot = options['destination_image'], options['registration_snapshot']
+        intent, quarantine = pins['delete-intent-file'], pins['delete-quarantine']
+        registry_file = fork / 'registry.sqlite'
+        before = {path: (path.stat().st_ino, path.read_bytes())
+                  for path in (image, snapshot, active, registry_file, witness_file, rename_intent)}
+
+        def preview(**overrides):
+            return run('--preview-v2-renamed-delete', **(pins | {'renamed-witness-token': token} | overrides))
+
+        def refused(result, code):
+            self.assertEqual((result.returncode, result.stdout), (code, b''), result.stderr)
+
+        for overrides, code in (({'renamed-witness-token': old_token}, 2), ({'renamed-witness-token': None}, 1),
+                                ({'new-document-id': 'fixture-copy'}, 1), ({'document-id': new_name}, 1),
+                                ({'rename-intent-digest': '00' * 32}, 1), ({'delete-intent-file': rename_intent}, 1),
+                                ({'delete-quarantine': active.parent / quarantine.name}, 1)):
+            refused(preview(**overrides), code)
+        active.write_bytes(old_db)
+        refused(preview(), 2)
+        active.write_bytes(before[active][1])
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('UPDATE documents SET id=id+100 WHERE id=?', (row[0],))
+        refused(preview(), 1)
+        active.write_bytes(before[active][1])
+        quarantine.symlink_to(image)
+        refused(preview(), 1)
+        quarantine.unlink()
+        self.assertFalse(intent.exists())
+
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = preview(output=sink)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+            self.assertTrue(intent.exists())
+        outcome = preview()
+        self.assertEqual((outcome.returncode, outcome.stderr), (0, b''))
+        record, inode = intent.read_bytes(), intent.stat().st_ino
+        fields = dict(line.split('=', 1) for line in outcome.stdout.decode().splitlines())
+        self.assertEqual(fields['state'], 'renamed-delete-intent-prepared-v2')
+        self.assertEqual(fields['delete-intent-digest'], hashlib.sha256(record).hexdigest())
+        self.assertEqual(intent.stat().st_mode & 0o777, 0o600)
+        independent = self.root / 'renamed-delete-authority'
+        independent.mkdir(mode=0o700)
+        self.private('renamed-delete-authority/registry.sqlite', before[registry_file][1])
+        name, registry = options['destination_map'], self.current()
+        tombstone = self.command('map-remove', name, registry, catalog, directory=independent)
+        self.assertEqual(tombstone.returncode, 0, tombstone.stderr)
+        self.assertEqual(fields['next-catalog'], tombstone.stdout.decode().strip())
+        revocation = hmac.digest(b'k' * 32, b'CDSE-HKX-FLOOR2-CATALOG-REVOCATION-v1\0' +
+                                 bytes.fromhex(options['catalog_preview_digest'] + token + fields['next-catalog']), 'sha256')
+        cells = [value.encode() for value in (*row[1:7], selector, *row[8:15], lookup, *row[16:])]
+        row_id = row[0].to_bytes(8, 'big')
+        row_digest = hashlib.sha256(b'CDSE-HKX-FLOOR2-RENAME-ROW-v1\0' + row_id +
+                                    b''.join(len(value).to_bytes(4, 'big') + value for value in cells)).digest()
+        identity = tuple(value for path in (active, image) for entry in (path.parent, path)
+                         for value in (entry.stat().st_dev, entry.stat().st_ino))
+        info = image.stat()
+        identity += (info.st_size, info.st_uid, info.st_gid, info.st_mode, info.st_nlink)
+        resource = json.loads(self.map_read(name=name).stdout)['resource']
+        text = (active, snapshot, image, quarantine, self.registration_org, self.registration_storage,
+                new_name, self.metadata_profile, name, resource, 'fixture-copy')
+        body = (b'CDSE-FLOOR2-RENAMED-DELETE-INTENT-v1\0' + hashlib.sha256(before[rename_intent][1]).digest() +
+                bytes.fromhex(registry + catalog + token + fields['next-catalog']) + revocation +
+                bytes.fromhex(options['catalog_preview_digest']) +
+                b''.join(hashlib.sha256(before[path][1]).digest() for path in (snapshot, active, image)) +
+                row_id + row_digest + b''.join(value.to_bytes(8, 'big') for value in identity) +
+                b''.join(os.fsencode(value) + b'\0' for value in text))
+        self.assertEqual(record, body + hmac.digest(b'k' * 32, body, 'sha256'))
+        self.assertEqual(preview().stdout, outcome.stdout)
+        refused(preview(**{'delete-quarantine': image.with_name('different-quarantine.sqlite')}), 1)
+        self.assertEqual((intent.stat().st_ino, intent.read_bytes()), (inode, record))
+        self.assertFalse(quarantine.exists())
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in before}, before)
 
     def check_floor_two_renamed_https(self, *args):
         """The live test suite supplies the mutual-TLS harness."""

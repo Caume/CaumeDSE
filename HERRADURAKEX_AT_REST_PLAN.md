@@ -5540,11 +5540,9 @@ authority history and independently retained recovery evidence in place.
 The deletion guarantee covers the managed directory entry. Backup
 expiration and secure media erasure are separate operations.
 
-The first implementation should target the existing schema-7 witnessed
-copy and its single-part local registration. A later adapter can use the
-same order for a renamed registration after establishing the exact current
-selector and witnessed map successor. Keep the engine and other writers
-stopped throughout the operation.
+Guarded deletion targets the existing schema-7 witnessed copy and its
+single-part local registration. Keep the engine and other writers stopped
+throughout the operation.
 
 Before changing anything, verify that the active registration is the
 exact approved row, that no other registration claims the promoted
@@ -5612,6 +5610,20 @@ with the same paths and pins to recover an interrupted removal or confirm
 completion. If both payload names are absent, the command requires the
 existing signed authorization and rechecks the directory, registration,
 and witnessed tombstone before returning `state=delete-completed-v2`.
+
+In 2.97.0, `--preview-v2-renamed-delete` reviews deletion of a renamed
+registration. Take the original `--apply-v2-rename` arguments, including
+the original `--document-id` and `--catalog-witness-token`. Add the
+post-rename `--renamed-witness-token`, a private `--delete-intent-file`
+and a vacant same-parent `--delete-quarantine` path. The command verifies
+the signed rename approval, the exact replacement row at its original
+local ID, and the witness acknowledgment of the rename. It previews the
+tombstone from that catalog and signs the new intent, which binds the
+rename approval digest, both selectors, and the current row digest.
+Retain the reported `delete-intent-digest` and `next-catalog`.
+The preview leaves the row, catalog, witness, and image in place.
+Applying the renamed intent and moving or removing the file are
+follow-up work.
 
 | Boundary | Required state and retry behavior |
 | --- | --- |

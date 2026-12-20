@@ -798,6 +798,20 @@ done:
     EVP_MD_CTX_free(hash);
     return(result);
 }
+
+static int cmeRegApprovedPayload(sqlite3_stmt *row, const cmeColumnCatalogQuery *query,
+    const unsigned char *image, size_t length)
+{
+    char *plain[18]={0};
+    int i,result=1;
+
+    for (i=1;i<15;i++)
+        if (i!=3 && cmeRegDecode(row,i,query->key,query->profile,&plain[i])) goto done;
+    result=(cmeRegLookup(row,query->key,plain) || cmeRegPayloadMAC(row,image,length,query->key,plain[10]));
+done:
+    cmeRegPlainFree(plain);
+    return(result);
+}
 #endif
 
 static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
@@ -813,20 +827,17 @@ static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const 
     sqlite3 *db=NULL;
     unsigned char *copy=NULL;
     cmeColumnRenamePreflight checked={0};
-    char *plain[18]={0},*destinationLookup=NULL;
+    char *destinationLookup=NULL;
     unsigned int budget=20000;
     sqlite3_int64 matchingId=0;
-    int i,result=1;
+    int result=1;
 
     if (cmeRegApprovedOpen(snapshot,query,&approved)) goto done;
     if (destination && (cmeRegText(destination,128,0) || !strcmp(destination,query->document) ||
         cmeGetProtectDBLookupValue("documentId",destination,query->key,&destinationLookup) ||
         !destinationLookup || strlen(destinationLookup)!=64 ||
         !CRYPTO_memcmp(destinationLookup,approved.lookups[0],64))) goto done;
-    for (i=1;i<15;i++)
-        if (i!=3 && cmeRegDecode(approved.row,i,query->key,query->profile,&plain[i])) goto done;
-    if (cmeRegLookup(approved.row,query->key,plain) ||
-        cmeRegPayloadMAC(approved.row,image,imageLength,query->key,plain[10]) ||
+    if (cmeRegApprovedPayload(approved.row,query,image,imageLength) ||
         cmeRegOpen(active->resources,active->length,active->digest,&db,&copy,&budget) ||
         cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
         cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup,NULL) ||
@@ -842,7 +853,6 @@ static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const 
     *present=(matchingId!=0);
     result=0;
 done:
-    cmeRegPlainFree(plain);
     free(destinationLookup);
     sqlite3_close(db);
     if (copy) OPENSSL_cleanse(copy,active->length);
@@ -917,7 +927,7 @@ done:
 
 int cmeColumnCatalogRenameApply(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *guard, const char *destination, const cmeColumnRenameApply *rename,
-    int (*catalogStep)(void *, int), void *context)
+    const cmeContextV2Buffer *payload, int (*catalogStep)(void *, int), void *context)
 {
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
@@ -933,6 +943,7 @@ int cmeColumnCatalogRenameApply(const cmeColumnCatalogSnapshot *snapshot, const 
     flags|=SQLITE_OPEN_NOFOLLOW;
 #endif
     if (!catalogStep || rename->rowId<1 || cmeRegApprovedOpen(snapshot,query,&approved) ||
+        (payload && cmeRegApprovedPayload(approved.row,query,payload->bytes,payload->length)) ||
         cmeRegRenameRowDigest(approved.row,rename->rowId,NULL,NULL,digest) ||
         CRYPTO_memcmp(digest,rename->evidence.oldRow,32) ||
         cmeRegRenameRowDigest(approved.row,0,NULL,NULL,binding) ||
@@ -983,7 +994,8 @@ done:
     cmeRegApprovedClose(&approved,snapshot->length);
     return(result);
 #else
-    (void)snapshot; (void)query; (void)guard; (void)destination; (void)rename; (void)catalogStep; (void)context;
+    (void)snapshot; (void)query; (void)guard; (void)destination; (void)rename; (void)payload;
+    (void)catalogStep; (void)context;
     return(3);
 #endif
 }
