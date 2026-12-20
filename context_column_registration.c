@@ -528,7 +528,7 @@ static int cmeRegActiveConflicts(sqlite3 *db, const cmeRegApproved *approved,
         }
         if (i==3)
         {
-            if (*matchingId || sqlite3_column_type(stmt,0)!=SQLITE_INTEGER || sqlite3_column_int64(stmt,0)<1 ||
+            if (renamed || *matchingId || sqlite3_column_type(stmt,0)!=SQLITE_INTEGER || sqlite3_column_int64(stmt,0)<1 ||
                 cmeRegMatchesApproved(approved->row,stmt)) goto done;
             *matchingId=sqlite3_column_int64(stmt,0);
             continue;
@@ -816,7 +816,7 @@ done:
 
 static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present,
-    const char *destination, cmeColumnRenamePreflight *proof)
+    const char *destination, const cmeColumnRenameApply *rename, cmeColumnRenamePreflight *proof)
 {
     if (present) *present=0;
     if (proof) memset(proof,0,sizeof(*proof));
@@ -836,11 +836,12 @@ static int cmeRegCatalogInspect(const cmeColumnCatalogSnapshot *snapshot, const 
     if (destination && (cmeRegText(destination,128,0) || !strcmp(destination,query->document) ||
         cmeGetProtectDBLookupValue("documentId",destination,query->key,&destinationLookup) ||
         !destinationLookup || strlen(destinationLookup)!=64 ||
-        !CRYPTO_memcmp(destinationLookup,approved.lookups[0],64))) goto done;
+        !CRYPTO_memcmp(destinationLookup,approved.lookups[0],64) ||
+        (rename && strcmp(rename->lookup,destinationLookup)))) goto done;
     if (cmeRegApprovedPayload(approved.row,query,image,imageLength) ||
         cmeRegOpen(active->resources,active->length,active->digest,&db,&copy,&budget) ||
         cmeRegWritableDocuments(db) || cmeRegActiveScope(db,query) ||
-        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup,NULL) ||
+        cmeRegActiveConflicts(db,&approved,snapshot,query,&matchingId,destination,destinationLookup,rename) ||
         (proof && (!matchingId || cmeRegRenameRowDigest(approved.row,matchingId,NULL,NULL,checked.oldRow))) ||
         (destination && cmeRegRenameRowDigest(approved.row,0,NULL,NULL,checked.selectorBinding)) ||
         sqlite3_step(approved.row)!=SQLITE_DONE) goto done;
@@ -862,6 +863,7 @@ done:
 #else
     (void)image;
     (void)destination;
+    (void)rename;
     return(3);
 #endif
 }
@@ -869,7 +871,15 @@ done:
 int cmeColumnCatalogPreview(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
     const cmeColumnCatalogQuery *query, const unsigned char *image, size_t imageLength, int *present)
 {
-    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,present,NULL,NULL));
+    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,present,NULL,NULL,NULL));
+}
+
+int cmeColumnCatalogRenamedDeleteInspect(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
+    const cmeColumnCatalogQuery *query, const cmeContextV2Buffer *payload, const char *destination,
+    const cmeColumnRenameApply *rename, int *present)
+{
+    if (!payload || !destination || !rename) return(1);
+    return(cmeRegCatalogInspect(snapshot,active,query,payload->bytes,payload->length,present,destination,rename,NULL));
 }
 
 int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
@@ -878,7 +888,7 @@ int cmeColumnCatalogRenamePreflight(const cmeColumnCatalogSnapshot *snapshot, co
 {
     int present;
     if (!destination || !proof) return(1);
-    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,destination,proof));
+    return(cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,destination,NULL,proof));
 }
 
 int cmeColumnCatalogDeletePreflight(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogSnapshot *active,
@@ -888,7 +898,7 @@ int cmeColumnCatalogDeletePreflight(const cmeColumnCatalogSnapshot *snapshot, co
     cmeColumnRenamePreflight proof;
     int present,result;
 
-    result=cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,NULL,&proof);
+    result=cmeRegCatalogInspect(snapshot,active,query,image,imageLength,&present,NULL,NULL,&proof);
     *rowId=proof.rowId;
     memcpy(rowDigest,proof.oldRow,32);
     return(result);
@@ -1002,7 +1012,8 @@ done:
 
 static int cmeRegCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
-    const cmeColumnDeleteRow *retirement, const struct stat *directory, int (*recheck)(void *), void *context)
+    const cmeColumnDeleteRow *retirement, const struct stat *directory,
+    const char *destination, const cmeColumnRenameApply *rename, int (*recheck)(void *), void *context)
 {
 #if defined(HAVE_SQLITE3_DESERIALIZE)
     cmeRegApproved approved={0};
@@ -1027,12 +1038,13 @@ static int cmeRegCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const c
             NULL,NULL,NULL)!=SQLITE_OK || cmeRegActiveIdentity(query->path,guard) ||
         (expectedPresent && cmeOfflineVerify(guard)) ||
         cmeRegWritableDocuments(active) || cmeRegActiveScope(active,query) ||
-        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,NULL,NULL,NULL) ||
+        cmeRegActiveConflicts(active,&approved,snapshot,query,&matchingId,destination,rename ? rename->lookup : NULL,rename) ||
         (expectedPresent && *expectedPresent!=(matchingId!=0)) ||
         (directory && cmeRegExclusiveDirectory(active,query,directory))) goto done;
     if (retirement)
     {
-        if (cmeRegRenameRowDigest(approved.row,retirement->rowId,NULL,NULL,digest) ||
+        if (cmeRegRenameRowDigest(approved.row,retirement->rowId,rename ? rename->selector : NULL,
+                rename ? rename->lookup : NULL,digest) ||
             CRYPTO_memcmp(digest,retirement->rowDigest,32)) goto done;
         if (matchingId)
         {
@@ -1074,6 +1086,8 @@ done:
     (void)expectedPresent;
     (void)retirement;
     (void)directory;
+    (void)destination;
+    (void)rename;
     (void)recheck;
     (void)context;
     return(3);
@@ -1084,15 +1098,16 @@ int cmeColumnCatalogUpdate(const cmeColumnCatalogSnapshot *snapshot, const cmeCo
     const cmeOfflineArtifact *guard, cmeColumnCatalogAction action, const int *expectedPresent,
     int (*recheck)(void *), void *context)
 {
-    return(cmeRegCatalogUpdate(snapshot,query,guard,action,expectedPresent,NULL,NULL,recheck,context));
+    return(cmeRegCatalogUpdate(snapshot,query,guard,action,expectedPresent,NULL,NULL,NULL,NULL,recheck,context));
 }
 
 int cmeColumnCatalogDeleteRow(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, const cmeColumnDeleteRow *row, int present, const struct stat *directory,
-    int (*recheck)(void *), void *context)
+    const char *destination, const cmeColumnRenameApply *rename, int (*recheck)(void *), void *context)
 {
-    if (!row || row->rowId<1) return(1);
-    return(cmeRegCatalogUpdate(snapshot,query,active,cmeColumnCatalogUnregister,&present,row,directory,recheck,context));
+    if (!row || row->rowId<1 || (!!destination!=!!rename)) return(1);
+    return(cmeRegCatalogUpdate(snapshot,query,active,cmeColumnCatalogUnregister,&present,row,directory,
+        destination,rename,recheck,context));
 }
 
 static int cmeRegCheck(cmeContextManager *manager, const cmeContextCopyTarget *target,

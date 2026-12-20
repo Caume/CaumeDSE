@@ -1620,6 +1620,7 @@ typedef enum
     cmeCopyOwnerV2RegistrationRetire,
     cmeCopyOwnerV2RegistrationDeletePreview,
     cmeCopyOwnerV2RegistrationDeleteApply,
+    cmeCopyOwnerV2RegistrationRenamedDeleteApply,
     cmeCopyOwnerV2RegistrationDeleteQuarantine,
     cmeCopyOwnerV2RegistrationDeleteFinalize,
     cmeCopyOwnerV2RegistrationRenamePreflight,
@@ -1635,7 +1636,7 @@ typedef struct
     const char *newDocument,*renamePreflight,*renameSelector,*renameIntent;
     const char *deleteIntent,*deleteQuarantine;
     const char *deleteAuthorization,*deleteCompletion;
-    const unsigned char *registryKey,*approvedPreflight,*approvedSelector,*approvedIntent;
+    const unsigned char *registryKey,*approvedPreflight,*approvedSelector,*approvedIntent,*approvedDeleteIntent;
     cmeContextMapAnchor renameSuccessor;
     cmeContextMapAnchor deleteSuccessor;
     cmeContextWitnessAnchor deleteWitness;
@@ -2324,26 +2325,31 @@ static int cmeCopyOwnerPreviewRenamedDelete(cmeCopyOwnerV2CatalogGuard *guard, c
 
 static int cmeCopyOwnerParseDeleteIntent(const cmeCopyOwnerV2CatalogGuard *guard,
     const cmeContextWitnessAnchor *witness, const char *resource, const unsigned char *bytes, size_t length,
-    cmeColumnDeleteRow *row, unsigned char revocation[32])
+    const cmeColumnRenameApply *rename, cmeColumnDeleteRow *row, unsigned char revocation[32])
 {
     const cmeCopyOwnerV2Registration *registration=guard->registration;
     const cmeColumnCatalogQuery *query=&registration->query;
+    const unsigned char *domain=rename ? cmeRenamedDeleteIntentDomain : cmeDeleteIntentDomain;
+    size_t domainLength=rename ? sizeof(cmeRenamedDeleteIntentDomain) : sizeof(cmeDeleteIntentDomain);
+    size_t prefixLength=domainLength+(rename ? 32 : 0);
     const char *text[]={query->path,registration->snapshot,guard->request->destination,registration->deleteQuarantine,
-        query->organization,query->storage,query->document,query->profile,guard->request->destinationMap,resource};
+        query->organization,query->storage,rename ? registration->newDocument : query->document,
+        query->profile,guard->request->destinationMap,resource,rename ? query->document : NULL};
     unsigned char pins[153],tombstone[40],identity[104],digest[32];
     const unsigned char *next=bytes,*end;
     unsigned int written=0;
     uint64_t id=0;
     size_t i;
 
-    if (length<sizeof(cmeDeleteIntentDomain)+sizeof(pins)+sizeof(tombstone)+6*32+8+sizeof(identity)+32 ||
-        memcmp(bytes,cmeDeleteIntentDomain,sizeof(cmeDeleteIntentDomain)) ||
+    if (length<prefixLength+sizeof(pins)+sizeof(tombstone)+6*32+8+sizeof(identity)+32 ||
+        memcmp(bytes,domain,domainLength) ||
+        (rename && CRYPTO_memcmp(bytes+domainLength,rename->evidence.intent,32)) ||
         !EVP_Digest(bytes,length,digest,&written,EVP_sha256(),NULL) || written!=32 ||
-        CRYPTO_memcmp(digest,registration->approvedIntent,32) ||
+        CRYPTO_memcmp(digest,registration->approvedDeleteIntent,32) ||
         !HMAC(EVP_sha256(),registration->registryKey,32,bytes,length-32,digest,&written) ||
         written!=32 || CRYPTO_memcmp(digest,bytes+length-32,32)) return(1);
     end=bytes+length-32;
-    next+=sizeof(cmeDeleteIntentDomain);
+    next+=prefixLength;
     cmeCopyOwnerEncodePins(pins,guard->registry,guard->catalog,witness);
     cmeCopyOwnerEncodeNumber(tombstone,registration->deleteSuccessor.revision);
     memcpy(tombstone+8,registration->deleteSuccessor.digest,32);
@@ -2361,11 +2367,12 @@ static int cmeCopyOwnerParseDeleteIntent(const cmeCopyOwnerV2CatalogGuard *guard
     if (!id || id>INT64_MAX) return(1);
     row->rowId=(sqlite3_int64)id;
     memcpy(row->rowDigest,next,32); next+=32;
+    if (rename && (row->rowId!=rename->rowId || CRYPTO_memcmp(row->rowDigest,rename->evidence.newRow,32))) return(1);
     cmeCopyOwnerDeleteIdentity(guard,identity);
     /* After unlink, the signed authorization proves the former file identity. */
     if (CRYPTO_memcmp(next,identity,guard->image->file>=0 ? sizeof(identity) : 48)) return(1);
     next+=sizeof(identity);
-    for (i=0;i<sizeof(text)/sizeof(*text);i++)
+    for (i=0;i<sizeof(text)/sizeof(*text) && text[i];i++)
     {
         size_t count=strlen(text[i])+1;
         if (count>(size_t)(end-next) || memcmp(next,text[i],count)) return(1);
@@ -2378,7 +2385,7 @@ typedef struct
 {
     cmeCopyOwnerV2CatalogGuard *guard;
     const cmeContextWitnessAnchor *retained;
-    const cmeOfflineArtifact *intent,*quarantine;
+    const cmeOfflineArtifact *intent,*quarantine,*renameIntent;
     cmeCopyOwnerV2Revocation revocation;
     cmeContextWitnessAnchor published;
     unsigned char authorizationDigest[32],completionDigest[32];
@@ -2388,6 +2395,7 @@ static int cmeCopyOwnerDeleteCheck(const cmeCopyOwnerDeleteApply *apply)
 {
     const cmeCopyOwnerV2Registration *registration=apply->guard->registration;
     if (cmeCopyOwnerCheckV2ImagePath(registration->deleteIntent,apply->intent) ||
+        (apply->renameIntent && cmeCopyOwnerCheckV2ImagePath(registration->renameIntent,apply->renameIntent)) ||
         cmeOfflineVerifyParent(registration->deleteQuarantine,apply->quarantine) ||
         cmeOfflineAbsent(apply->quarantine)) return(1);
     return(cmeCopyOwnerCheckV2Catalog(apply->guard));
@@ -2526,7 +2534,7 @@ static int cmeCopyOwnerDeleteRecord(const cmeCopyOwnerV2CatalogGuard *guard, int
 
     memcpy(next,domain,sizeof(domain)); next+=sizeof(domain);
     *next++=complete ? 2 : 1;
-    memcpy(next,registration->approvedIntent,32); next+=32;
+    memcpy(next,registration->approvedDeleteIntent,32); next+=32;
     cmeCopyOwnerEncodeNumber(next,registration->deleteSuccessor.revision); next+=8;
     memcpy(next,registration->deleteSuccessor.digest,32); next+=32;
     cmeCopyOwnerEncodeNumber(next,registration->deleteWitness.revision); next+=8;
@@ -2609,7 +2617,8 @@ done:
 
 static int cmeCopyOwnerApplyDelete(cmeCopyOwnerV2CatalogGuard *guard, const cmeColumnCatalogQuery *query,
     const cmeContextWitnessAnchor *witness, const cmeColumnCatalogSnapshot *snapshot,
-    const char *resource, int present, FILE *output)
+    const cmeColumnRenameApply *rename, const cmeOfflineArtifact *renameIntent, const char *resource, int present,
+    FILE *output)
 {
     const cmeCopyOwnerV2Registration *registration=guard->registration;
     cmeOfflineArtifact intent={.file=-1,.directory=-1},quarantine={.file=-1,.directory=-1};
@@ -2617,8 +2626,9 @@ static int cmeCopyOwnerApplyDelete(cmeCopyOwnerV2CatalogGuard *guard, const cmeC
     const cmeOfflineArtifact *original=guard->resources;
     cmeColumnDeleteRow row={0};
     unsigned char token[32],revision[8];
-    cmeCopyOwnerDeleteApply apply={.guard=guard,.retained=witness,.intent=&intent,.quarantine=&quarantine,
+    cmeCopyOwnerDeleteApply apply={.guard=guard,.retained=witness,.intent=&intent,.quarantine=&quarantine,.renameIntent=renameIntent,
         .revocation={.token=token,.successor=registration->deleteSuccessor}};
+    const char *destination=rename ? registration->newDocument : NULL;
     char *bytes=NULL;
     size_t length=0;
     int finalizing=registration->action==cmeCopyOwnerV2RegistrationDeleteFinalize;
@@ -2628,13 +2638,13 @@ static int cmeCopyOwnerApplyDelete(cmeCopyOwnerV2CatalogGuard *guard, const cmeC
     if (cmeCopyOwnerDeletePaths(guard,&quarantine) || (!quarantineOnly && !finalizing && cmeOfflineAbsent(&quarantine)) ||
         cmeOfflineReadPrivate(registration->deleteIntent,cmeCopyOwnerDeleteIntentMax,&bytes,&length,
             cmeOfflineDurableBinaryFile) ||
-        cmeCopyOwnerParseDeleteIntent(guard,witness,resource,(const unsigned char *)bytes,length,&row,token) ||
-        cmeCopyOwnerOpenV2Evidence(registration->deleteIntent,length,registration->approvedIntent,&intent)) goto done;
+        cmeCopyOwnerParseDeleteIntent(guard,witness,resource,(const unsigned char *)bytes,length,rename,&row,token) ||
+        cmeCopyOwnerOpenV2Evidence(registration->deleteIntent,length,registration->approvedDeleteIntent,&intent)) goto done;
     if (quarantineOnly || finalizing)
     {
         if (present) { result=2; goto done; }
         result=cmeColumnCatalogDeleteRow(snapshot,query,&original[1],&row,0,&guard->image->parent,
-            finalizing ? cmeCopyOwnerFinalizeDelete : cmeCopyOwnerQuarantineDelete,&apply);
+            destination,rename,finalizing ? cmeCopyOwnerFinalizeDelete : cmeCopyOwnerQuarantineDelete,&apply);
         if (!result)
         {
             if (finalizing)
@@ -2651,7 +2661,8 @@ static int cmeCopyOwnerApplyDelete(cmeCopyOwnerV2CatalogGuard *guard, const cmeC
     }
     if (present)
     {
-        result=cmeColumnCatalogDeleteRow(snapshot,query,&original[1],&row,1,NULL,cmeCopyOwnerDeleteBeforeRetire,&apply);
+        result=cmeColumnCatalogDeleteRow(snapshot,query,&original[1],&row,1,NULL,
+            destination,rename,cmeCopyOwnerDeleteBeforeRetire,&apply);
         if (result) goto done;
         cmeCopyOwnerDeleteCheckpoint("after-row");
     }
@@ -2663,11 +2674,12 @@ static int cmeCopyOwnerApplyDelete(cmeCopyOwnerV2CatalogGuard *guard, const cmeC
         !cmeCustodyIdentity(&original[1].parent,&retired[1].parent) ||
         !cmeCustodyIdentity(&original[1].status,&retired[1].status)) goto done;
     guard->resources=retired;
-    result=cmeColumnCatalogDeleteRow(snapshot,query,&retired[1],&row,0,NULL,cmeCopyOwnerDeleteRevoke,&apply);
+    result=cmeColumnCatalogDeleteRow(snapshot,query,&retired[1],&row,0,NULL,
+        destination,rename,cmeCopyOwnerDeleteRevoke,&apply);
     if (result) goto done;
     cmeCopyOwnerDeleteCheckpoint("after-witness");
     cmeCopyOwnerEncodeNumber(revision,registration->deleteSuccessor.revision);
-    fputs("state=delete-revoked-v2\ncatalog=",output);
+    fputs(rename ? "state=renamed-delete-revoked-v2\ncatalog=" : "state=delete-revoked-v2\ncatalog=",output);
     cmeOwnerWriteHex(output,revision,8); cmeOwnerWriteHex(output,registration->deleteSuccessor.digest,32);
     cmeCopyOwnerEncodeNumber(revision,apply.published.revision);
     fputs("\nwitness-token=",output);
@@ -2676,6 +2688,38 @@ static int cmeCopyOwnerApplyDelete(cmeCopyOwnerV2CatalogGuard *guard, const cmeC
 done:
     guard->resources=original;
     free(bytes); cmeOfflineClose(&intent); cmeOfflineClose(&quarantine); cmeOfflineClose(&retired[1]);
+    return(result);
+}
+
+static int cmeCopyOwnerApplyRenamedDelete(cmeCopyOwnerV2CatalogGuard *guard, const cmeColumnCatalogQuery *query,
+    const cmeContextWitnessAnchor *witness, const cmeColumnCatalogSnapshot snapshots[2],
+    const cmeContextV2Buffer *payload, const char *resource, FILE *output)
+{
+    const cmeCopyOwnerV2Registration *registration=guard->registration;
+    cmeCopyOwnerV2CatalogGuard current=*guard;
+    cmeContextCopyV2CatalogPins pins=*guard->pins;
+    cmeOfflineArtifact intent={.file=-1,.directory=-1};
+    cmeColumnRenameApply rename={0};
+    char *bytes=NULL;
+    size_t length=0;
+    int result=1,present=0;
+
+    if (!cmeCopyOwnerOutsideV2(guard->approval,registration->renameIntent) ||
+        cmeOfflineReadPrivate(registration->renameIntent,4096,&bytes,&length,cmeOfflineDurableBinaryFile) ||
+        cmeCopyOwnerParseRenameIntent(guard,query,witness,pins.previewDigest,resource,
+            (const unsigned char *)bytes,length,&rename) ||
+        cmeCopyOwnerOpenV2Evidence(registration->renameIntent,length,registration->approvedIntent,&intent)) goto done;
+    result=cmeColumnCatalogRenamedDeleteInspect(&snapshots[0],&snapshots[1],query,payload,
+        registration->newDocument,&rename,&present);
+    if (result) goto done;
+    pins.approved=&registration->renameSuccessor;
+    pins.acknowledged=witness;
+    current.catalog=pins.approved;
+    current.pins=&pins;
+    result=cmeCopyOwnerApplyDelete(&current,query,&registration->renamedWitness,&snapshots[0],
+        &rename,&intent,resource,present,output);
+done:
+    free(bytes); cmeOfflineClose(&intent);
     return(result);
 }
 
@@ -2713,6 +2757,13 @@ static int cmeCopyOwnerRegisterV2(cmeCopyOwnerV2CatalogGuard *guard, const unsig
     /* The registration names the promoted leaf, including after quarantine. */
     strcpy(snapshots[0].payload,strrchr(image->destination,'/')+1);
     query.key=key;
+    if (registration->action==cmeCopyOwnerV2RegistrationRenamedDeleteApply)
+    {
+        const cmeContextV2Buffer payload={.bytes=(unsigned char *)bytes,.length=length};
+        guard->resources=evidence;
+        result=cmeCopyOwnerApplyRenamedDelete(guard,&query,witness,snapshots,&payload,resource,output);
+        goto done;
+    }
     if (registration->action==cmeCopyOwnerV2RegistrationDeletePreview)
     {
         sqlite3_int64 rowId;
@@ -2750,7 +2801,7 @@ static int cmeCopyOwnerRegisterV2(cmeCopyOwnerV2CatalogGuard *guard, const unsig
         registration->action==cmeCopyOwnerV2RegistrationDeleteFinalize)
     {
         guard->resources=evidence;
-        result=cmeCopyOwnerApplyDelete(guard,&query,witness,&snapshots[0],resource,present,output);
+        result=cmeCopyOwnerApplyDelete(guard,&query,witness,&snapshots[0],NULL,NULL,resource,present,output);
         goto done;
     }
     result=1;
@@ -2954,6 +3005,7 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
     }
     if (registration && (registration->action==cmeCopyOwnerV2RegistrationRenameApply ||
         registration->action==cmeCopyOwnerV2RegistrationDeleteApply ||
+        registration->action==cmeCopyOwnerV2RegistrationRenamedDeleteApply ||
         registration->action==cmeCopyOwnerV2RegistrationDeleteQuarantine || finalizing))
     {
         const cmeContextMapAnchor *successor=registration->action==cmeCopyOwnerV2RegistrationRenameApply ?
@@ -2961,7 +3013,9 @@ static int cmeCopyOwnerCatalogV2(cmeContextManager *manager, cmeContextWitness *
         result=cmeContextManagerCopyV2CatalogMatch(manager,(const unsigned char *)plan,length,planDigest,
             &approval->registry,&approval->catalog,&allocationPins,pins,&committed);
         if (result) goto done;
-        result=cmeContextManagerMapRead(manager,pins->name,&committed,pins->approved,&map);
+        const cmeContextMapAnchor *current=registration->action==cmeCopyOwnerV2RegistrationRenamedDeleteApply ?
+            &registration->renameSuccessor : pins->approved;
+        result=cmeContextManagerMapRead(manager,pins->name,&committed,current,&map);
         if (result==2)
             result=cmeContextManagerMapRead(manager,pins->name,&committed,successor,&map);
         if (result) goto done;
@@ -3150,7 +3204,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
     int publication=0,publicationPrepare=0,installPrepare=0,installInit=0,installRecovery=0,preview=0,v2Step=0,bind=0,stage=0;
     int receiptAction=0,verifyReceipt=0,promotion=0,intentRequired=0,catalogAction=0,catalogStep=0,reading=0;
     int registrationStep=0,deletePreview=0,deleteApply=0,renamePreflight=0,renameApply=0,prepareRenamedLive=0;
-    int deleteFinalize=0,deleteRenamedPreview=0;
+    int deleteFinalize=0,deleteRenamedPreview=0,deleteRenamedApply=0;
     int revoking=0,completeRevocation=0;
     cmeContextCopyV2CatalogAction catalogOperation=cmeCatalogV2Status;
     if (argc==3 && !strcmp(argv[2],"--help"))
@@ -3207,6 +3261,8 @@ static int cmeCopyOwnerMain(int argc, char **argv)
              "  Schema 7: --preview-v2-renamed-delete takes the apply-rename pins,\n"
              "    --renamed-witness-token TOKEN --delete-intent-file FILE --delete-quarantine FILE.\n"
              "    Keep the original document ID and catalog witness as the rename predecessor pins.\n"
+             "  Schema 7: --apply-v2-renamed-delete takes the renamed delete preview pins plus\n"
+             "    --delete-intent-digest SHA256 and --approved-delete-catalog TOKEN.\n"
              "  Schema 7: --apply-v2-delete takes the same pins plus --delete-intent-digest SHA256\n"
              "    and --approved-delete-catalog TOKEN. Stop the engine and all writers.\n"
              "    Repeat the exact approval to recover registration retirement and witnessed revocation.\n"
@@ -3259,7 +3315,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
             !strcmp(argv[i],"--preview-v2-registration") || !strcmp(argv[i],"--apply-v2-registration") ||
             !strcmp(argv[i],"--prepare-v2-live-read") || !strcmp(argv[i],"--retire-v2-registration") ||
             !strcmp(argv[i],"--preview-v2-delete") || !strcmp(argv[i],"--preview-v2-renamed-delete") ||
-            !strcmp(argv[i],"--apply-v2-delete") ||
+            !strcmp(argv[i],"--apply-v2-delete") || !strcmp(argv[i],"--apply-v2-renamed-delete") ||
             !strcmp(argv[i],"--quarantine-v2-delete") || !strcmp(argv[i],"--finalize-v2-delete") ||
             !strcmp(argv[i],"--preview-v2-rename") || !strcmp(argv[i],"--apply-v2-rename") ||
             !strcmp(argv[i],"--advance-v2-rename-witness") || !strcmp(argv[i],"--read-v2-renamed") ||
@@ -3362,11 +3418,14 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         registration.registryKey=key;
     }
     else if (!strcmp(action,"--apply-v2-delete") || !strcmp(action,"--quarantine-v2-delete") ||
-        !strcmp(action,"--finalize-v2-delete"))
+        !strcmp(action,"--finalize-v2-delete") || !strcmp(action,"--apply-v2-renamed-delete"))
     {
         deleteApply=1;
         deleteFinalize=!strcmp(action,"--finalize-v2-delete");
-        registration.action=deleteFinalize ? cmeCopyOwnerV2RegistrationDeleteFinalize :
+        deleteRenamedApply=!strcmp(action,"--apply-v2-renamed-delete");
+        renameApply=deleteRenamedApply;
+        registration.action=deleteRenamedApply ? cmeCopyOwnerV2RegistrationRenamedDeleteApply :
+            deleteFinalize ? cmeCopyOwnerV2RegistrationDeleteFinalize :
             !strcmp(action,"--quarantine-v2-delete") ? cmeCopyOwnerV2RegistrationDeleteQuarantine :
             cmeCopyOwnerV2RegistrationDeleteApply;
         registration.registryKey=key;
@@ -3433,7 +3492,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
         (!!registration.renameIntent!=(renameApply || !!renameSelectorDigestText)) ||
         (renameSelectorDigestText && !registration.renameSelector) ||
         renameApply!=!!renameIntentDigestText || renameApply!=!!renameCatalogText ||
-        (!!registration.renamedRead || prepareRenamedLive || deleteRenamedPreview)!=!!renamedWitnessText ||
+        (!!registration.renamedRead || prepareRenamedLive || deleteRenamedPreview || deleteRenamedApply)!=!!renamedWitnessText ||
         prepareRenamedLive!=!!registration.renamedRegistration ||
         completeRevocation!=!!revocationTokenText || completeRevocation!=!!revokedCatalogText) goto done;
     if (renamedWitnessText && cmeContextWitnessDecodeToken(renamedWitnessText,&registration.renamedWitness)) goto done;
@@ -3444,7 +3503,7 @@ static int cmeCopyOwnerMain(int argc, char **argv)
             cmeOfflineDecodeHex(deleteCatalogText,bytes,40)) goto done;
         for (i=0;i<8;i++) registration.deleteSuccessor.revision=(registration.deleteSuccessor.revision<<8)|bytes[i];
         memcpy(registration.deleteSuccessor.digest,bytes+8,32);
-        registration.approvedIntent=deleteIntentDigest;
+        registration.approvedDeleteIntent=deleteIntentDigest;
     }
     if (renameApply)
     {
