@@ -90,7 +90,7 @@ typedef struct
 /* Run the catalog callback while the verified ResourcesDB write lock is held. */
 int cmeColumnCatalogRenameApply(const cmeColumnCatalogSnapshot *snapshot, const cmeColumnCatalogQuery *query,
     const cmeOfflineArtifact *active, const char *destination, const cmeColumnRenameApply *rename,
-    int (*catalogStep)(void *, int), void *context);
+    const cmeContextV2Buffer *payload, int (*catalogStep)(void *, int), void *context);
 
 int cmeColumnRenameSelectorSeal(const char *document, const char *key, const unsigned char binding[32],
     char selector[cmeColumnRenameSelectorMax+1]);
