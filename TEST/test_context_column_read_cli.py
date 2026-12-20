@@ -36,7 +36,8 @@ class CommandTests(unittest.TestCase):
                        '--promote-v2', '--preview-v2-catalog', '--status-v2-catalog', '--commit-v2-catalog',
                        '--advance-v2-catalog-witness', '--read-v2-copy', '--preview-v2-registration',
                        '--apply-v2-registration', '--prepare-v2-live-read', '--retire-v2-registration',
-                       '--preview-v2-delete', '--apply-v2-delete', '--quarantine-v2-delete', '--preview-v2-rename', '--apply-v2-rename',
+                       '--preview-v2-delete', '--apply-v2-delete', '--quarantine-v2-delete', '--finalize-v2-delete',
+                       '--preview-v2-rename', '--apply-v2-rename',
                        '--advance-v2-rename-witness',
                        '--read-v2-renamed', '--prepare-v2-renamed-live-read',
                        '--preview-v2-catalog-revocation', '--revoke-v2-catalog'):
@@ -1681,6 +1682,11 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), authority)
             self.assertEqual(active.read_bytes(), baseline)
             self.assertEqual(sibling.read_bytes(), b'sibling payload')
+            self.check_floor_two_delete_finalization(register, fork, witness, original_token, token,
+                                                     flags, active, image, quarantine, row)
+            self.assertEqual((registry_file.read_bytes(), witness_file.read_bytes()), authority)
+            self.assertEqual(active.read_bytes(), baseline)
+            self.assertEqual(sibling.read_bytes(), b'sibling payload')
         finally:
             active.write_bytes(active_before)
             sibling.unlink()
@@ -1690,6 +1696,95 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                     held.rename(image)
             if alias.is_symlink():
                 alias.unlink()
+
+    def check_floor_two_delete_finalization(self, register, fork, witness, original_token, token,
+                                            flags, active, image, quarantine, row):
+        authorization = flags['delete-intent-file'].with_name('delete.authorization')
+        completion = authorization.with_name('delete.completion')
+        pins = flags | {'delete-witness-token': token, 'delete-authorization-file': authorization,
+                        'delete-completion-file': completion}
+
+        def finalize(interrupt=None, output=None, **overrides):
+            return register('--finalize-v2-delete', witness=original_token, output=output,
+                            changes={'manager': str(fork), 'witness': str(witness)},
+                            env={'CDSE_DEBUG_DELETE_INTERRUPT': interrupt} if interrupt else None,
+                            **(pins | overrides))
+
+        def expect(result, code, stdout=b''):
+            self.assertEqual((result.returncode, result.stdout), (code, stdout), result.stderr)
+            if code == 0:
+                self.assertEqual(result.stderr, b'')
+
+        def evidence(path, stage):
+            wire = path.read_bytes()
+            before = (b'CDSE-FLOOR2-DELETE-REMOVAL-v1\0' + bytes([stage]) +
+                      bytes.fromhex(flags['delete-intent-digest'] + flags['approved-delete-catalog'] + token))
+            self.assertTrue(wire.startswith(before))
+            self.assertTrue(wire[:-32].endswith(os.fsencode(authorization) + b'\0' + os.fsencode(completion) + b'\0'))
+            self.assertEqual(wire[-32:], hmac.digest(b'k' * 32, wire[:-32], 'sha256'))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            return wire
+
+        baseline = active.read_bytes()
+        inode, image_bytes = quarantine.stat().st_ino, quarantine.read_bytes()
+        for overrides in ({'delete-authorization-file': None}, {'delete-completion-file': None},
+                          {'delete-authorization-file': completion},
+                          {'delete-completion-file': quarantine.with_suffix('.unsafe')},
+                          {'delete-authorization-file': active.parent / 'unsafe'}):
+            expect(finalize(**overrides), 1)
+        expect(finalize(**{'delete-witness-token': original_token}), 2)
+        parked = image.with_name('parked-finalization.sqlite')
+        quarantine.rename(parked)
+        try:
+            expect(finalize(), 1)
+            self.assertFalse(authorization.exists())
+            self.assertFalse(completion.exists())
+        finally:
+            parked.rename(quarantine)
+
+        completion.write_bytes(b'occupied')
+        expect(finalize(), 1)
+        completion.unlink()
+        expect(finalize(interrupt='after-removal-authorization'), 86)
+        proof = evidence(authorization, 1)
+        auth_inode = authorization.stat().st_ino
+        self.assertEqual((quarantine.stat().st_ino, quarantine.read_bytes()), (inode, image_bytes))
+        self.assertFalse(completion.exists())
+
+        authorization.write_bytes(proof[:-1] + bytes([proof[-1] ^ 1]))
+        expect(finalize(), 1)
+        authorization.write_bytes(proof)
+        expect(finalize(**{'delete-completion-file': completion.with_name('other.completion')}), 1)
+        expect(finalize(interrupt='after-removal-unlink'), 86)
+        self.assertFalse(image.exists())
+        self.assertFalse(quarantine.exists())
+        self.assertFalse(completion.exists())
+        with closing(sqlite3.connect(active)) as db, db:
+            db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in row) + ')', row)
+        expect(finalize(), 1)
+        self.assertFalse(completion.exists())
+        active.write_bytes(baseline)
+
+        expect(finalize(interrupt='after-removal-completion'), 86)
+        record = evidence(completion, 2)
+        completed_inode = completion.stat().st_ino
+        stdout = (f'state=delete-completed-v2\nremoval-authorization-digest={hashlib.sha256(proof).hexdigest()}\n'
+                  f'completion-digest={hashlib.sha256(record).hexdigest()}\n').encode()
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                refused = finalize(output=sink)
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+        expect(finalize(), 0, stdout)
+        self.assertEqual((authorization.stat().st_ino, authorization.read_bytes()), (auth_inode, proof))
+        self.assertEqual((completion.stat().st_ino, completion.read_bytes()), (completed_inode, record))
+        self.private(str(quarantine.relative_to(self.root)), image_bytes)
+        try:
+            expect(finalize(), 1)
+            self.assertEqual(quarantine.read_bytes(), image_bytes)
+        finally:
+            quarantine.unlink()
+        self.assertFalse(image.exists())
+        self.assertFalse(quarantine.exists())
 
     def check_floor_two_rename_preflight(self, run_registration, options, live_digest, image, active, row,
                                         sibling, alternate, alternate_name, previous_token, token, password_file):
