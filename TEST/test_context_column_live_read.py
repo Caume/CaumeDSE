@@ -442,6 +442,13 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         approval = rotate().decode().splitlines()[-1].removeprefix('rotation-digest=')
         rotate(stage=(rotated, approval))
         settings = dict(CDSE_V2_READ_WITNESS_TOKEN=None, CDSE_V2_READ_WITNESS_CUSTODY_FILE=str(custody))
+        staged_args = checkpoint_args(self.authority, rotated, deployment, organization, self.registry_key,
+                                      new_key, None, custody=custody)
+        premature = self.invoke(staged_args)
+        self.assertEqual((premature.returncode, premature.stdout), (2, b''), premature.stderr)
+        with self.server(**settings, CDSE_V2_READ_WITNESS_DIRECTORY=str(rotated),
+                         CDSE_V2_READ_WITNESS_KEY_FILE=str(new_key)) as port:
+            self.assert_refused(self.request(port), (503,))
         with self.server(**settings) as port:
             accepted(port)
             custody.unlink()
@@ -463,11 +470,17 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
             self.assertEqual(custody.stat().st_ino, installed)
             self.assert_refused(self.request(port), (503,))
 
-        args = checkpoint_args(self.authority, rotated, deployment, organization, self.registry_key, new_key,
-                               None, custody=custody)
-        verified = self.invoke(args)
+        verified = self.invoke(staged_args)
         self.assertEqual(verified.returncode, 0, verified.stderr)
-        with self.server(**settings, CDSE_V2_READ_WITNESS_DIRECTORY=str(rotated),
+        restored_registry = self.root / 'restored-rotated-registry'
+        restored_witness = self.root / 'restored-rotated-witness'
+        shutil.copytree(self.authority, restored_registry)
+        shutil.copytree(rotated, restored_witness)
+        restored = self.invoke(checkpoint_args(restored_registry, restored_witness, deployment, organization,
+                                               self.registry_key, new_key, None, custody=custody))
+        self.assertEqual((restored.returncode, restored.stdout), (0, verified.stdout), restored.stderr)
+        with self.server(**settings, CDSE_V2_READ_REGISTRY_DIRECTORY=str(restored_registry),
+                         CDSE_V2_READ_WITNESS_DIRECTORY=str(restored_witness),
                          CDSE_V2_READ_WITNESS_KEY_FILE=str(new_key)) as port:
             accepted(port)
             self.assert_refused(self.request(port, cert=False), (401, 403))
@@ -683,10 +696,30 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         self.change_registration()
         document = self.fields()['destination_document']
         route = ROUTE.replace('/released/', f'/{document}/')
-        settings = dict(CDSE_V2_READ_DOCUMENT=document, CDSE_DEFAULT_ENC_ALG=self.metadata_profile)
+        deployment, organization = self.anchor.deployment, self.anchor.organization
+        key_id = witness_key_id(b'w' * 32).hex()
+        custody_dir = self.root / 'independent-custody'
+        custody_dir.mkdir(mode=0o700)
+        custody = self.private('independent-custody/current',
+                               witness_custody_record(deployment, organization, self.final_token, key_id))
+        settings = dict(CDSE_V2_READ_DOCUMENT=document, CDSE_DEFAULT_ENC_ALG=self.metadata_profile,
+                        CDSE_V2_READ_WITNESS_TOKEN=None, CDSE_V2_READ_WITNESS_CUSTODY_FILE=str(custody))
+
+        def checkpoint(registry, witness, **options):
+            return self.invoke(checkpoint_args(registry, witness, deployment, organization, self.registry_key,
+                                               self.witness_key, None, custody=custody, **options))
+
+        restored_registry = self.root / 'pre-revocation-registry'
+        restored_witness = self.root / 'pre-revocation-witness'
+        shutil.copytree(self.authority, restored_registry)
+        shutil.copytree(self.witness, restored_witness)
+        restored_settings = dict(CDSE_V2_READ_REGISTRY_DIRECTORY=str(restored_registry),
+                                 CDSE_V2_READ_WITNESS_DIRECTORY=str(restored_witness))
+        old_checkpoint = checkpoint(restored_registry, restored_witness)
+        self.assertEqual(old_checkpoint.returncode, 0, old_checkpoint.stderr)
         self.read_cell()
         for catalog in ('0', '1'):
-            with self.server(**settings, CDSE_V2_READ_CATALOG=catalog) as port:
+            with self.server(**settings, **restored_settings, CDSE_V2_READ_CATALOG=catalog) as port:
                 status, _, body = self.request(port, route=route)
                 self.assertEqual(status, 200, body)
                 self.assertEqual(json.loads(body), {'valueHex': PLAINTEXT.hex()})
@@ -758,10 +791,29 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
                                         (self.destination,)).fetchone(), (0,))
             self.assertEqual(db.execute(other_slots, (self.destination,)).fetchall(), preserved)
 
-        for token in (self.final_token, result['witness-token']):
-            self.assertEqual(self.cli(retained_witness_token=token).returncode, 2)
-            for catalog in ('0', '1'):
-                with self.server(**settings, CDSE_V2_READ_CATALOG=catalog, CDSE_V2_READ_WITNESS_TOKEN=token) as port:
+        successor = result['witness-token']
+        self.assertEqual(self.cli(retained_witness_token=self.final_token).returncode, 2)
+        stale = checkpoint(self.authority, self.witness)
+        self.assertEqual((stale.returncode, stale.stdout), (2, b''), stale.stderr)
+        for catalog in ('0', '1'):
+            with self.server(**settings, CDSE_V2_READ_CATALOG=catalog) as port:
+                self.assert_refused(self.request(port, route=route), (503,))
+
+        published = checkpoint(self.authority, self.witness, transition=(self.final_token, successor))
+        self.assertEqual(published.returncode, 0, published.stderr)
+        self.assertEqual(custody.read_bytes(), witness_custody_record(deployment, organization, successor, key_id))
+        verified = checkpoint(self.authority, self.witness)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn(f'witness-token={successor}\n'.encode(), verified.stdout)
+        self.assertEqual(self.cli(retained_witness_token=successor).returncode, 2)
+        for registry_copy, witness_copy in ((restored_registry, restored_witness),
+                                            (restored_registry, self.witness),
+                                            (self.authority, restored_witness)):
+            rejected = checkpoint(registry_copy, witness_copy)
+            self.assertEqual((rejected.returncode, rejected.stdout), (2, b''), rejected.stderr)
+        for catalog in ('0', '1'):
+            for authority in ({}, restored_settings):
+                with self.server(**settings, **authority, CDSE_V2_READ_CATALOG=catalog) as port:
                     self.assert_refused(self.request(port, route=route), (503,))
 
 

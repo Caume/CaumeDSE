@@ -6011,3 +6011,69 @@ existing record and reports the same receipt. Resume service using the
 verified successor from independent custody. At a key cutover, also set
 the HTTPS reader's witness directory and key file to the approved staged
 pair and verify the configuration offline before restarting.
+
+## Qualify a separate witness custody host (#159)
+
+Use a separately administered Linux host with a local filesystem as the
+reference deployment for manual custody. Assign its administrators and
+backup jobs separate credentials from those of the CaumeDSE service and its
+restore operators. Keep one private custody directory per deployment and
+organization, and authorize each custodian for specific directories. The
+service and its restore jobs should have no path or credentials that allow
+them to write the authoritative record. They receive a private materialized
+copy through an authenticated handoff with the custodian.
+
+For a planned advance or cutover, stop authority writers and readers and
+have the custodian run the approved retention command on the custody host.
+Use private, consistent copies of the required authority state and the
+required keys obtained through the approved operator channel. At key
+cutover, stage with the exact approved digest and verify the resulting
+staged witness. Keep the authoritative record in place for the conditional
+update. If publication is interrupted or acknowledgment is lost, repeat the
+same command and confirm the exact successor before handoff. Record the
+operator, scope, approved transition reference, and outcome in the custody
+domain. Keep key material and raw pins out of shared logs.
+
+Maintain encrypted custody backups and test their restoration separately
+from the authority backups. Keep independent evidence of the latest
+confirmed publication so the custodian can detect an older custody backup,
+including an older key ID at the same witness revision. If the current
+record cannot be established from that evidence, leave restore blocked.
+This follows the separate backup and recovery testing practices in the
+[CISA StopRansomware Guide](https://www.cisa.gov/sites/default/files/2025-03/StopRansomware-Guide%20508.pdf#page=5).
+
+Rehearse with a non-production deployment and test data before using this
+topology for a real restore.
+
+1. Record the verified current checkpoint. Take a consistent copy of the
+   registry and witness while writers are stopped. Preserve the companion
+   export and configuration needed for a known-good HTTPS test read.
+2. Publish an approved checkpoint advance and take a second consistent
+   authority backup. For a rotation rehearsal, repeat across an approved
+   fresh-key cutover and retain the approved staged witness in the current
+   backup. Cover the gap after staging and before publishing the new key ID.
+   During that gap the new witness and key must refuse verification and
+   reads. After publication the retired pair must refuse them.
+3. Restore into an isolated engine and leave it out of service. Retrieve the
+   current record from custody at restore time. With the same current
+   custody file, try the old pair and each old/new mix that the backup tooling
+   can produce. Expect a checkpoint refusal with empty stdout and HTTPS
+   `503` without cell data. Also rehearse a missing record and a stale
+   materialized copy against current authority. If custody cannot confirm
+   freshness, keep the service stopped even if local files agree.
+4. Restore the current authority and its corresponding key and verify the
+   exact current checkpoint offline. Start HTTPS in the isolated environment
+   with the same scoped custody file and confirm an authenticated read of a
+   known current cell. If the approved advance revoked the cell, confirm
+   it stays unreadable with the current checkpoint and from the old backup.
+5. Record the backup references, cutoff points, custody publication
+   references, exit codes, and HTTPS statuses. Require both the authority
+   restore operator and custodian to confirm the outcome before re-enabling
+   the deployment. Keep the verified custody file outside authority backup
+   targets and retrieve it again for each restore.
+
+The DEBUG integration tests exercise the local checkpoint and HTTPS checks
+with copied authorities, interrupted cutover, and published revocation.
+Deployment qualification also requires exercising the actual host,
+credentials, backup tooling, operator handoff, and independent publication
+evidence selected for the organization.
