@@ -420,17 +420,17 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         current_id, next_id = (witness_key_id(key).hex() for key in (b'w' * 32, b'n' * 32))
         body = witness_custody_record(deployment, organization, self.final_token, current_id)
         custody = self.private('https-witness.custody', body)
-        token = self.private('https-rotation.token', self.final_token.encode() + b'\n')
-        pin = self.private('https-rotation.id', current_id.encode() + b'\n')
         new_key = self.private('https-rotation.key', (b'n' * 32).hex().encode())
         rotated = self.root / 'https-rotated-witness'
         before = self.authority_files()
 
-        def rotate(**options):
+        def rotate(expected=0, **options):
             result = self.invoke(checkpoint_args(self.authority, self.witness, deployment, organization,
-                                                 self.registry_key, self.witness_key, token,
-                                                 new_witness_key=new_key, witness_key_id_file=pin, **options))
-            self.assertEqual(result.returncode, 0, result.stderr)
+                                                 self.registry_key, self.witness_key, None,
+                                                 new_witness_key=new_key, custody=custody, **options))
+            self.assertEqual(result.returncode, expected, result.stderr)
+            if expected:
+                self.assertEqual(result.stdout, b'')
             return result.stdout
 
         def accepted(port):
@@ -453,13 +453,18 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
                 if record != body:
                     self.assert_refused(self.request(port), (503,))
             accepted(port)
-            rotate(stage=(rotated, approval), retain_key_id=True)
+            rotate(2, stage=(rotated, '0' * 64), retain_key_id=True)
+            self.assertEqual(custody.read_bytes(), body)
+            receipt = rotate(stage=(rotated, approval), retain_key_id=True)
             successor = witness_custody_record(deployment, organization, self.final_token, next_id)
-            os.replace(self.private('replacement.custody', successor), custody)
+            self.assertEqual(custody.read_bytes(), successor)
+            installed = custody.stat().st_ino
+            self.assertEqual(rotate(stage=(rotated, approval), retain_key_id=True), receipt)
+            self.assertEqual(custody.stat().st_ino, installed)
             self.assert_refused(self.request(port), (503,))
 
-        args = checkpoint_args(self.authority, rotated, deployment, organization, self.registry_key, new_key, token)
-        args[-2:] = ['--retained-witness-custody-file', str(custody)]
+        args = checkpoint_args(self.authority, rotated, deployment, organization, self.registry_key, new_key,
+                               None, custody=custody)
         verified = self.invoke(args)
         self.assertEqual(verified.returncode, 0, verified.stderr)
         with self.server(**settings, CDSE_V2_READ_WITNESS_DIRECTORY=str(rotated),
@@ -467,8 +472,8 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
             accepted(port)
             self.assert_refused(self.request(port, cert=False), (401, 403))
         for conflicts in ({'CDSE_V2_READ_WITNESS_TOKEN': ''},
-                          {'CDSE_V2_READ_WITNESS_TOKEN_FILE': str(token)},
-                          {'CDSE_V2_READ_WITNESS_KEY_ID_FILE': str(pin)}):
+                          {'CDSE_V2_READ_WITNESS_TOKEN_FILE': ''},
+                          {'CDSE_V2_READ_WITNESS_KEY_ID_FILE': ''}):
             with self.server(**(settings | conflicts), CDSE_V2_READ_WITNESS_DIRECTORY=str(rotated),
                              CDSE_V2_READ_WITNESS_KEY_FILE=str(new_key)) as port:
                 self.assert_refused(self.request(port), (503,))

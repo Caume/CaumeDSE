@@ -4,6 +4,7 @@
 #include "context_manager.h"
 
 typedef struct cmeContextWitness cmeContextWitness;
+#define cmeContextWitnessCustodyMaxBytes 320
 typedef struct cmeContextWitnessAnchor
 {
     uint64_t revision;
@@ -25,6 +26,11 @@ int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
    Return 0 exact match, 2 mismatch, or 1 invalid/unavailable. */
 int cmeContextWitnessCheckKeyId(const char *path, const char *registryDirectory,
     const char *witnessDirectory, const unsigned char key[32]);
+int cmeContextWitnessKeyId(const unsigned char key[32], unsigned char id[32]);
+/* Load the pins after validating the record format and its declared scope. */
+int cmeContextWitnessLoadCustody(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, const unsigned char deployment[16], const unsigned char organization[16],
+    cmeContextWitnessAnchor *token, unsigned char keyId[32]);
 /* Read both pins from one independently retained, scoped record.
    Return 0 exact scope and key match, 2 mismatch, or 1 invalid/unavailable. */
 int cmeContextWitnessReadCustody(const char *path, const char *registryDirectory,

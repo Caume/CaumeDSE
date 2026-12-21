@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.101.0
+# Caume Data Security Engine (CaumeDSE) version 2.102.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -4090,6 +4090,8 @@ to atomically update the retained ID after verifying the approved staged witness
 The verifier and HTTPS reader can also consume a single
 [scoped custody record](HERRADURAKEX_AT_REST_PLAN.md#use-a-scoped-witness-custody-record-159)
 containing both pins from independent custody.
+Use the [conditional publication procedure](HERRADURAKEX_AT_REST_PLAN.md#publish-an-approved-change-to-the-scoped-custody-record-159)
+to apply an approved advance or key cutover to that record.
 Its optional [schema-2 candidate check](HERRADURAKEX_AT_REST_PLAN.md#legacy-copy-candidate-preflight-147-phase-19)
 verifies complete selected ColumnFile cell coverage and a distinct byte-exact
 legacy candidate under current plan/witness approval. It publishes nothing and
