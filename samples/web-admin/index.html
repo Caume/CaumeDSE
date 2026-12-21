@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CaumeDSE Admin</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="shell header">
+      <a href="/">CaumeDSE <span>Admin</span></a>
+      <button id="lock" type="button" class="secondary" hidden>Lock workspace</button>
+    </div>
+  </header>
+  <main class="shell">
+    <h1>ColumnFile dry run</h1>
+    <p class="intro">Verify that an offline export can be re-protected with the selected keys and profile. The dry run leaves the source unchanged.</p>
+    <section class="panel" aria-labelledby="unlock-title" id="unlock-panel">
+      <h2 id="unlock-title">Unlock workspace</h2>
+      <form id="unlock" autocomplete="off">
+        <label for="token">Operator token</label>
+        <div class="unlock-fields">
+          <input id="token" type="password" required spellcheck="false" autocomplete="off" maxlength="43">
+          <button>Unlock</button>
+        </div>
+        <p class="hint">Use the token from the workspace’s <code>operator.token</code> file.</p>
+      </form>
+    </section>
+    <section class="panel" aria-labelledby="config-title" id="config-panel" hidden>
+      <h2 id="config-title">Configure dry run</h2>
+      <form id="dry-run">
+        <fieldset id="run-fields">
+          <div class="fields">
+            <div><label for="database">Database export</label><select id="database" required></select></div>
+            <div><label for="profile">Target profile</label><select id="profile" required></select></div>
+            <div><label for="sourceKey">Source key</label><select id="sourceKey" required></select></div>
+            <div><label for="targetKey">Target key</label><select id="targetKey" required></select></div>
+          </div>
+          <p class="hint">Key selections refer to files on the host.</p>
+          <label class="confirm"><input type="checkbox" id="confirmed" required> I have stopped writers and selected the offline export.</label>
+          <button>Run verification</button>
+        </fieldset>
+      </form>
+    </section>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+    <section class="panel" id="result" aria-labelledby="result-title" hidden>
+      <h2 id="result-title">Verification result</h2>
+      <dl>
+        <div><dt>Data rows</dt><dd id="dataRows"></dd></div>
+        <div><dt>Metadata rows</dt><dd id="metaRows"></dd></div>
+        <div><dt>Protected value rows</dt><dd id="protectedValueRows"></dd></div>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>
