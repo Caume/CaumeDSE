@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.102.2
+# Caume Data Security Engine (CaumeDSE) version 2.102.3
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -3704,6 +3704,9 @@ filter-list rows enforce the same narrow permissions inside CaumeDSE.  See
 offline allow/deny/expiry/revocation checks.
 
 ### Explicit key rotation and re-protect workflow
+
+The [offline admin CLI inventory](samples/web-admin/CLI_INVENTORY.md)
+lists installed commands, required approvals, and recovery options.
 
 CaumeDSE does not automatically migrate protected SQLite values when an
 operator changes an organization key or storage crypto profile. Use an explicit

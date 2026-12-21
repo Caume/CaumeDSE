@@ -103,6 +103,9 @@ jobs:
       - name: Validate OpenAPI route contract
         run: TEST/validate_openapi_routes.sh
 
+      - name: Validate offline admin CLI inventory
+        run: python3 TEST/validate_admin_cli_inventory.py
+
       - name: Test OpenAPI operation validator
         run: TEST/test_validate_openapi_operations.sh
 
