@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.102.1
+# Caume Data Security Engine (CaumeDSE) version 2.102.2
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -609,9 +609,18 @@ resource type refer to section V (REST (Resource) API reference).
 
     Prefixes: match (_) and update (*).
 
-    *FUNCTIONALITY NOT YET IMPLEMENTED*: This attribute may contain
-    password hashes for user authentication via the HTTP basic
-    authentication method in the future.
+    Deprecated legacy user metadata. CaumeDSE has no HTTP Basic
+    authentication handler. Use the literal undefined for
+    *basicAuthPwdHash when creating a user, as the current POST contract
+    requires the field. Avoid new uses of the update and match parameters.
+    Treat existing values as sensitive and keep passwords and password
+    hashes out of this field.
+
+For password-based sign-in, handle authentication in an external engine
+manager and use the [delegated scope model](#oauth-deployments). The manager
+keeps its credentials outside CaumeDSE and forwards authenticated requests
+over HTTPS with the delegated CaumeDSE client certificate and the regular
+`userId`, `orgId`, and `orgKey` parameters.
 
 #### `oauthConsumerKey`
 

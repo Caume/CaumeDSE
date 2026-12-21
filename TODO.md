@@ -1590,10 +1590,8 @@
   - **6. Validate and document deployment.** Automate enabled and disabled builds, local compatibility, TLS refusals, interruption, and recovery checks. Document credentials, cutover, cleanup, and recovery. Confirm the supported workflows in DEBUG and sanitizer builds and exercise the operator procedure from a fresh setup.
     - Completed in 2.78.1. PR CI runs the disabled suite in the existing DEBUG build and the enabled suite in a focused leak-enabled ASAN/UBSAN build. The deployment test starts with a fresh catalog, stages a read-only scope, checks cutover, and restores local reads after losing an origin part and restarting the engine. The runbook covers origin credentials, read-only rollback, write and delete retries, and cleanup.
 
-- [ ] #149 Decide the future of the unimplemented HTTP Basic authentication field.
-  - Source: `README.md` `basicAuthPwdHash`, `engine_admin.c`, `webservice_interface.c`.
-  - Goal: resolve the documented placeholder with an explicit supported design or a documented deprecation decision.
-  - Plan: assess whether external-manager authentication already meets the need; if Basic auth is approved, require HTTPS, a reviewed password-verifier scheme, bounded authentication attempts, and no TLS/authorization bypass. Deferred; metadata storage alone is not authentication support.
+- [x] #149 Decide the future of the unimplemented HTTP Basic authentication field.
+  - **Resolved in 2.102.2.** Deprecate `basicAuthPwdHash` as legacy user metadata and document the external-manager delegation pattern for client sign-in. Existing user records and `*basicAuthPwdHash=undefined` on user creation remain compatible. Redact the legacy match value in transaction logs. The HTTP and HTTPS verifiers cover the legacy filter and refusal of a Basic header in place of the organization key.
 
 - [ ] #150 Evaluate Herradura-native domain-separated hash/MAC integration.
   - Source: `HERRADURAKEX_AT_REST_PLAN.md`, `crypto.c`, `db.c`, `filehandling.c`.

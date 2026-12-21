@@ -120,6 +120,9 @@ curl -i $TLS_ARGS \
 ## Organizations, Storage, and Users
 
 Create an organization, storage resource, and user.
+The user-creation route requires the deprecated `*basicAuthPwdHash` field
+for compatibility. Pass the literal `undefined` shown below. CaumeDSE has no
+HTTP Basic authentication handler.
 
 ```sh
 curl -i $TLS_ARGS -X POST \

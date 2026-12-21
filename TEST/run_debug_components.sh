@@ -217,9 +217,9 @@ redact_stream() {
     fi
 
     sed -E \
-        -e 's/([?&])(\*?)(orgKey|newOrgKey|accessPath|accessUser|accessPassword|basicAuthPwdHash|oauthConsumerSecret|certificate|publicKey)=([^&"[:space:]]*)/\1\2\3=<redacted>/g' \
-        -e 's/(^|[[:space:]])(\*?)(orgKey|newOrgKey|accessPath|accessUser|accessPassword|basicAuthPwdHash|oauthConsumerSecret|certificate|publicKey)=([^"[:space:]]*)/\1\2\3=<redacted>/g' \
-        -e 's/(")(\*?)(orgKey|newOrgKey|accessPath|accessUser|accessPassword|basicAuthPwdHash|oauthConsumerSecret|certificate|publicKey)=([^"]*)(")/\1\2\3=<redacted>\5/g' \
+        -e 's/([?&])(\*?)(orgKey|newOrgKey|accessPath|accessUser|accessPassword|_?basicAuthPwdHash|oauthConsumerSecret|certificate|publicKey)=([^&"[:space:]]*)/\1\2\3=<redacted>/g' \
+        -e 's/(^|[[:space:]])(\*?)(orgKey|newOrgKey|accessPath|accessUser|accessPassword|_?basicAuthPwdHash|oauthConsumerSecret|certificate|publicKey)=([^"[:space:]]*)/\1\2\3=<redacted>/g' \
+        -e 's/(")(\*?)(orgKey|newOrgKey|accessPath|accessUser|accessPassword|_?basicAuthPwdHash|oauthConsumerSecret|certificate|publicKey)=([^"]*)(")/\1\2\3=<redacted>\5/g' \
         -e 's#([^"[:space:]]*/[^"[:space:]]+\.(key|pem|srl|req|cnf))#<redacted-cert-path>#g'
 }
 
@@ -1126,6 +1126,9 @@ PY
     if ! grep -Fq "accessPassword=<redacted>" "$query_log"; then
         leaked=1
     fi
+    if ! grep -Fq "_basicAuthPwdHash=<redacted>" "$query_log"; then
+        leaked=1
+    fi
     if ! grep -Fq "...<truncated>" "$query_log"; then
         leaked=1
     fi
@@ -1728,7 +1731,7 @@ run_live_web_flow() {
     live_api_check "$protocol" json_error_auth_missing_org_key 401 "$base_url/organizations/$org_name?userId=$user_id&orgId=$org_name&outputType=json" '"code":"authentication_required"' "${curl_tls_args[@]}"
     live_api_check "$protocol" json_error_auth_request_id 401 "$base_url/organizations/$org_name?userId=$user_id&orgId=$org_name&outputType=json" '"requestId":"cdse-' "${curl_tls_args[@]}"
     long_query_value="$(printf '%*s' 1500 '' | tr ' ' 'x')"
-    live_api_check "$protocol" transaction_log_redaction_probe 401 "$base_url/organizations/${org_name}_logProbe?orgId=$org_name&orgKey=$org_key&newOrgKey=$org_key&accessPassword=$org_key&longParam=$long_query_value" "" "${curl_tls_args[@]}" -H "Authorization: Bearer $org_key"
+    live_api_check "$protocol" transaction_log_redaction_probe 401 "$base_url/organizations/${org_name}_logProbe?orgId=$org_name&orgKey=$org_key&newOrgKey=$org_key&accessPassword=$org_key&_basicAuthPwdHash=$org_key&longParam=$long_query_value" "" "${curl_tls_args[@]}" -H "Authorization: Bearer $org_key"
     if [ "$protocol" = "https" ]; then
         live_api_check "$protocol" auth_missing_client_cert 401 "$base_url/organizations/$org_name?$auth" "" --cacert "$PREFIX/cdse/ca.pem"
         live_api_check "$protocol" auth_client_cert_user_mismatch 401 "$base_url/organizations/$org_name?userId=${user_id}_mismatch&orgId=$org_name&orgKey=$org_key" "" "${curl_tls_args[@]}"
@@ -1736,7 +1739,10 @@ run_live_web_flow() {
 
     live_api_check "$protocol" create_org 201 "$base_url/organizations/$org_name?$auth&*resourceInfo=live%20$protocol%20organization&*certificate=undefined&*publicKey=undefined&newOrgKey=$org_key" "" "${curl_tls_args[@]}" -X POST
     live_api_check "$protocol" create_storage 201 "$base_url/organizations/$org_name/storage/$storage_name?$auth&newOrgKey=$org_key&*resourceInfo=live%20$protocol%20storage&*location=localhost&*type=local&*accessPath=$storage_path&*accessUser=undefined&*accessPassword=undefined" "" "${curl_tls_args[@]}" -X POST
+    live_api_check "$protocol" create_user_missing_legacy_basic_field 409 "$base_url/organizations/$org_name/users/$role_user?$auth&newOrgKey=$org_key&*resourceInfo=live%20$protocol%20user&*certificate=undefined&*publicKey=undefined&*oauthConsumerKey=undefined&*oauthConsumerSecret=undefined" "" "${curl_tls_args[@]}" -X POST
     live_api_check "$protocol" create_user 201 "$base_url/organizations/$org_name/users/$role_user?$auth&newOrgKey=$org_key&*resourceInfo=live%20$protocol%20user&*certificate=undefined&*publicKey=undefined&*basicAuthPwdHash=undefined&*oauthConsumerKey=undefined&*oauthConsumerSecret=undefined" "" "${curl_tls_args[@]}" -X POST
+    live_api_check "$protocol" auth_basic_header_without_org_key 401 "$base_url/organizations/$org_name/users/$role_user?userId=$user_id&orgId=$org_name" "" "${curl_tls_args[@]}" --basic --user "$user_id:fixture-basic-password"
+    live_api_check "$protocol" user_legacy_basic_metadata_match 200 "$base_url/organizations/$org_name/users/$role_user?$auth&_basicAuthPwdHash=undefined" "$role_user" "${curl_tls_args[@]}"
     live_api_check "$protocol" document_types_get 200 "$base_url/organizations/$org_name/storage/$storage_name/documentTypes?$auth&newOrgKey=$org_key" "file.csv" "${curl_tls_args[@]}"
     live_api_check "$protocol" document_types_json_get 200 "$base_url/organizations/$org_name/storage/$storage_name/documentTypes?$auth&newOrgKey=$org_key&outputType=json" '"rows":[' "${curl_tls_args[@]}"
     live_api_check "$protocol" document_type_csv_head 200 "$base_url/organizations/$org_name/storage/$storage_name/documentTypes/file.csv?$auth&newOrgKey=$org_key" "" "${curl_tls_args[@]}" -I

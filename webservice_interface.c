@@ -525,6 +525,7 @@ static int cmeWebServiceLogIsSensitiveField(const char *name)
            (!strcasecmp(fieldName,"accessUser")) ||
            (!strcasecmp(fieldName,"accessPassword")) ||
            (!strcasecmp(fieldName,"basicAuthPwdHash")) ||
+           (!strcasecmp(fieldName,"_basicAuthPwdHash")) ||
            (!strcasecmp(fieldName,"oauthConsumerKey")) ||
            (!strcasecmp(fieldName,"oauthConsumerSecret")) ||
            (!strcasecmp(fieldName,"certificate")) ||
