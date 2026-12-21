@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: CaumeDSE REST API
-  version: 2.102.1
+  version: 2.102.2
   description: |
     Machine-readable reference for the stable CaumeDSE routes documented in
     README.md and exercised by the live API tests. Responses are
@@ -382,6 +382,7 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
         - $ref: "#/components/parameters/outputType"
       responses:
         "200":
@@ -393,6 +394,7 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
         - $ref: "#/components/parameters/resourceInfoUpdate"
         - $ref: "#/components/parameters/certificateUpdate"
         - $ref: "#/components/parameters/publicKeyUpdate"
@@ -409,6 +411,7 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
       responses:
         "200":
           $ref: "#/components/responses/CountResponse"
@@ -419,6 +422,7 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
       responses:
         "200":
           $ref: "#/components/responses/HeaderOnly"
@@ -440,6 +444,7 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
       responses:
         "200":
           $ref: "#/components/responses/TableResponse"
@@ -456,7 +461,7 @@ paths:
         - $ref: "#/components/parameters/resourceInfoUpdate"
         - $ref: "#/components/parameters/certificateUpdate"
         - $ref: "#/components/parameters/publicKeyUpdate"
-        - $ref: "#/components/parameters/basicAuthPwdHashUpdate"
+        - $ref: "#/components/parameters/basicAuthPwdHashCreate"
         - $ref: "#/components/parameters/oauthConsumerKeyUpdate"
         - $ref: "#/components/parameters/oauthConsumerSecretUpdate"
       responses:
@@ -471,7 +476,9 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
         - $ref: "#/components/parameters/resourceInfoUpdate"
+        - $ref: "#/components/parameters/basicAuthPwdHashUpdate"
       responses:
         "200":
           $ref: "#/components/responses/TableResponse"
@@ -482,6 +489,7 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
       responses:
         "200":
           $ref: "#/components/responses/CountResponse"
@@ -492,6 +500,7 @@ paths:
         - $ref: "#/components/parameters/userId"
         - $ref: "#/components/parameters/orgId"
         - $ref: "#/components/parameters/orgKey"
+        - $ref: "#/components/parameters/basicAuthPwdHashMatch"
       responses:
         "200":
           $ref: "#/components/responses/HeaderOnly"
@@ -1847,13 +1856,29 @@ components:
       schema:
         type: string
       description: Public key update value.
+    basicAuthPwdHashMatch:
+      name: "_basicAuthPwdHash"
+      in: query
+      deprecated: true
+      schema:
+        type: string
+      description: Exact-match filter for legacy user metadata. Avoid new uses.
+    basicAuthPwdHashCreate:
+      name: "*basicAuthPwdHash"
+      in: query
+      required: true
+      deprecated: true
+      schema:
+        type: string
+      example: "undefined"
+      description: Required legacy user metadata on creation. Pass the literal undefined.
     basicAuthPwdHashUpdate:
       name: "*basicAuthPwdHash"
       in: query
-      required: false
+      deprecated: true
       schema:
         type: string
-      description: Basic-auth password hash update value.
+      description: Legacy user metadata with no authentication role. Avoid new uses.
     oauthConsumerKeyUpdate:
       name: "*oauthConsumerKey"
       in: query
