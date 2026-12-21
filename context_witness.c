@@ -79,7 +79,7 @@ int cmeContextWitnessReadToken(const char *path, const char *registryDirectory,
     return(result);
 }
 
-static int cmeWitnessKeyId(const unsigned char key[32], unsigned char id[32])
+int cmeContextWitnessKeyId(const unsigned char key[32], unsigned char id[32])
 {
     static const unsigned char domain[]="CDSE-HKX-WITNESS-KEY-ID-v1";
     unsigned int written;
@@ -92,17 +92,17 @@ int cmeContextWitnessCheckKeyId(const char *path, const char *registryDirectory,
     unsigned char expected[32],actual[32];
 
     if (!key || cmeWitnessRetainedPath(path,registryDirectory,witnessDirectory) ||
-        cmeOfflineReadKey(path,expected) || cmeWitnessKeyId(key,actual)) return(1);
+        cmeOfflineReadKey(path,expected) || cmeContextWitnessKeyId(key,actual)) return(1);
     return(CRYPTO_memcmp(expected,actual,sizeof(expected)) ? 2 : 0);
 }
 
-int cmeContextWitnessReadCustody(const char *path, const char *registryDirectory,
+int cmeContextWitnessLoadCustody(const char *path, const char *registryDirectory,
     const char *witnessDirectory, const unsigned char deployment[16], const unsigned char organization[16],
-    const unsigned char key[32], cmeContextWitnessAnchor *token)
+    cmeContextWitnessAnchor *token, unsigned char keyId[32])
 {
     static const char *const fields[]={"deployment=","organization=","witness-token=","witness-key-id="};
     const char *values[sizeof(fields)/sizeof(*fields)];
-    unsigned char recordDeployment[16],recordOrganization[16],recordKeyId[32],actualKeyId[32];
+    unsigned char recordDeployment[16],recordOrganization[16],recordKeyId[32];
     cmeContextWitnessAnchor candidate;
     char *text=NULL,*cursor,*line;
     size_t i,length;
@@ -110,7 +110,7 @@ int cmeContextWitnessReadCustody(const char *path, const char *registryDirectory
 
     *token=(cmeContextWitnessAnchor){0};
     if (cmeWitnessRetainedPath(path,registryDirectory,witnessDirectory) ||
-        cmeOfflineReadPrivate(path,320,&text,NULL,cmeOfflineTextFile)) return(1);
+        cmeOfflineReadPrivate(path,cmeContextWitnessCustodyMaxBytes,&text,NULL,cmeOfflineTextFile)) return(1);
     cursor=text;
     if (strcmp(strsep(&cursor,"\n"),"CDSE-WITNESS-CUSTODY-v1")) goto done;
     for (i=0;i<sizeof(fields)/sizeof(*fields);i++)
@@ -124,17 +124,33 @@ int cmeContextWitnessReadCustody(const char *path, const char *registryDirectory
         cmeOfflineDecodeHex(values[0],recordDeployment,sizeof(recordDeployment)) ||
         cmeOfflineDecodeHex(values[1],recordOrganization,sizeof(recordOrganization)) ||
         cmeContextWitnessDecodeToken(values[2],&candidate) ||
-        cmeOfflineDecodeHex(values[3],recordKeyId,sizeof(recordKeyId)) ||
-        cmeWitnessKeyId(key,actualKeyId)) goto done;
+        cmeOfflineDecodeHex(values[3],recordKeyId,sizeof(recordKeyId))) goto done;
     result=2;
     if (memcmp(recordDeployment,deployment,sizeof(recordDeployment)) ||
-        memcmp(recordOrganization,organization,sizeof(recordOrganization)) ||
-        CRYPTO_memcmp(recordKeyId,actualKeyId,sizeof(recordKeyId))) goto done;
+        memcmp(recordOrganization,organization,sizeof(recordOrganization))) goto done;
     *token=candidate;
+    memcpy(keyId,recordKeyId,sizeof(recordKeyId));
     result=0;
 done:
     free(text);
     return(result);
+}
+
+int cmeContextWitnessReadCustody(const char *path, const char *registryDirectory,
+    const char *witnessDirectory, const unsigned char deployment[16], const unsigned char organization[16],
+    const unsigned char key[32], cmeContextWitnessAnchor *token)
+{
+    cmeContextWitnessAnchor candidate;
+    unsigned char expected[32],actual[32];
+    int result;
+
+    *token=(cmeContextWitnessAnchor){0};
+    result=cmeContextWitnessLoadCustody(path,registryDirectory,witnessDirectory,deployment,organization,&candidate,expected);
+    if (result) return(result);
+    if (cmeContextWitnessKeyId(key,actual)) return(1);
+    if (CRYPTO_memcmp(expected,actual,sizeof(expected))) return(2);
+    *token=candidate;
+    return(0);
 }
 
 static int cmeWitnessPair(cmeContextWitness *witness, const cmeContextAnchor *registry,
@@ -382,7 +398,8 @@ int cmeContextWitnessPreviewKeyRotation(cmeContextWitness *witness, const cmeCon
     if (!witness || !retained || !retained->revision || !newKey || !CRYPTO_memcmp(witness->key,newKey,32) ||
         cmeContextWitnessFetch(witness,&state)) return(1);
     if (retained->revision!=state.anchor.revision || CRYPTO_memcmp(retained->digest,state.anchor.digest,32)) return(2);
-    if (cmeWitnessKeyId(witness->key,candidate.currentKeyId) || cmeWitnessKeyId(newKey,candidate.newKeyId)) return(1);
+    if (cmeContextWitnessKeyId(witness->key,candidate.currentKeyId) ||
+        cmeContextWitnessKeyId(newKey,candidate.newKeyId)) return(1);
     memcpy(body,rotationDomain,offset);
     memcpy(body+offset,witness->deployment,16); offset+=16;
     memcpy(body+offset,witness->organization,16); offset+=16;

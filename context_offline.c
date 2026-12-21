@@ -98,7 +98,12 @@ int cmeOfflineOpenReadOnly(const char *path, size_t maximum, cmeOfflineArtifact 
 
 int cmeOfflineOpenPayload(const char *path, cmeOfflineArtifact *artifact)
 {
-    return(cmeOfflineRead(path,1,0,0,cmeOfflineMaxBytes,artifact));
+    return(cmeOfflineOpenBoundedPayload(path,cmeOfflineMaxBytes,artifact));
+}
+
+int cmeOfflineOpenBoundedPayload(const char *path, size_t maximum, cmeOfflineArtifact *artifact)
+{
+    return(cmeOfflineRead(path,1,0,0,maximum,artifact));
 }
 
 int cmeOfflineSync(cmeOfflineArtifact *active, cmeOfflineArtifact *staged)

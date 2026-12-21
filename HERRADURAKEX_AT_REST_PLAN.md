@@ -5971,20 +5971,43 @@ mismatch exits 2. Both outcomes produce no checkpoint output. HTTPS refusals
 return `503` without cell data. Both consumers recheck the record before
 reporting success.
 
-The existing advancement and rotation commands still use the separate pin
-files to verify approvals. Take the starting pins from current custody and
-use the exact approved command outputs to prepare the successor record. An
-ordinary advance changes the token and preserves the key ID. A key cutover
-changes the key ID and preserves the token. Keep readers stopped until the
-complete successor record is current in custody and the resulting configuration
-passes offline verification. If publication is interrupted, retrieve custody's
-current record and reconcile it with the exact approved predecessor and
-successor before enabling service.
-
 The custody backend must authenticate publishers, authorize records by scope,
 and change the current record only if it still equals the approved predecessor.
 Reading back the exact approved successor should allow a publication retry.
 Custody must recover independently of the authority databases. The local file
-is a delivery format and can itself be replayed if it is restored alongside old
-authority data. Backend integration and deployment verification are tracked in
-#159.
+can itself be replayed if it is restored alongside old authority data.
+Production backend integration and deployment verification are tracked in #159.
+
+## Publish an approved change to the scoped custody record (#159)
+
+Starting with 2.102.0, `context-checkpoint-retain`,
+`context-witness-key-preview`, `context-witness-key-stage`, and
+`context-witness-key-retain` accept `--retained-witness-custody-file FILE`.
+Use it in place of both standalone pin options in the phase-69 through
+phase-73 examples. Start with an existing file retrieved from independent
+custody, and keep readers and authority writers stopped through cutover.
+The custody publisher must own the private file and directory and have
+access to the authority keys. Coordinate every file writer through the
+same private parent directory lock.
+
+- For a checkpoint advance, supply `--previous-witness-token` and
+  `--approved-witness-token` as in phase 69. The witness must authenticate
+  the exact one-revision advance and the registry/catalog checkpoint.
+  Publication updates the token and preserves the current key ID.
+- For a key cutover, generate a fresh witness key, approve the exact preview,
+  and stage the witness as in phases 70 and 71. Run the retention command
+  with the original key and witness directory, the staged directory and key,
+  and the approved rotation digest. Publication updates the key ID and
+  preserves the current token. Use fresh keys for each cutover.
+
+The commands lock the file's parent, verify the existing scoped record
+against the approved predecessor or exact successor, and recheck it before
+publication. They synchronize a replacement file, atomically rename it into
+place, and synchronize the parent. Exit 2 means the record, authority, or
+approval conflicts. Exit 1 covers invalid or unavailable inputs, lock
+contention, and I/O errors. On interruption, repeat the same approved command.
+If the exact successor is already installed, the retry synchronizes the
+existing record and reports the same receipt. Resume service using the
+verified successor from independent custody. At a key cutover, also set
+the HTTPS reader's witness directory and key file to the approved staged
+pair and verify the configuration offline before restarting.

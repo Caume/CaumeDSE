@@ -26,7 +26,8 @@ PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fix
 
 
 def checkpoint_args(registry, witness, deployment, organization, registry_key, witness_key, retained, *,
-                    transition=None, new_witness_key=None, stage=None, witness_key_id_file=None, retain_key_id=False):
+                    transition=None, new_witness_key=None, stage=None, witness_key_id_file=None, retain_key_id=False,
+                    custody=None):
     command = 'context-checkpoint-retain' if transition else 'context-checkpoint-verify'
     if new_witness_key is not None:
         command = 'context-witness-key-preview'
@@ -36,8 +37,11 @@ def checkpoint_args(registry, witness, deployment, organization, registry_key, w
         command = 'context-witness-key-retain'
     args = [ADMIN, command, '--registry-directory', str(registry),
             '--witness-directory', str(witness), '--deployment', deployment, '--organization', organization,
-            '--registry-key-file', str(registry_key), '--witness-key-file', str(witness_key),
-            '--retained-witness-token-file', str(retained)]
+            '--registry-key-file', str(registry_key), '--witness-key-file', str(witness_key)]
+    if custody is not None:
+        args += ['--retained-witness-custody-file', str(custody)]
+    else:
+        args += ['--retained-witness-token-file', str(retained)]
     if transition:
         args += ['--previous-witness-token', transition[0], '--approved-witness-token', transition[1]]
     if new_witness_key is not None:
@@ -148,8 +152,7 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         token = self.retained.read_text().strip()
         body = witness_custody_record(self.anchor.deployment, self.anchor.organization, token, key_id)
         custody = self.private('witness.custody', body)
-        args = self.checkpoint_command()
-        args[-2:] = ['--retained-witness-custody-file', str(custody)]
+        args = self.checkpoint_command(custody=custody)
 
         def verify(expected=0, *, extra=()):
             result = subprocess.run([*args, *extra], capture_output=True, timeout=30)
@@ -194,11 +197,42 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         verify(2)
         current = witness_custody_record(self.anchor.deployment, self.anchor.organization,
                                          advanced.stdout.decode().strip(), key_id)
-        os.replace(self.private('new.custody', current), custody)
-        self.assertIn(b'witness-token=' + advanced.stdout, verify())
-        args[3], args[5] = str(old_registry), str(old_witness)
-        verify(2)
+        transition = (token, advanced.stdout.decode().strip())
+        self.verify(1, custody=custody, transition=transition, extra=('--retained-witness-token-file', str(self.retained)))
+        self.verify(2, custody=custody, transition=(token[:16] + '0' * 64, transition[1]))
+        self.verify(2, custody=custody, transition=(token, transition[1][:16] + '0' * 64))
+        fd = os.open(custody.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.verify(1, custody=custody, transition=transition)
+        finally:
+            os.close(fd)
+        self.assertEqual(custody.read_bytes(), body)
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as sink:
+                lost = subprocess.run(self.checkpoint_command(custody=custody, transition=transition),
+                                      stdout=sink, stderr=subprocess.PIPE, timeout=30)
+            self.assertEqual(lost.returncode, 1, lost.stderr)
+        else:
+            self.verify(custody=custody, transition=transition)
         self.assertEqual(custody.read_bytes(), current)
+        installed_inode = custody.stat().st_ino
+        published = self.verify(custody=custody, transition=transition)
+        self.assertIn(b'state=checkpoint-retained\n', published.stdout)
+        self.assertEqual(custody.stat().st_ino, installed_inode)
+        self.assertIn(b'witness-token=' + advanced.stdout, verify())
+        self.verify(2, custody=custody, registry=old_registry, witness=old_witness)
+        self.assertEqual(custody.read_bytes(), current)
+
+        changed = self.map_store([('column/record/value', 'data', 1, 'value')],
+                                 name='second-view', resource='column/record/value')
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        latest = self.command('witness-advance', self.current(), self.map_current(), transition[1], directory=self.witness)
+        self.assertEqual(latest.returncode, 0, latest.stderr)
+        self.verify(custody=custody, transition=(transition[1], latest.stdout.decode().strip()))
+        newest = custody.read_bytes()
+        self.verify(2, custody=custody, transition=transition)
+        self.assertEqual(custody.read_bytes(), newest)
 
     def test_checkpoint_rejects_invalid_files_scope_and_sidecars(self):
         wrong = self.private('wrong.key', (b'x' * 32).hex().encode())
