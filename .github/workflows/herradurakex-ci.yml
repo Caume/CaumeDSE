@@ -21,12 +21,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both provider profiles run the full component suite. Allow time
+          # for log upload and cleanup after verification.
           - profile: legacy-migration
-            timeout: 30
+            timeout: 45
             revision: 13e5fb0346ca5ec81202dee8bb3302633780ec35
             sha256: 0d0b97cf10402f20c1c467086d7e0a0f167105bc426c319ab814fb9646e64b4e
           - profile: current
-            timeout: 30
+            timeout: 45
           - profile: current-live
             timeout: 15
           - profile: upstream-incompatible
