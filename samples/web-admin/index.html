@@ -72,6 +72,11 @@
         </div>
       </form>
       <p class="status" id="checkpoint-status" role="status" aria-live="polite"></p>
+      <form id="storage-resume" hidden>
+        <p class="hint">Choose the original export, keys, and profiles in the whole-storage form before resuming.</p>
+        <label class="confirm"><input type="checkbox" id="storage-confirmed-resume" required> I approve resuming with those inputs and confirm that writers are stopped.</label>
+        <button>Resume storage checkpoint</button>
+      </form>
     </section>
     <section class="panel checkpoint" id="storage-panel" aria-labelledby="storage-title" hidden>
       <h2 id="storage-title">Whole-storage dry run</h2>

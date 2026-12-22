@@ -2,7 +2,8 @@
 
 The sample verifies offline exports with `reprotect-columnfile --dry-run`
 and `reprotect-storage --dry-run`. It can stage verified checkpoints
-with the corresponding `--commit` commands. See the
+with the corresponding `--commit` commands and resume interrupted
+whole-storage checkpoints with `reprotect-storage --resume`. See the
 [CLI inventory](CLI_INVENTORY.md) for the remaining workflows in TODO #156.
 
 ## Set up an offline workspace
@@ -89,8 +90,24 @@ The server allocates `storage-checkpoint-<id>/files/` under the workspace.
 The installed CLI stages the `before/` and `after/` trees, binding, and status
 there. For status lookup, choose **Whole storage** and enter the checkpoint ID.
 The sample checks the staged trees and binding against the receipt before
-reporting verification. If staging is interrupted, preserve the directory
-and inspect it on the host. Browser-based resume is still tracked in #156.
+reporting verification.
+
+## Resume an interrupted whole-storage checkpoint
+
+Keep the original export, key files, and checkpoint on the host. In the
+whole-storage form, select the same export, keys, and profiles used for
+staging. In **Checkpoint status**, choose **Whole storage**, enter the
+original ID, and check its status. For an incomplete checkpoint, explicitly
+confirm that writers are stopped and choose **Resume storage checkpoint**.
+
+The server uses the original host-allocated output path. Before invoking
+the CLI, it checks for a complete before snapshot matching the selected
+export, a binding, and safe staged paths. The CLI checks the binding
+against the supplied inputs. The sample refuses to resume checkpoints
+that already have a web verification receipt. After a successful resume,
+status lookup verifies the refreshed receipt. An interruption before the
+binding and before snapshot are available requires a fresh staging attempt
+under a new ID. Preserve the incomplete directory for inspection.
 
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the

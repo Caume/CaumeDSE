@@ -2,6 +2,7 @@
 """Whole-export migration contract; all keys and payloads are synthetic."""
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -146,7 +147,7 @@ class StorageTests(unittest.TestCase):
                 post(route, options | override, 400)
             post(route, options, 401, Authorization="Bearer invalid")
             post(route, options, 403, Origin="http://other-host.example")
-            post("/api/storage/resume", options, 404)
+            post("/api/storage/resume", options, 400)
             post(route, options | {"sourceKey": "target"}, 422)
 
             unsafe = self.source / "outside"
@@ -235,9 +236,55 @@ os.kill(os.getpid(), signal.SIGTERM)
         saved = parent / "files" / "before" / "ResourcesDB"
         self.assertEqual(saved.read_bytes(), (self.source / "ResourcesDB").read_bytes())
         self.assertFalse((parent / "verified").exists())
-        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, _):
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
             route = f"/api/storage/checkpoints/{checkpoint_id}"
             self.assertEqual(json.loads(request("GET", route, **authorization)[1])["checkpointState"], "incomplete")
+            post("/api/storage/resume", options | {"checkpointId": checkpoint_id, "confirmedResume": True}, 409)
+        self.assertEqual(self.hashes(), self.fingerprint)
+
+    def test_web_admin_resumes_bound_storage_checkpoint(self):
+        catalog, options = self.web_options()
+        checkpoint_id = "a" * 32
+        parent = self.root / f"storage-checkpoint-{checkpoint_id}"
+        parent.mkdir(mode=0o700)
+        output = parent / "files"
+        result = self.command("--commit", "--output-dir", str(output), target_profile="aes-256-cbc")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (output / "status").write_bytes(b"verified\nsource-")
+        (output / "after" / "ResourcesDB").unlink()
+        preserved = {path.name: path.read_bytes() for path in (output / "before").iterdir()}
+        path = f"/api/storage/checkpoints/{checkpoint_id}"
+        route = "/api/storage/resume"
+        approval = options | {"checkpointId": checkpoint_id, "confirmedResume": True}
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            self.assertEqual(json.loads(request("GET", path, **authorization)[1])["checkpointState"], "incomplete")
+            post(route, approval | {"confirmedResume": False}, 400)
+            post(route, approval | {"checkpointId": "../files"}, 400)
+            post(route, approval, 401, Authorization="Bearer invalid")
+            post(route, approval, 403, Origin="http://other-host.example")
+            post(route, approval | {"targetKey": "source"}, 422)
+            post(route, approval | {"targetProfile": "aes-256-gcm"}, 422)
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                post(route, approval, 409)
+            finally:
+                os.close(fd)
+            before = output / "before" / "rawpart"
+            before.write_bytes(b"wrong snapshot")
+            post(route, approval, 409)
+            before.write_bytes(preserved["rawpart"])
+            self.assertFalse((output / "after" / "ResourcesDB").exists())
+            result = post(route, approval)
+            self.assertEqual(result["checkpointState"], "verified")
+            self.assertEqual(result["checkpointId"], checkpoint_id)
+            self.assertEqual(result["payloadParts"], 2)
+            post(route, approval, 409)
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, _):
+            self.assertEqual(json.loads(request("GET", path, **authorization)[1])["checkpointState"], "verified")
+        self.assertEqual(self.command("--dry-run", root=output / "after", old=self.new,
+                                      source_profile="aes-256-cbc").returncode, 0)
+        self.assertEqual({path.name: path.read_bytes() for path in (output / "before").iterdir()}, preserved)
         self.assertEqual(self.hashes(), self.fingerprint)
 
     def test_dry_run_and_commit(self):

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Single-operator loopback sample for offline re-protection."""
 import argparse
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import fcntl
 from hashlib import sha256
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +14,7 @@ import re
 import secrets
 import stat
 import subprocess
+import tempfile
 from threading import Lock
 from time import monotonic
 
@@ -29,6 +32,7 @@ OPERATIONS = {
     "/api/columnfile/commit": ("columnfile", "--commit"),
     "/api/storage/dry-run": ("storage", "--dry-run"),
     "/api/storage/commit": ("storage", "--commit"),
+    "/api/storage/resume": ("storage", "--resume"),
 }
 CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
@@ -71,10 +75,10 @@ def private_directory(path):
     return info.st_dev, info.st_ino
 
 
-def private_file(path, limit):
+def private_file(path, limit, *, minimum=1):
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
-            or info.st_mode & 0o077 or not 0 < info.st_size <= limit):
+            or info.st_mode & 0o077 or not minimum <= info.st_size <= limit):
         raise ValueError("unsafe workspace file")
     return path
 
@@ -83,6 +87,17 @@ def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def lock_checkpoint(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The CLI keeps the lock even if the web server is interrupted.
+        yield fd
     finally:
         os.close(fd)
 
@@ -223,19 +238,44 @@ class Workspace:
         return {name: fingerprint(private_file(output / name, 2 * MAX_DATABASE))
                 for name in ("before.sqlite", "after.sqlite")}
 
+    def check_storage_resume(self, parent, inventory):
+        if os.path.lexists(parent / "verified"):
+            raise ValueError("A verification receipt already exists. Preserve the checkpoint.")
+        output = parent / "files"
+        private_directory(output)
+        private_file(output / "binding", 256)
+        before = output / "before"
+        if storage_inventory(before, MAX_EXPORT_BYTES) != inventory:
+            raise ValueError("The before snapshot differs from the selected export.")
+        after = output / "after"
+        private_directory(after)
+        names = {path.name for path in before.iterdir()}
+        for path in after.iterdir():
+            if path.name not in names:
+                raise ValueError("The checkpoint contains an unexpected staged file.")
+            private_file(path, MAX_EXPORT_BYTES, minimum=0)
+        status = output / "status"
+        if os.path.lexists(status):
+            # After checking the binding, the CLI replaces any interrupted status.
+            private_file(status, 128, minimum=0)
+
     def complete_checkpoint(self, parent, kind):
         checkpoint = self.check_checkpoint_files(parent, kind)
-        pending, marker = parent / ".verified", parent / "verified"
-        with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-            stream.write(json.dumps(checkpoint, sort_keys=True).encode("ascii") + b"\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(pending, marker)
+        marker = parent / "verified"
+        fd, pending = tempfile.mkstemp(prefix=".verified-", dir=parent)
         try:
-            sync_directory(parent)
-        except OSError:
-            marker.unlink(missing_ok=True)
-            raise
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(json.dumps(checkpoint, sort_keys=True).encode("ascii") + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(pending, marker)
+            try:
+                sync_directory(parent)
+            except OSError:
+                marker.unlink(missing_ok=True)
+                raise
+        finally:
+            Path(pending).unlink(missing_ok=True)
 
     def checkpoint_status(self, checkpoint_id, kind):
         if self.active_checkpoint == (kind, checkpoint_id):
@@ -349,15 +389,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(409, error="A re-protection operation is already in progress.")
             return
         try:
-            self.run_reprotect(workspace, request, *operation)
+            with ExitStack() as resources:
+                self.run_reprotect(workspace, request, *operation, resources)
         finally:
             workspace.active_checkpoint = None
             workspace.worker.release()
 
-    def run_reprotect(self, workspace, request, kind, mode):
+    def run_reprotect(self, workspace, request, kind, mode, resources):
         committing = mode == "--commit"
+        resuming = mode == "--resume"
         review = workspace.reviews.get(kind)
         parent = None
+        checkpoint_id = None
         if committing:
             if (not isinstance(request, dict) or request.keys() != {"checkpointId", "confirmedCommit"}
                     or request["confirmedCommit"] is not True):
@@ -367,7 +410,18 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="Run a fresh dry run before staging.")
                 return
             request = review.request
-        workspace.reviews.pop(kind, None)
+            checkpoint_id = review.id
+        if resuming:
+            if (not isinstance(request, dict)
+                    or request.keys() != STORAGE_FIELDS | {"checkpointId", "confirmedResume"}
+                    or request["confirmedResume"] is not True or not isinstance(request["checkpointId"], str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", request["checkpointId"])):
+                self.reply(400, error="Select the original inputs and explicitly confirm resume.")
+                return
+            checkpoint_id = request.pop("checkpointId")
+            request.pop("confirmedResume")
+        else:
+            workspace.reviews.pop(kind, None)
         try:
             argv, pins = workspace.fingerprints(request, mode, kind)
         except OSError:
@@ -381,20 +435,39 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="An export or key changed since the dry run. Start a new review.")
                 return
             try:
-                parent = workspace.checkpoint(review.id, kind)
+                parent = workspace.checkpoint(checkpoint_id, kind)
                 parent.mkdir(mode=0o700)
                 sync_directory(workspace.root)
             except (OSError, ValueError):
                 self.reply(502, error="Could not reserve the host checkpoint. Check its status before retrying.")
                 return
-            workspace.active_checkpoint = (kind, review.id)
+        pass_fds = ()
+        if checkpoint_id:
+            try:
+                if resuming:
+                    parent = workspace.checkpoint(checkpoint_id, kind)
+                    private_directory(parent)
+                if kind == "storage":
+                    pass_fds = (resources.enter_context(lock_checkpoint(parent)),)
+                if resuming:
+                    workspace.check_storage_resume(parent, pins[0])
+            except BlockingIOError:
+                self.reply(409, error="This checkpoint is already in use.")
+                return
+            except OSError:
+                self.reply(409, error="The checkpoint or its resume evidence is unavailable.")
+                return
+            except ValueError as exc:
+                self.reply(409, error=str(exc))
+                return
+            workspace.active_checkpoint = (kind, checkpoint_id)
             argv.extend(("--output-dir", str(parent / "files")))
 
-        status = {"checkpointId": review.id, "checkpointState": "incomplete"} if committing else {}
-        stdout = self.run_cli(workspace, argv, **status)
+        status = {"checkpointId": checkpoint_id, "checkpointState": "incomplete"} if checkpoint_id else {}
+        stdout = self.run_cli(workspace, argv, pass_fds, **status)
         if stdout is None:
             return
-        counts = self.verified_counts(stdout, request, kind, committing)
+        counts = self.verified_counts(stdout, request, kind, bool(checkpoint_id))
         if counts is None:
             self.reply(502, error="The CLI returned an unexpected result.", **status)
             return
@@ -406,7 +479,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(409, error="The export or key changed during the operation.", **status)
             return
 
-        if committing:
+        if checkpoint_id:
             try:
                 workspace.complete_checkpoint(parent, kind)
             except (OSError, ValueError):
@@ -436,11 +509,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         data, metadata, protected = map(int, match.groups()[1:])
         return dict(dataRows=data, metaRows=metadata, protectedValueRows=protected)
 
-    def run_cli(self, workspace, argv, **status):
+    def run_cli(self, workspace, argv, pass_fds, **status):
         try:
             result = subprocess.run(argv, cwd=workspace.root, env={"PATH": os.defpath, "LANG": "C"},
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    timeout=CLI_TIMEOUT, check=False)
+                                    timeout=CLI_TIMEOUT, check=False, pass_fds=pass_fds)
         except subprocess.TimeoutExpired:
             self.reply(504, error="The operation exceeded the time limit.", **status)
             return None

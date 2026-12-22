@@ -7,6 +7,7 @@ const commitForm = get("commit");
 const checkpointForm = get("checkpoint-form");
 const storageForm = get("storage-form");
 const storageCommitForm = get("storage-commit");
+const storageResumeForm = get("storage-resume");
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
 const counts = ["dataRows", "metaRows", "protectedValueRows"];
@@ -20,6 +21,7 @@ const storageControls = {
 let token = "";
 let approvedCheckpoint = "";
 let approvedStorageCheckpoint = "";
+let resumableCheckpoint = "";
 
 function report(message = "", error = false, region = "status") {
   const status = get(region);
@@ -63,12 +65,20 @@ function busy(value) {
   get("storage-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
   storageCommitForm.querySelector("button").disabled = value;
+  storageResumeForm.querySelector("button").disabled = value;
   checkpointForm.querySelector("button").disabled = value;
   lock.disabled = value;
 }
 
+function clearResume() {
+  resumableCheckpoint = "";
+  storageResumeForm.hidden = true;
+  storageResumeForm.reset();
+}
+
 async function checkCheckpoint(kind, id) {
   const status = get("checkpoint-status");
+  clearResume();
   status.textContent = "Checking checkpoint…";
   try {
     const { checkpointState } = await api(`/api/${kind}/checkpoints/${encodeURIComponent(id)}`);
@@ -79,12 +89,17 @@ async function checkCheckpoint(kind, id) {
       incomplete: "Checkpoint incomplete. Preserve the files and inspect them on the host before retrying.",
       verified: `Verified. On the host, find the staged files in ${prefix}-${id}/files/.`,
     }[checkpointState];
+    if (kind === "storage" && checkpointState === "incomplete" && !get("storage-panel").hidden) {
+      resumableCheckpoint = id;
+      storageResumeForm.hidden = false;
+    }
   } catch (error) {
     status.textContent = error.message;
   }
 }
 
 function showCheckpointId(kind, id) {
+  clearResume();
   get("checkpoint-kind").value = kind;
   get("checkpoint-id").value = id;
   get("checkpoint-status").textContent = "Save the checkpoint ID before staging. You can use it to check the result after reconnecting.";
@@ -139,6 +154,7 @@ lock.addEventListener("click", () => {
   report();
   runForm.reset();
   checkpointForm.reset();
+  clearResume();
   storageForm.reset();
   Object.values(storageControls).forEach((id) => get(id).replaceChildren());
   clearStorageResult();
@@ -219,8 +235,11 @@ checkpointForm.addEventListener("submit", async (event) => {
   }
 });
 
+checkpointForm.addEventListener("input", clearResume);
+
 storageForm.addEventListener("input", (event) => {
   if (event.target.id !== "storage-confirmed") get("storage-confirmed").checked = false;
+  get("storage-confirmed-resume").checked = false;
   clearStorageResult();
   report("", false, "storage-status");
 });
@@ -262,4 +281,28 @@ storageCommitForm.addEventListener("submit", async (event) => {
   const id = approvedStorageCheckpoint;
   approvedStorageCheckpoint = "";
   await stageCheckpoint("storage", id, storageCommitForm, "storage-status");
+});
+
+storageResumeForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!resumableCheckpoint || !get("storage-confirmed-resume").checked) return;
+  const id = resumableCheckpoint;
+  const request = Object.fromEntries(Object.entries(storageControls).map(([field, element]) => [field, get(element).value]));
+  if (Object.values(request).some((value) => !value)) {
+    report("Select the original export, keys, and profiles before resuming.", true, "checkpoint-status");
+    return;
+  }
+  busy(true);
+  clearResume();
+  report("Resuming storage checkpoint…", false, "checkpoint-status");
+  try {
+    await api("/api/storage/resume", { ...request, checkpointId: id, confirmedOffline: true, confirmedResume: true });
+    await checkCheckpoint("storage", id);
+  } catch (error) {
+    await checkCheckpoint("storage", id);
+    report(error.message, true, "checkpoint-status");
+  } finally {
+    busy(false);
+    get(resumableCheckpoint ? "storage-confirmed-resume" : "checkpoint-id").focus();
+  }
 });
