@@ -25,10 +25,13 @@ MAX_EXPORT_FILES = 256
 CLI_TIMEOUT = 45
 REVIEW_TIMEOUT = 300
 OPERATIONS = {
-    "/api/columnfile/dry-run": "--dry-run",
-    "/api/columnfile/commit": "--commit",
-    "/api/storage/dry-run": "storage-dry-run",
+    "/api/columnfile/dry-run": ("columnfile", "--dry-run"),
+    "/api/columnfile/commit": ("columnfile", "--commit"),
+    "/api/storage/dry-run": ("storage", "--dry-run"),
+    "/api/storage/commit": ("storage", "--commit"),
 }
+CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
+CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -42,14 +45,14 @@ SUMMARY = re.compile(
 )
 STORAGE_PROFILES = (*PROFILES, "herradura-hske-nla1-aead-256", "herradura-hske-duplex-256")
 STORAGE_SUMMARY = re.compile(
-    rb"dry-run verified: internalDBs=3 payloadParts=([0-9]{1,3}); source unchanged; "
+    rb"(dry-run|staged storage) verified: internalDBs=3 payloadParts=([0-9]{1,3}); source unchanged; "
     rb"runtime default=([a-z0-9-]+)\nSource profiles: "
     + b" ".join(profile.encode("ascii") + rb"=([0-9]{1,20})" for profile in STORAGE_PROFILES)
     + rb"\n"
 )
 INTERNAL_DATABASES = {"ResourcesDB", "RolesDB", "LogsDB"}
-CHECKPOINT_ID = re.compile(r"[0-9a-f]{32}")
 CLI_STATUS = b"verified\nsource-unchanged\noffline-staging-only\n"
+STORAGE_STATUS = b"verified\nsource-unchanged\nwhole-export-verified\n"
 
 
 @dataclass
@@ -85,7 +88,27 @@ def sync_directory(path):
 
 
 def fingerprint(path):
-    return sha256(path.read_bytes()).hexdigest()
+    digest = sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def storage_inventory(directory, limit):
+    private_directory(directory)
+    files = {}
+    total = 0
+    for path in directory.iterdir():
+        if len(files) >= MAX_EXPORT_FILES or path.name.endswith(("-wal", "-shm", "-journal")):
+            raise ValueError("use a flat export with at most 256 files and no SQLite sidecars")
+        total += private_file(path, MAX_EXPORT_BYTES).stat().st_size
+        if total > limit:
+            raise ValueError("storage files exceed the workspace size limit")
+        files[path.name] = fingerprint(path)
+    if not INTERNAL_DATABASES <= files.keys():
+        raise ValueError("the export must contain ResourcesDB, RolesDB, and LogsDB")
+    return sha256(json.dumps(files, sort_keys=True).encode("ascii")).hexdigest()
 
 
 class Workspace:
@@ -119,7 +142,7 @@ class Workspace:
         if not (databases or exports) or databases & exports or keys & (databases | exports):
             raise ValueError("configure at least one export with distinct database, storage and key entries")
         self.worker = Lock()
-        self.review = None
+        self.reviews = {}
         self.active_checkpoint = None
 
     def check_root(self):
@@ -152,11 +175,13 @@ class Workspace:
             "--target-key-file", str(target), "--target-profile", request["profile"],
         ], (database, source, target)
 
-    def fingerprints(self, request, mode):
+    def fingerprints(self, request, mode, kind):
+        if kind == "storage":
+            return self.storage_arguments(request, mode)
         argv, paths = self.arguments(request, mode)
         return argv, tuple(fingerprint(path) for path in paths)
 
-    def storage_arguments(self, request):
+    def storage_arguments(self, request, mode):
         if (not isinstance(request, dict) or request.keys() != STORAGE_FIELDS
                 or request["confirmedOffline"] is not True
                 or any(not isinstance(request[field], str) for field in STORAGE_FIELDS - {"confirmedOffline"})):
@@ -168,44 +193,38 @@ class Workspace:
             raise ValueError("choose only the listed exports, keys, and profiles")
         self.check_root()
         export = self.root / exports[request["storageExport"]]
-        private_directory(export)
         source = private_file(self.root / keys[request["sourceKey"]], 256)
         target = private_file(self.root / keys[request["targetKey"]], 256)
-
-        names = set()
-        total = 0
-        for path in export.iterdir():
-            if len(names) >= MAX_EXPORT_FILES or path.name.endswith(("-wal", "-shm", "-journal")):
-                raise ValueError("use a flat export with at most 256 files and no SQLite sidecars")
-            total += private_file(path, MAX_EXPORT_BYTES).stat().st_size
-            if total > MAX_EXPORT_BYTES:
-                raise ValueError("the storage export exceeds 64 MiB")
-            names.add(path.name)
-        if not INTERNAL_DATABASES <= names:
-            raise ValueError("the export must contain ResourcesDB, RolesDB, and LogsDB")
-
+        inventory = storage_inventory(export, MAX_EXPORT_BYTES)
         return [
-            str(self.admin), "reprotect-storage", "--dry-run", "--storage-root", str(export),
+            str(self.admin), "reprotect-storage", mode, "--storage-root", str(export),
             "--confirmed-scope", str(export), "--source-key-file", str(source),
             "--target-key-file", str(target), "--source-profile", request["sourceProfile"],
             "--target-profile", request["targetProfile"],
-        ]
+        ], (inventory, fingerprint(source), fingerprint(target))
 
-    def checkpoint(self, checkpoint_id):
+    def checkpoint(self, checkpoint_id, kind):
         self.check_root()
-        return self.root / f"checkpoint-{checkpoint_id}"
+        return self.root / f"{CHECKPOINT_PREFIX[kind]}-{checkpoint_id}"
 
-    def check_checkpoint_files(self, parent):
+    def check_checkpoint_files(self, parent, kind):
         private_directory(parent)
         output = parent / "files"
         private_directory(output)
-        if private_file(output / "status", 128).read_bytes() != CLI_STATUS:
+        expected = STORAGE_STATUS if kind == "storage" else CLI_STATUS
+        if private_file(output / "status", 128).read_bytes() != expected:
             raise ValueError("CLI checkpoint was not verified")
+        if kind == "storage":
+            return {
+                "before": storage_inventory(output / "before", MAX_EXPORT_BYTES),
+                "after": storage_inventory(output / "after", 2 * MAX_EXPORT_BYTES),
+                "binding": fingerprint(private_file(output / "binding", 256)),
+            }
         return {name: fingerprint(private_file(output / name, 2 * MAX_DATABASE))
                 for name in ("before.sqlite", "after.sqlite")}
 
-    def complete_checkpoint(self, parent):
-        checkpoint = self.check_checkpoint_files(parent)
+    def complete_checkpoint(self, parent, kind):
+        checkpoint = self.check_checkpoint_files(parent, kind)
         pending, marker = parent / ".verified", parent / "verified"
         with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(json.dumps(checkpoint, sort_keys=True).encode("ascii") + b"\n")
@@ -218,16 +237,16 @@ class Workspace:
             marker.unlink(missing_ok=True)
             raise
 
-    def checkpoint_status(self, checkpoint_id):
-        if self.active_checkpoint == checkpoint_id:
+    def checkpoint_status(self, checkpoint_id, kind):
+        if self.active_checkpoint == (kind, checkpoint_id):
             return "running"
-        parent = self.checkpoint(checkpoint_id)
+        parent = self.checkpoint(checkpoint_id, kind)
         if not os.path.lexists(parent):
             return "not-started"
         try:
             private_directory(parent)
-            receipt = json.loads(private_file(parent / "verified", 256).read_bytes())
-            if receipt == self.check_checkpoint_files(parent):
+            receipt = json.loads(private_file(parent / "verified", 320).read_bytes())
+            if receipt == self.check_checkpoint_files(parent, kind):
                 return "verified"
         except (OSError, ValueError):
             pass
@@ -285,14 +304,15 @@ class AdminHandler(BaseHTTPRequestHandler):
                 storage = {"storageExports": sorted(catalog["storageExports"])} if "storageExports" in catalog else {}
                 self.reply(200, databases=sorted(catalog.get("databases", {})), keys=sorted(catalog["keys"]),
                            profiles=PROFILES, **storage)
-        elif self.path.startswith("/api/columnfile/checkpoints/"):
+        elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
             if self.authorize():
-                checkpoint_id = self.path.rsplit("/", 1)[-1]
-                if self.path != f"/api/columnfile/checkpoints/{checkpoint_id}" or not CHECKPOINT_ID.fullmatch(checkpoint_id):
+                match = CHECKPOINT_ROUTES.fullmatch(self.path)
+                if not match:
                     self.reply(400, error="Enter a valid checkpoint ID.")
                     return
+                kind, checkpoint_id = match.groups()
                 try:
-                    state = self.server.workspace.checkpoint_status(checkpoint_id)
+                    state = self.server.workspace.checkpoint_status(checkpoint_id, kind)
                 except (OSError, ValueError):
                     self.reply(503, error="The workspace is unavailable.")
                     return
@@ -303,8 +323,8 @@ class AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.verify_host():
             return
-        mode = OPERATIONS.get(self.path)
-        if not mode:
+        operation = OPERATIONS.get(self.path)
+        if not operation:
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -329,17 +349,14 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(409, error="A re-protection operation is already in progress.")
             return
         try:
-            if mode == "storage-dry-run":
-                self.run_storage_dry_run(workspace, request)
-            else:
-                self.run_columnfile(workspace, request, mode)
+            self.run_reprotect(workspace, request, *operation)
         finally:
             workspace.active_checkpoint = None
             workspace.worker.release()
 
-    def run_columnfile(self, workspace, request, mode):
+    def run_reprotect(self, workspace, request, kind, mode):
         committing = mode == "--commit"
-        review = workspace.review
+        review = workspace.reviews.get(kind)
         parent = None
         if committing:
             if (not isinstance(request, dict) or request.keys() != {"checkpointId", "confirmedCommit"}
@@ -350,9 +367,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="Run a fresh dry run before staging.")
                 return
             request = review.request
-        workspace.review = None
+        workspace.reviews.pop(kind, None)
         try:
-            argv, pins = workspace.fingerprints(request, mode)
+            argv, pins = workspace.fingerprints(request, mode, kind)
         except OSError:
             self.reply(400, error="A selected workspace file is unavailable or unsafe.")
             return
@@ -364,26 +381,25 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="An export or key changed since the dry run. Start a new review.")
                 return
             try:
-                parent = workspace.checkpoint(review.id)
+                parent = workspace.checkpoint(review.id, kind)
                 parent.mkdir(mode=0o700)
                 sync_directory(workspace.root)
             except (OSError, ValueError):
                 self.reply(502, error="Could not reserve the host checkpoint. Check its status before retrying.")
                 return
-            workspace.active_checkpoint = review.id
+            workspace.active_checkpoint = (kind, review.id)
             argv.extend(("--output-dir", str(parent / "files")))
 
         status = {"checkpointId": review.id, "checkpointState": "incomplete"} if committing else {}
         stdout = self.run_cli(workspace, argv, **status)
         if stdout is None:
             return
-        match = SUMMARY.fullmatch(stdout)
-        expected = b"staged commit" if committing else b"dry-run"
-        if not match or match[1] != expected:
+        counts = self.verified_counts(stdout, request, kind, committing)
+        if counts is None:
             self.reply(502, error="The CLI returned an unexpected result.", **status)
             return
         try:
-            _, current_pins = workspace.fingerprints(request, mode)
+            _, current_pins = workspace.fingerprints(request, mode, kind)
             if current_pins != pins:
                 raise ValueError("changed inputs")
         except (OSError, ValueError):
@@ -392,7 +408,7 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         if committing:
             try:
-                workspace.complete_checkpoint(parent)
+                workspace.complete_checkpoint(parent, kind)
             except (OSError, ValueError):
                 self.reply(502, error="Could not verify the host checkpoint. Preserve the staged files.", **status)
                 return
@@ -400,30 +416,25 @@ class AdminHandler(BaseHTTPRequestHandler):
             workspace.active_checkpoint = None
         else:
             checkpoint_id = secrets.token_hex(16)
-            workspace.review = Review(checkpoint_id, request, pins, monotonic() + REVIEW_TIMEOUT)
+            workspace.reviews[kind] = Review(checkpoint_id, request, pins, monotonic() + REVIEW_TIMEOUT)
             status["checkpointId"] = checkpoint_id
-        data, metadata, protected = (int(value) for value in match.groups()[1:])
-        self.reply(200, exitCode=0, dataRows=data, metaRows=metadata, protectedValueRows=protected, **status)
+        self.reply(200, exitCode=0, **counts, **status)
 
-    def run_storage_dry_run(self, workspace, request):
-        try:
-            argv = workspace.storage_arguments(request)
-        except OSError:
-            self.reply(400, error="A selected workspace file is unavailable or unsafe.")
-            return
-        except ValueError as exc:
-            self.reply(400, error=str(exc))
-            return
-        stdout = self.run_cli(workspace, argv)
-        if stdout is None:
-            return
-        match = STORAGE_SUMMARY.fullmatch(stdout)
-        if not match or match[2] != request["targetProfile"].encode("ascii"):
-            self.reply(502, error="The CLI returned an unexpected storage result.")
-            return
-        self.reply(200, exitCode=0, internalDatabases=3, payloadParts=int(match[1]),
-                   targetProfile=request["targetProfile"],
-                   sourceProfiles=dict(zip(STORAGE_PROFILES, map(int, match.groups()[2:]))))
+    @staticmethod
+    def verified_counts(stdout, request, kind, committing):
+        if kind == "storage":
+            match = STORAGE_SUMMARY.fullmatch(stdout)
+            expected = b"staged storage" if committing else b"dry-run"
+            if not match or match[1] != expected or match[3] != request["targetProfile"].encode("ascii"):
+                return None
+            return dict(internalDatabases=3, payloadParts=int(match[2]), targetProfile=request["targetProfile"],
+                        sourceProfiles=dict(zip(STORAGE_PROFILES, map(int, match.groups()[3:]))))
+        match = SUMMARY.fullmatch(stdout)
+        expected = b"staged commit" if committing else b"dry-run"
+        if not match or match[1] != expected:
+            return None
+        data, metadata, protected = map(int, match.groups()[1:])
+        return dict(dataRows=data, metaRows=metadata, protectedValueRows=protected)
 
     def run_cli(self, workspace, argv, **status):
         try:

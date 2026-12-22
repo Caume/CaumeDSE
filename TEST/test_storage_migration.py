@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -111,13 +112,17 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.hashes(), self.fingerprint)
         return result
 
-    def test_web_admin_matches_storage_dry_run(self):
+    def web_options(self):
         for path in self.source.iterdir():
             path.chmod(0o600)
         catalog = {"storageExports": {"bundle": self.source.name},
                    "keys": {"source": self.old.name, "target": self.new.name}}
         options = {"storageExport": "bundle", "sourceKey": "source", "targetKey": "target",
                    "sourceProfile": "aes-256-gcm", "targetProfile": "aes-256-cbc", "confirmedOffline": True}
+        return catalog, options
+
+    def test_web_admin_matches_storage_dry_run(self):
+        catalog, options = self.web_options()
         cli = self.command('--dry-run', target_profile=options["targetProfile"])
         self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
         route = "/api/storage/dry-run"
@@ -141,7 +146,7 @@ class StorageTests(unittest.TestCase):
                 post(route, options | override, 400)
             post(route, options, 401, Authorization="Bearer invalid")
             post(route, options, 403, Origin="http://other-host.example")
-            post("/api/storage/commit", options, 404)
+            post("/api/storage/resume", options, 404)
             post(route, options | {"sourceKey": "target"}, 422)
 
             unsafe = self.source / "outside"
@@ -153,8 +158,86 @@ class StorageTests(unittest.TestCase):
             extra.chmod(0o600)
             post(route, options, 422)
             extra.unlink()
-            self.assertEqual(post(route, options), result)
+            retry = post(route, options)
+            self.assertNotEqual(retry.pop("checkpointId"), result.pop("checkpointId"))
+            self.assertEqual(retry, result)
             self.assertEqual(set(self.root.iterdir()), before)
+        self.assertEqual(self.hashes(), self.fingerprint)
+
+    def test_web_admin_stages_reviewed_storage(self):
+        catalog, options = self.web_options()
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            route = "/api/storage/commit"
+            first = post("/api/storage/dry-run", options)["checkpointId"]
+            approval = {"checkpointId": first, "confirmedCommit": True}
+            post(route, approval | {"confirmedCommit": False}, 400)
+            post(route, approval | {"outputDirectory": "anywhere"}, 400)
+            post(route, approval, 401, Authorization="Bearer invalid")
+            post(route, approval, 403, Origin="http://other-host.example")
+            post("/api/columnfile/commit", approval, 409)
+            part = self.source / "rawpart"
+            original = part.read_bytes()
+            part.write_bytes(original + b"changed")
+            post(route, approval, 409)
+            part.write_bytes(original)
+            self.assertFalse((self.root / f"storage-checkpoint-{first}").exists())
+
+            second = post("/api/storage/dry-run", options)["checkpointId"]
+            approval["checkpointId"] = second
+            result = post(route, approval)
+            self.assertEqual(result["checkpointState"], "verified")
+            self.assertEqual(result["payloadParts"], 2)
+            post(route, approval, 409)
+            status_path = f"/api/storage/checkpoints/{second}"
+            self.assertEqual(request("GET", status_path)[0], 401)
+        parent = self.root / f"storage-checkpoint-{second}"
+        output = parent / "files"
+        for directory in (parent, output, output / "before", output / "after"):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((output / "status").read_text(), "verified\nsource-unchanged\nwhole-export-verified\n")
+        self.assertEqual({path.name: path.read_bytes() for path in (output / "before").iterdir()},
+                         {path.name: path.read_bytes() for path in self.source.iterdir()})
+        self.assertEqual(self.command("--dry-run", root=output / "after", old=self.new,
+                                      source_profile="aes-256-cbc").returncode, 0)
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, _):
+            self.assertEqual(json.loads(request("GET", status_path, **authorization)[1])["checkpointState"], "verified")
+            (output / "after" / "rawpart").write_bytes(b"changed checkpoint")
+            self.assertEqual(json.loads(request("GET", status_path, **authorization)[1])["checkpointState"], "incomplete")
+        self.assertEqual(self.hashes(), self.fingerprint)
+
+    def test_web_admin_preserves_interrupted_storage_checkpoint(self):
+        catalog, options = self.web_options()
+        interrupted = self.root / "interrupted-cli"
+        interrupted.write_text(f"""#!{sys.executable}
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+
+args = sys.argv[1:]
+if '--commit' not in args:
+    os.execv({ADMIN!r}, [{ADMIN!r}, *args])
+output = Path(args[args.index('--output-dir') + 1])
+output.mkdir(mode=0o700)
+before = output / 'before'
+before.mkdir(mode=0o700)
+shutil.copyfile(Path(args[args.index('--storage-root') + 1]) / 'ResourcesDB', before / 'ResourcesDB')
+os.kill(os.getpid(), signal.SIGTERM)
+""")
+        interrupted.chmod(0o700)
+        with serve_web_admin(self, self.root, interrupted, catalog) as (_, _, post):
+            checkpoint_id = post("/api/storage/dry-run", options)["checkpointId"]
+            approval = {"checkpointId": checkpoint_id, "confirmedCommit": True}
+            self.assertEqual(post("/api/storage/commit", approval, 422)["checkpointState"], "incomplete")
+            post("/api/storage/commit", approval, 409)
+        parent = self.root / f"storage-checkpoint-{checkpoint_id}"
+        saved = parent / "files" / "before" / "ResourcesDB"
+        self.assertEqual(saved.read_bytes(), (self.source / "ResourcesDB").read_bytes())
+        self.assertFalse((parent / "verified").exists())
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, _):
+            route = f"/api/storage/checkpoints/{checkpoint_id}"
+            self.assertEqual(json.loads(request("GET", route, **authorization)[1])["checkpointState"], "incomplete")
         self.assertEqual(self.hashes(), self.fingerprint)
 
     def test_dry_run_and_commit(self):

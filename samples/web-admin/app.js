@@ -6,6 +6,7 @@ const unlockForm = get("unlock");
 const commitForm = get("commit");
 const checkpointForm = get("checkpoint-form");
 const storageForm = get("storage-form");
+const storageCommitForm = get("storage-commit");
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
 const counts = ["dataRows", "metaRows", "protectedValueRows"];
@@ -18,6 +19,7 @@ const storageControls = {
 };
 let token = "";
 let approvedCheckpoint = "";
+let approvedStorageCheckpoint = "";
 
 function report(message = "", error = false, region = "status") {
   const status = get(region);
@@ -60,24 +62,40 @@ function busy(value) {
   get("run-fields").disabled = value;
   get("storage-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
+  storageCommitForm.querySelector("button").disabled = value;
   checkpointForm.querySelector("button").disabled = value;
   lock.disabled = value;
 }
 
-async function checkCheckpoint(id) {
+async function checkCheckpoint(kind, id) {
   const status = get("checkpoint-status");
   status.textContent = "Checking checkpoint…";
   try {
-    const { checkpointState } = await api(`/api/columnfile/checkpoints/${encodeURIComponent(id)}`);
+    const { checkpointState } = await api(`/api/${kind}/checkpoints/${encodeURIComponent(id)}`);
+    const prefix = kind === "storage" ? "storage-checkpoint" : "checkpoint";
     status.textContent = {
       "not-started": "No checkpoint has been created for this ID.",
       running: "Checkpoint staging is in progress.",
       incomplete: "Checkpoint incomplete. Preserve the files and inspect them on the host before retrying.",
-      verified: `Verified. On the host, find the staged files in checkpoint-${id}/files/.`,
+      verified: `Verified. On the host, find the staged files in ${prefix}-${id}/files/.`,
     }[checkpointState];
   } catch (error) {
     status.textContent = error.message;
   }
+}
+
+function showCheckpointId(kind, id) {
+  get("checkpoint-kind").value = kind;
+  get("checkpoint-id").value = id;
+  get("checkpoint-status").textContent = "Save the checkpoint ID before staging. You can use it to check the result after reconnecting.";
+}
+
+function clearStorageResult() {
+  approvedStorageCheckpoint = "";
+  get("storage-result").hidden = true;
+  storageCommitForm.hidden = true;
+  storageCommitForm.reset();
+  get("storage-profiles").replaceChildren();
 }
 
 unlockForm.addEventListener("submit", async (event) => {
@@ -123,8 +141,7 @@ lock.addEventListener("click", () => {
   checkpointForm.reset();
   storageForm.reset();
   Object.values(storageControls).forEach((id) => get(id).replaceChildren());
-  get("storage-result").hidden = true;
-  get("storage-profiles").replaceChildren();
+  clearStorageResult();
   report("", false, "storage-status");
   get("storage-panel").hidden = true;
   get("checkpoint-status").textContent = "";
@@ -153,8 +170,7 @@ runForm.addEventListener("submit", async (event) => {
     const result = await api("/api/columnfile/dry-run", request);
     counts.forEach((id) => { get(id).textContent = result[id]; });
     approvedCheckpoint = result.checkpointId;
-    get("checkpoint-id").value = approvedCheckpoint;
-    get("checkpoint-status").textContent = "Save the checkpoint ID before staging. You can use it to check the result after reconnecting.";
+    showCheckpointId("columnfile", approvedCheckpoint);
     commitForm.hidden = false;
     get("result").hidden = false;
     report("Dry run verified. Source unchanged.");
@@ -167,33 +183,37 @@ runForm.addEventListener("submit", async (event) => {
   }
 });
 
-commitForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (!approvedCheckpoint) return;
-  const checkpointId = approvedCheckpoint;
-  approvedCheckpoint = "";
+async function stageCheckpoint(kind, checkpointId, form, region) {
   busy(true);
-  commitForm.hidden = true;
-  commitForm.reset();
-  report("Staging checkpoint…");
+  form.hidden = true;
+  form.reset();
+  report("Staging checkpoint…", false, region);
   try {
-    await api("/api/columnfile/commit", { checkpointId, confirmedCommit: true });
-    report("Checkpoint staged and verified. Source unchanged.");
+    await api(`/api/${kind}/commit`, { checkpointId, confirmedCommit: true });
+    report("Checkpoint staged and verified. Source unchanged.", false, region);
   } catch (error) {
-    report(error.message, true);
+    report(error.message, true, region);
   } finally {
-    get("checkpoint-id").value = checkpointId;
-    await checkCheckpoint(checkpointId);
+    showCheckpointId(kind, checkpointId);
+    await checkCheckpoint(kind, checkpointId);
     busy(false);
     get("checkpoint-id").focus();
   }
+}
+
+commitForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!approvedCheckpoint || !get("confirmed-commit").checked) return;
+  const id = approvedCheckpoint;
+  approvedCheckpoint = "";
+  await stageCheckpoint("columnfile", id, commitForm, "status");
 });
 
 checkpointForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   busy(true);
   try {
-    await checkCheckpoint(get("checkpoint-id").value);
+    await checkCheckpoint(get("checkpoint-kind").value, get("checkpoint-id").value);
   } finally {
     busy(false);
   }
@@ -201,7 +221,7 @@ checkpointForm.addEventListener("submit", async (event) => {
 
 storageForm.addEventListener("input", (event) => {
   if (event.target.id !== "storage-confirmed") get("storage-confirmed").checked = false;
-  get("storage-result").hidden = true;
+  clearStorageResult();
   report("", false, "storage-status");
 });
 
@@ -210,7 +230,7 @@ storageForm.addEventListener("submit", async (event) => {
   const request = Object.fromEntries(Object.entries(storageControls).map(([field, id]) => [field, get(id).value]));
   request.confirmedOffline = get("storage-confirmed").checked;
   busy(true);
-  get("storage-result").hidden = true;
+  clearStorageResult();
   report("Verifying storage export…", false, "storage-status");
   try {
     const result = await api("/api/storage/dry-run", request);
@@ -222,6 +242,9 @@ storageForm.addEventListener("submit", async (event) => {
       return item;
     });
     get("storage-profiles").replaceChildren(...profiles);
+    approvedStorageCheckpoint = result.checkpointId;
+    showCheckpointId("storage", approvedStorageCheckpoint);
+    storageCommitForm.hidden = false;
     get("storage-result").hidden = false;
     report("Storage dry run verified. Source unchanged.", false, "storage-status");
   } catch (error) {
@@ -229,6 +252,14 @@ storageForm.addEventListener("submit", async (event) => {
   } finally {
     get("storage-confirmed").checked = false;
     busy(false);
-    get("storage-confirmed").focus();
+    get(approvedStorageCheckpoint ? "storage-confirmed-commit" : "storage-confirmed").focus();
   }
+});
+
+storageCommitForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!approvedStorageCheckpoint || !get("storage-confirmed-commit").checked) return;
+  const id = approvedStorageCheckpoint;
+  approvedStorageCheckpoint = "";
+  await stageCheckpoint("storage", id, storageCommitForm, "storage-status");
 });

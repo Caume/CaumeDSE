@@ -16,7 +16,7 @@
   </header>
   <main class="shell">
     <h1>Offline re-protection</h1>
-    <p class="intro">Verify a complete storage export or stage a protected copy of a ColumnFile. The source stays unchanged.</p>
+    <p class="intro">Verify an offline export and stage a protected checkpoint. The source stays unchanged.</p>
     <section class="panel" aria-labelledby="unlock-title" id="unlock-panel">
       <h2 id="unlock-title">Unlock workspace</h2>
       <form id="unlock" autocomplete="off">
@@ -60,6 +60,11 @@
     <section class="panel checkpoint" id="checkpoint-panel" aria-labelledby="checkpoint-title" hidden>
       <h2 id="checkpoint-title">Checkpoint status</h2>
       <form id="checkpoint-form">
+        <label for="checkpoint-kind">Checkpoint type</label>
+        <select id="checkpoint-kind">
+          <option value="columnfile">ColumnFile</option>
+          <option value="storage">Whole storage</option>
+        </select>
         <label for="checkpoint-id">Checkpoint ID</label>
         <div class="unlock-fields">
           <input id="checkpoint-id" type="text" required pattern="[0-9a-f]{32}" maxlength="32" spellcheck="false" autocomplete="off">
@@ -91,6 +96,10 @@
         </dl>
         <h3>Source profile counts</h3>
         <ul id="storage-profiles"></ul>
+        <form id="storage-commit" hidden>
+          <label class="confirm"><input type="checkbox" id="storage-confirmed-commit" required> I approve staging this verified storage export and confirm that writers are still stopped.</label>
+          <button>Stage storage checkpoint</button>
+        </form>
       </div>
     </section>
   </main>
