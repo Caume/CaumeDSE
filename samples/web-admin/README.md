@@ -1,17 +1,16 @@
 # CaumeDSE web admin sample
 
-The sample runs `reprotect-columnfile --dry-run` and stages a verified
-checkpoint with `reprotect-columnfile --commit`. Both operations use a
-private exported ColumnFile, a source key, a target key, and a target AES
-profile. It displays the verified row counts. See the [CLI inventory](CLI_INVENTORY.md)
-for the remaining workflows tracked in TODO #156.
+The sample verifies offline exports with `reprotect-columnfile --dry-run`
+and `reprotect-storage --dry-run`. It can stage a verified ColumnFile
+checkpoint with `reprotect-columnfile --commit`. See the
+[CLI inventory](CLI_INVENTORY.md) for the remaining workflows in TODO #156.
 
 ## Set up an offline workspace
 
 Use one trusted local operator account on Linux, Python 3.10 or newer, and a
 current CaumeDSE installation. Stop writers and use a standalone SQLite
-export in rollback-journal mode. The sample accepts exports up to 16 MiB and
-runs one operation at a time, with a 45-second limit per invocation.
+export in rollback-journal mode. The sample accepts ColumnFiles up to
+16 MiB and runs one operation at a time, with a 45-second limit per invocation.
 
 Create a private workspace in a directory controlled by your account. Keep
 the workspace and its ancestors under trusted local administration and leave
@@ -64,6 +63,26 @@ over loopback on `127.0.0.1`. Use it directly on that host.
    failure on the host, and start a new review for a new staging attempt.
    A repeated submission of an approved ID cannot overwrite its files.
 
+## Verify a whole-storage export
+
+Prepare a complete, offline flat export as described in the
+[re-protection runbook](../../README.md#explicit-key-rotation-and-re-protect-workflow).
+Place it in a private directory directly under the workspace. Include
+`ResourcesDB`, `RolesDB`, `LogsDB`, and every registered payload. Use an
+owned `0700` directory with private, single-link regular files and no
+SQLite sidecars. The sample accepts up to 256 files and 64 MiB total.
+The installed CLI must support SQLite serialization.
+
+Add a `storageExports` object alongside `keys` and any `databases` in
+`catalog.json`, for example `"storageExports": {"offline-storage": "export"}`
+for a workspace subdirectory named `export`. Restart the server to read
+the new catalog. A workspace can contain just whole-storage exports and keys.
+
+In **Whole-storage dry run**, select the storage alias, both keys, and the
+source and target AES profiles. Confirm that writers are stopped and run
+verification. The result shows the number of internal databases and payload
+parts, plus the CLI's source profile counts. This view only performs dry runs.
+
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
 host-resolved path as the confirmed scope. Every API operation requires the
@@ -80,4 +99,5 @@ suite after building the CLI and fixture.
 ```sh
 make caumedse-admin reprotect-fixture
 python3 TEST/test_reprotect_cli.py --admin ./caumedse-admin --fixture ./reprotect-fixture
+python3 TEST/test_storage_migration.py --admin ./caumedse-admin --fixture ./reprotect-fixture
 ```

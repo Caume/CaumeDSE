@@ -5,14 +5,22 @@ const runForm = get("dry-run");
 const unlockForm = get("unlock");
 const commitForm = get("commit");
 const checkpointForm = get("checkpoint-form");
+const storageForm = get("storage-form");
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
 const counts = ["dataRows", "metaRows", "protectedValueRows"];
+const storageControls = {
+  storageExport: "storageExport",
+  sourceKey: "storageSourceKey",
+  targetKey: "storageTargetKey",
+  sourceProfile: "storageSourceProfile",
+  targetProfile: "storageTargetProfile",
+};
 let token = "";
 let approvedCheckpoint = "";
 
-function report(message = "", error = false) {
-  const status = get("status");
+function report(message = "", error = false, region = "status") {
+  const status = get(region);
   status.textContent = message;
   status.dataset.error = String(error);
 }
@@ -50,6 +58,7 @@ function clearResult() {
 
 function busy(value) {
   get("run-fields").disabled = value;
+  get("storage-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
   checkpointForm.querySelector("button").disabled = value;
   lock.disabled = value;
@@ -85,10 +94,17 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("targetKey", catalog.keys, "Select the intended key");
     populate("profile", catalog.profiles, "Select a profile");
     get("unlock-panel").hidden = true;
-    get("config-panel").hidden = false;
+    get("config-panel").hidden = catalog.databases.length === 0;
     get("checkpoint-panel").hidden = false;
+    const exports = catalog.storageExports ?? [];
+    populate("storageExport", exports, "Select a storage export");
+    populate("storageSourceKey", catalog.keys, "Select the current key");
+    populate("storageTargetKey", catalog.keys, "Select the intended key");
+    populate("storageSourceProfile", catalog.profiles, "Select the current profile");
+    populate("storageTargetProfile", catalog.profiles, "Select the intended profile");
+    get("storage-panel").hidden = exports.length === 0;
     lock.hidden = false;
-    get("database").focus();
+    get(catalog.databases.length ? "database" : "storageExport").focus();
     report();
   } catch (error) {
     token = "";
@@ -105,6 +121,12 @@ lock.addEventListener("click", () => {
   report();
   runForm.reset();
   checkpointForm.reset();
+  storageForm.reset();
+  Object.values(storageControls).forEach((id) => get(id).replaceChildren());
+  get("storage-result").hidden = true;
+  get("storage-profiles").replaceChildren();
+  report("", false, "storage-status");
+  get("storage-panel").hidden = true;
   get("checkpoint-status").textContent = "";
   get("checkpoint-panel").hidden = true;
   selectors.forEach((id) => get(id).replaceChildren());
@@ -174,5 +196,39 @@ checkpointForm.addEventListener("submit", async (event) => {
     await checkCheckpoint(get("checkpoint-id").value);
   } finally {
     busy(false);
+  }
+});
+
+storageForm.addEventListener("input", (event) => {
+  if (event.target.id !== "storage-confirmed") get("storage-confirmed").checked = false;
+  get("storage-result").hidden = true;
+  report("", false, "storage-status");
+});
+
+storageForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const request = Object.fromEntries(Object.entries(storageControls).map(([field, id]) => [field, get(id).value]));
+  request.confirmedOffline = get("storage-confirmed").checked;
+  busy(true);
+  get("storage-result").hidden = true;
+  report("Verifying storage export…", false, "storage-status");
+  try {
+    const result = await api("/api/storage/dry-run", request);
+    get("storage-databases").textContent = result.internalDatabases;
+    get("storage-parts").textContent = result.payloadParts;
+    const profiles = Object.entries(result.sourceProfiles).map(([name, count]) => {
+      const item = document.createElement("li");
+      item.textContent = `${name} — ${count}`;
+      return item;
+    });
+    get("storage-profiles").replaceChildren(...profiles);
+    get("storage-result").hidden = false;
+    report("Storage dry run verified. Source unchanged.", false, "storage-status");
+  } catch (error) {
+    report(error.message, true, "storage-status");
+  } finally {
+    get("storage-confirmed").checked = false;
+    busy(false);
+    get("storage-confirmed").focus();
   }
 });

@@ -3,18 +3,17 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
-from http.client import HTTPConnection
 import importlib.util
 import json
 import os
 from pathlib import Path
-import secrets
-import select
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from web_admin_client import serve_web_admin
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--admin', required=True)
@@ -73,61 +72,18 @@ class CommandTests(unittest.TestCase):
 
     @contextmanager
     def web_admin(self, admin=ADMIN):
-        token = secrets.token_urlsafe(32)
-        files = {"operator.token": token + "\n", "catalog.json": json.dumps({
-            "databases": {"export": self.db.name},
-            "keys": {"source": self.source.name, "target": self.target.name},
-        })}
+        catalog = {"databases": {"export": self.db.name},
+                   "keys": {"source": self.source.name, "target": self.target.name}}
         self.db.chmod(0o600)
-        for name, contents in files.items():
-            path = self.root / name
-            path.write_text(contents)
-            path.chmod(0o600)
-        script = Path(__file__).resolve().parents[1] / 'samples/web-admin/server.py'
-        with subprocess.Popen([sys.executable, str(script), '--workspace', str(self.root),
-                               '--admin', admin, '--port', '0'],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
-            try:
-                self.assertTrue(select.select([server.stdout], [], [], 5)[0], 'web sample did not start')
-                origin = server.stdout.readline().strip()
-                self.assertRegex(origin, r'^http://127\.0\.0\.1:[0-9]+$')
-                port = int(origin.rsplit(':', 1)[1])
-                authorization = {'Authorization': f'Bearer {token}'}
-                route = '/api/columnfile/dry-run'
-                body = {'database': 'export', 'sourceKey': 'source', 'targetKey': 'target',
-                        'profile': 'aes-256-gcm', 'confirmedOffline': True}
+        with serve_web_admin(self, self.root, admin, catalog) as (request, authorization, post):
+            route = '/api/columnfile/dry-run'
+            body = {'database': 'export', 'sourceKey': 'source', 'targetKey': 'target',
+                    'profile': 'aes-256-gcm', 'confirmedOffline': True}
 
-                def request(method, path, payload=None, **headers):
-                    conn = HTTPConnection('127.0.0.1', port, timeout=60)
-                    try:
-                        conn.request(method, path, payload, headers)
-                        response = conn.getresponse()
-                        data = response.read()
-                        self.assertEqual(response.getheader('Cache-Control'), 'no-store')
-                        self.assertEqual(response.getheader('Referrer-Policy'), 'same-origin')
-                        for value in (token, str(self.root), 'fixture-source-key', 'fixture-target-key', 'fixture-alpha'):
-                            self.assertNotIn(value.encode(), data)
-                        return response.status, data
-                    finally:
-                        conn.close()
+            def dry_run(expected=200, override=None, **headers):
+                return post(route, body | (override or {}), expected, **headers)
 
-                def post(path, payload, expected=200, **headers):
-                    context = {'Origin': origin, 'Content-Type': 'application/json'} | authorization | headers
-                    status, data = request('POST', path, json.dumps(payload), **context)
-                    self.assertEqual(status, expected, data)
-                    return json.loads(data)
-
-                def dry_run(expected=200, override=None, **headers):
-                    return post(route, body | (override or {}), expected, **headers)
-
-                yield request, dry_run, authorization, post
-            finally:
-                server.terminate()
-                try:
-                    server.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.communicate()
+            yield request, dry_run, authorization, post
 
     def test_web_admin_matches_cli_dry_run(self):
         cli = self.command('--dry-run')
