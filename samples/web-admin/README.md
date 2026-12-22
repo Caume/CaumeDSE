@@ -1,8 +1,8 @@
 # CaumeDSE web admin sample
 
 The sample verifies offline exports with `reprotect-columnfile --dry-run`
-and `reprotect-storage --dry-run`. It can stage a verified ColumnFile
-checkpoint with `reprotect-columnfile --commit`. See the
+and `reprotect-storage --dry-run`. It can stage verified checkpoints
+with the corresponding `--commit` commands. See the
 [CLI inventory](CLI_INVENTORY.md) for the remaining workflows in TODO #156.
 
 ## Set up an offline workspace
@@ -43,7 +43,7 @@ verification. Use **Lock workspace** to clear the UI’s token and results.
 Stop the server when finished. The sample serves a single local operator
 over loopback on `127.0.0.1`. Use it directly on that host.
 
-## Stage and check a checkpoint
+## Stage and check a ColumnFile checkpoint
 
 1. Run verification and review the inputs and returned row counts. Save
    the checkpoint ID shown in the status form. The review expires five
@@ -63,7 +63,7 @@ over loopback on `127.0.0.1`. Use it directly on that host.
    failure on the host, and start a new review for a new staging attempt.
    A repeated submission of an approved ID cannot overwrite its files.
 
-## Verify a whole-storage export
+## Verify and stage a whole-storage export
 
 Prepare a complete, offline flat export as described in the
 [re-protection runbook](../../README.md#explicit-key-rotation-and-re-protect-workflow).
@@ -81,7 +81,16 @@ the new catalog. A workspace can contain just whole-storage exports and keys.
 In **Whole-storage dry run**, select the storage alias, both keys, and the
 source and target AES profiles. Confirm that writers are stopped and run
 verification. The result shows the number of internal databases and payload
-parts, plus the CLI's source profile counts. This view only performs dry runs.
+parts, plus the CLI's source profile counts. Save the checkpoint ID and
+confirm staging while writers remain stopped. The review expires after
+five minutes, and staging requires the same export inventory and key bytes.
+
+The server allocates `storage-checkpoint-<id>/files/` under the workspace.
+The installed CLI stages the `before/` and `after/` trees, binding, and status
+there. For status lookup, choose **Whole storage** and enter the checkpoint ID.
+The sample checks the staged trees and binding against the receipt before
+reporting verification. If staging is interrupted, preserve the directory
+and inspect it on the host. Browser-based resume is still tracked in #156.
 
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
