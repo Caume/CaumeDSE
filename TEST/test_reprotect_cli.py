@@ -72,7 +72,7 @@ class CommandTests(unittest.TestCase):
         self.assert_clean(result)
 
     @contextmanager
-    def web_admin(self):
+    def web_admin(self, admin=ADMIN):
         token = secrets.token_urlsafe(32)
         files = {"operator.token": token + "\n", "catalog.json": json.dumps({
             "databases": {"export": self.db.name},
@@ -85,7 +85,7 @@ class CommandTests(unittest.TestCase):
             path.chmod(0o600)
         script = Path(__file__).resolve().parents[1] / 'samples/web-admin/server.py'
         with subprocess.Popen([sys.executable, str(script), '--workspace', str(self.root),
-                               '--admin', ADMIN, '--port', '0'],
+                               '--admin', admin, '--port', '0'],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
             try:
                 self.assertTrue(select.select([server.stdout], [], [], 5)[0], 'web sample did not start')
@@ -111,13 +111,16 @@ class CommandTests(unittest.TestCase):
                     finally:
                         conn.close()
 
-                def dry_run(expected=200, override=None, **headers):
+                def post(path, payload, expected=200, **headers):
                     context = {'Origin': origin, 'Content-Type': 'application/json'} | authorization | headers
-                    status, data = request('POST', route, json.dumps(body | (override or {})), **context)
+                    status, data = request('POST', path, json.dumps(payload), **context)
                     self.assertEqual(status, expected, data)
                     return json.loads(data)
 
-                yield request, dry_run, authorization
+                def dry_run(expected=200, override=None, **headers):
+                    return post(route, body | (override or {}), expected, **headers)
+
+                yield request, dry_run, authorization, post
             finally:
                 server.terminate()
                 try:
@@ -129,7 +132,7 @@ class CommandTests(unittest.TestCase):
     def test_web_admin_matches_cli_dry_run(self):
         cli = self.command('--dry-run')
         self.assertEqual(cli.returncode, 0)
-        with self.web_admin() as (request, dry_run, authorization):
+        with self.web_admin() as (request, dry_run, authorization, _):
             self.assertEqual(request('GET', '/')[0], 200)
             self.assertIn(b'/api/columnfile/dry-run', request('GET', '/app.js')[1])
             self.assertEqual(request('GET', '/style.css')[0], 200)
@@ -146,7 +149,7 @@ class CommandTests(unittest.TestCase):
             self.assertEqual({path.name: path.read_bytes() for path in self.root.iterdir()}, before)
 
     def test_web_admin_refuses_unauthorized_or_unsafe_requests(self):
-        with self.web_admin() as (request, dry_run, _):
+        with self.web_admin() as (request, dry_run, _, _):
             self.assertEqual(request('GET', '/api/catalog')[0], 401)
             dry_run(401, Authorization='Bearer invalid')
             dry_run(403, Origin='http://other-host.example')
@@ -167,6 +170,78 @@ class CommandTests(unittest.TestCase):
             dry_run(400)
             sidecar.unlink()
             self.assertEqual(dry_run()['exitCode'], 0)
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), self.original)
+
+    def checkpoint_status(self, request, authorization, checkpoint_id):
+        status, data = request('GET', f'/api/columnfile/checkpoints/{checkpoint_id}', **authorization)
+        self.assertEqual(status, 200, data)
+        return json.loads(data)['checkpointState']
+
+    def test_web_admin_stages_only_reviewed_inputs(self):
+        route = '/api/columnfile/commit'
+        with self.web_admin() as (request, dry_run, authorization, post):
+            first = dry_run()['checkpointId']
+            self.assertEqual(self.checkpoint_status(request, authorization, first), 'not-started')
+            commit = {'checkpointId': first, 'confirmedCommit': True}
+            post(route, commit | {'confirmedCommit': False}, 400)
+            post(route, commit | {'outputDirectory': 'elsewhere'}, 400)
+            post(route, commit, 401, Authorization='Bearer invalid')
+            post(route, commit, 403, Origin='http://other-host.example')
+            original_key = self.target.read_bytes()
+            self.target.write_bytes(b'changed-fixture-target')
+            post(route, commit, 409)
+            self.assertEqual(self.checkpoint_status(request, authorization, first), 'not-started')
+            self.target.write_bytes(original_key)
+
+            second = dry_run()['checkpointId']
+            commit['checkpointId'] = second
+            staged = post(route, commit)
+            self.assertEqual(staged['checkpointState'], 'verified')
+            self.assertEqual(staged['dataRows'], 2)
+            post(route, commit, 409)
+            self.assertEqual(self.checkpoint_status(request, authorization, second), 'verified')
+            self.assertEqual(request('GET', f'/api/columnfile/checkpoints/{second}')[0], 401)
+        output = self.root / f'checkpoint-{second}' / 'files'
+        self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+        for name in ('before.sqlite', 'after.sqlite', 'status'):
+            self.assertEqual((output / name).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.command('--dry-run', db=output / 'before.sqlite').returncode, 0)
+        self.assertEqual(self.command('--dry-run', db=output / 'after.sqlite', source=self.target).returncode, 0)
+        with self.web_admin() as (request, _, authorization, _):
+            self.assertEqual(self.checkpoint_status(request, authorization, second), 'verified')
+            after = output / 'after.sqlite'
+            after.write_bytes(after.read_bytes() + b'changed')
+            self.assertEqual(self.checkpoint_status(request, authorization, second), 'incomplete')
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), self.original)
+
+    def test_web_admin_preserves_interrupted_checkpoint(self):
+        interrupted = self.root / 'interrupted-cli'
+        interrupted.write_text(f"""#!{sys.executable}
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+
+args = sys.argv[1:]
+if '--commit' not in args:
+    os.execv({ADMIN!r}, [{ADMIN!r}, *args])
+output = Path(args[args.index('--output-dir') + 1])
+output.mkdir(mode=0o700)
+shutil.copyfile(args[args.index('--database') + 1], output / 'before.sqlite')
+os.kill(os.getpid(), signal.SIGTERM)
+""")
+        interrupted.chmod(0o700)
+        with self.web_admin(interrupted) as (request, dry_run, authorization, post):
+            checkpoint_id = dry_run()['checkpointId']
+            result = post('/api/columnfile/commit', {'checkpointId': checkpoint_id, 'confirmedCommit': True}, 422)
+            self.assertEqual(result['checkpointState'], 'incomplete')
+            self.assertEqual(self.checkpoint_status(request, authorization, checkpoint_id), 'incomplete')
+        parent = self.root / f'checkpoint-{checkpoint_id}'
+        self.assertEqual((parent / 'files' / 'before.sqlite').read_bytes(), self.db.read_bytes())
+        self.assertFalse((parent / 'verified').exists())
+        with self.web_admin() as (request, _, authorization, _):
+            self.assertEqual(self.checkpoint_status(request, authorization, checkpoint_id), 'incomplete')
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), self.original)
 
     def test_commit_and_persisted_readback(self):

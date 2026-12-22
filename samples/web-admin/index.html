@@ -15,8 +15,8 @@
     </div>
   </header>
   <main class="shell">
-    <h1>ColumnFile dry run</h1>
-    <p class="intro">Verify that an offline export can be re-protected with the selected keys and profile. The dry run leaves the source unchanged.</p>
+    <h1>ColumnFile re-protection</h1>
+    <p class="intro">Verify an offline export, then stage a protected copy using the reviewed keys and profile. Both operations leave the source unchanged.</p>
     <section class="panel" aria-labelledby="unlock-title" id="unlock-panel">
       <h2 id="unlock-title">Unlock workspace</h2>
       <form id="unlock" autocomplete="off">
@@ -52,6 +52,21 @@
         <div><dt>Metadata rows</dt><dd id="metaRows"></dd></div>
         <div><dt>Protected value rows</dt><dd id="protectedValueRows"></dd></div>
       </dl>
+      <form id="commit" hidden>
+        <label class="confirm"><input type="checkbox" id="confirmed-commit" required> I approve staging these verified inputs and confirm that writers are still stopped.</label>
+        <button>Stage checkpoint</button>
+      </form>
+    </section>
+    <section class="panel checkpoint" id="checkpoint-panel" aria-labelledby="checkpoint-title" hidden>
+      <h2 id="checkpoint-title">Checkpoint status</h2>
+      <form id="checkpoint-form">
+        <label for="checkpoint-id">Checkpoint ID</label>
+        <div class="unlock-fields">
+          <input id="checkpoint-id" type="text" required pattern="[0-9a-f]{32}" maxlength="32" spellcheck="false" autocomplete="off">
+          <button>Check status</button>
+        </div>
+      </form>
+      <p class="status" id="checkpoint-status" role="status" aria-live="polite"></p>
     </section>
   </main>
 </body>

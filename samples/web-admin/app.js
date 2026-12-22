@@ -3,10 +3,13 @@
 const get = (id) => document.getElementById(id);
 const runForm = get("dry-run");
 const unlockForm = get("unlock");
+const commitForm = get("commit");
+const checkpointForm = get("checkpoint-form");
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
 const counts = ["dataRows", "metaRows", "protectedValueRows"];
 let token = "";
+let approvedCheckpoint = "";
 
 function report(message = "", error = false) {
   const status = get("status");
@@ -38,8 +41,34 @@ function populate(id, values, prompt) {
 }
 
 function clearResult() {
+  approvedCheckpoint = "";
   get("result").hidden = true;
+  commitForm.hidden = true;
+  commitForm.reset();
   counts.forEach((id) => { get(id).textContent = ""; });
+}
+
+function busy(value) {
+  get("run-fields").disabled = value;
+  commitForm.querySelector("button").disabled = value;
+  checkpointForm.querySelector("button").disabled = value;
+  lock.disabled = value;
+}
+
+async function checkCheckpoint(id) {
+  const status = get("checkpoint-status");
+  status.textContent = "Checking checkpoint…";
+  try {
+    const { checkpointState } = await api(`/api/columnfile/checkpoints/${encodeURIComponent(id)}`);
+    status.textContent = {
+      "not-started": "No checkpoint has been created for this ID.",
+      running: "Checkpoint staging is in progress.",
+      incomplete: "Checkpoint incomplete. Preserve the files and inspect them on the host before retrying.",
+      verified: `Verified. On the host, find the staged files in checkpoint-${id}/files/.`,
+    }[checkpointState];
+  } catch (error) {
+    status.textContent = error.message;
+  }
 }
 
 unlockForm.addEventListener("submit", async (event) => {
@@ -57,6 +86,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("profile", catalog.profiles, "Select a profile");
     get("unlock-panel").hidden = true;
     get("config-panel").hidden = false;
+    get("checkpoint-panel").hidden = false;
     lock.hidden = false;
     get("database").focus();
     report();
@@ -74,6 +104,9 @@ lock.addEventListener("click", () => {
   clearResult();
   report();
   runForm.reset();
+  checkpointForm.reset();
+  get("checkpoint-status").textContent = "";
+  get("checkpoint-panel").hidden = true;
   selectors.forEach((id) => get(id).replaceChildren());
   get("config-panel").hidden = true;
   get("unlock-panel").hidden = false;
@@ -91,21 +124,55 @@ runForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const request = Object.fromEntries(selectors.map((id) => [id, get(id).value]));
   request.confirmedOffline = get("confirmed").checked;
-  get("run-fields").disabled = true;
-  lock.disabled = true;
+  busy(true);
   clearResult();
   report("Running verification…");
   try {
     const result = await api("/api/columnfile/dry-run", request);
     counts.forEach((id) => { get(id).textContent = result[id]; });
+    approvedCheckpoint = result.checkpointId;
+    get("checkpoint-id").value = approvedCheckpoint;
+    get("checkpoint-status").textContent = "Save the checkpoint ID before staging. You can use it to check the result after reconnecting.";
+    commitForm.hidden = false;
     get("result").hidden = false;
     report("Dry run verified. Source unchanged.");
   } catch (error) {
     report(error.message, true);
   } finally {
     get("confirmed").checked = false;
-    get("run-fields").disabled = false;
-    lock.disabled = false;
-    get("confirmed").focus();
+    busy(false);
+    get(approvedCheckpoint ? "confirmed-commit" : "confirmed").focus();
+  }
+});
+
+commitForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!approvedCheckpoint) return;
+  const checkpointId = approvedCheckpoint;
+  approvedCheckpoint = "";
+  busy(true);
+  commitForm.hidden = true;
+  commitForm.reset();
+  report("Staging checkpoint…");
+  try {
+    await api("/api/columnfile/commit", { checkpointId, confirmedCommit: true });
+    report("Checkpoint staged and verified. Source unchanged.");
+  } catch (error) {
+    report(error.message, true);
+  } finally {
+    get("checkpoint-id").value = checkpointId;
+    await checkCheckpoint(checkpointId);
+    busy(false);
+    get("checkpoint-id").focus();
+  }
+});
+
+checkpointForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  busy(true);
+  try {
+    await checkCheckpoint(get("checkpoint-id").value);
+  } finally {
+    busy(false);
   }
 });

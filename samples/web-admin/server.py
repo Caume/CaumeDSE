@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Single-operator loopback sample for offline ColumnFile verification."""
 import argparse
+from dataclasses import dataclass
+from hashlib import sha256
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 from threading import Lock
+from time import monotonic
 
 
 HERE = Path(__file__).resolve().parent
@@ -17,6 +21,11 @@ PROFILES = ("aes-256-gcm", "aes-256-cbc")
 MAX_REQUEST = 4096
 MAX_DATABASE = 16 * 1024 * 1024
 CLI_TIMEOUT = 45
+REVIEW_TIMEOUT = 300
+OPERATIONS = {
+    "/api/columnfile/dry-run": "--dry-run",
+    "/api/columnfile/commit": "--commit",
+}
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -24,27 +33,61 @@ ASSETS = {
 }
 FIELDS = {"database", "sourceKey", "targetKey", "profile", "confirmedOffline"}
 SUMMARY = re.compile(
-    rb"dry-run verified: dataRows=([0-9]{1,10}) metaRows=([0-9]{1,10}) "
+    rb"(dry-run|staged commit) verified: dataRows=([0-9]{1,10}) metaRows=([0-9]{1,10}) "
     rb"protectedValueRows=([0-9]{1,10}); source unchanged\n"
 )
+CHECKPOINT_ID = re.compile(r"[0-9a-f]{32}")
+CLI_STATUS = b"verified\nsource-unchanged\noffline-staging-only\n"
+
+
+@dataclass
+class Review:
+    id: str
+    request: dict
+    fingerprints: tuple
+    expires: float
+
+
+def private_directory(path):
+    info = path.lstat()
+    if (path != path.resolve() or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError("expected a canonical, owner-only directory (0700)")
+    return info.st_dev, info.st_ino
+
+
+def private_file(path, limit):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077 or not 0 < info.st_size <= limit):
+        raise ValueError("unsafe workspace file")
+    return path
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fingerprint(path):
+    return sha256(path.read_bytes()).hexdigest()
 
 
 class Workspace:
     def __init__(self, root, admin):
         self.root = Path(root).absolute()
-        info = self.root.lstat()
-        if (self.root != self.root.resolve() or not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700):
-            raise ValueError("workspace must be a canonical, owner-only directory (0700)")
-        self.identity = (info.st_dev, info.st_ino)
+        self.identity = private_directory(self.root)
         self.admin = Path(admin).resolve(strict=True)
         if not self.admin.is_file() or not os.access(self.admin, os.X_OK):
             raise ValueError("provide the installed caumedse-admin executable")
-        token = self.private_file("operator.token", 128).read_bytes().removesuffix(b"\n")
+        token = private_file(self.root / "operator.token", 128).read_bytes().removesuffix(b"\n")
         if not re.fullmatch(rb"[A-Za-z0-9_-]{43}", token):
             raise ValueError("operator.token must contain a 32-byte URL-safe token")
         self.authorization = b"Bearer " + token
-        self.catalog = json.loads(self.private_file("catalog.json", 65536).read_bytes())
+        self.catalog = json.loads(private_file(self.root / "catalog.json", 65536).read_bytes())
         if not isinstance(self.catalog, dict) or self.catalog.keys() != {"databases", "keys"}:
             raise ValueError("catalog must define databases and keys")
         for entries in self.catalog.values():
@@ -60,16 +103,14 @@ class Workspace:
         if set(self.catalog["databases"].values()) & set(self.catalog["keys"].values()):
             raise ValueError("database and key entries must reference distinct files")
         self.worker = Lock()
+        self.review = None
+        self.active_checkpoint = None
 
-    def private_file(self, name, limit):
-        path = self.root / name
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077 or not 0 < info.st_size <= limit):
-            raise ValueError("unsafe workspace file")
-        return path
+    def check_root(self):
+        if private_directory(self.root) != self.identity:
+            raise ValueError("workspace directory changed")
 
-    def arguments(self, request):
+    def arguments(self, request, mode):
         if (not isinstance(request, dict) or request.keys() != FIELDS
                 or request["confirmedOffline"] is not True
                 or any(not isinstance(request[field], str) for field in FIELDS - {"confirmedOffline"})):
@@ -78,14 +119,10 @@ class Workspace:
         if (request["database"] not in databases or request["sourceKey"] not in keys
                 or request["targetKey"] not in keys or request["profile"] not in PROFILES):
             raise ValueError("choose only the listed database, keys, and target profile")
-        info = self.root.lstat()
-        if (self.root != self.root.resolve() or not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
-                or (info.st_dev, info.st_ino) != self.identity):
-            raise ValueError("workspace directory changed")
-        database = self.private_file(databases[request["database"]], MAX_DATABASE)
-        source = self.private_file(keys[request["sourceKey"]], 256)
-        target = self.private_file(keys[request["targetKey"]], 256)
+        self.check_root()
+        database = private_file(self.root / databases[request["database"]], MAX_DATABASE)
+        source = private_file(self.root / keys[request["sourceKey"]], 256)
+        target = private_file(self.root / keys[request["targetKey"]], 256)
         for suffix in ("-wal", "-shm", "-journal"):
             if os.path.lexists(str(database) + suffix):
                 raise ValueError("database must be a standalone SQLite export without sidecars")
@@ -94,10 +131,56 @@ class Workspace:
         if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
             raise ValueError("database must be a standalone SQLite export in rollback-journal mode")
         return [
-            str(self.admin), "reprotect-columnfile", "--dry-run", "--database", str(database),
+            str(self.admin), "reprotect-columnfile", mode, "--database", str(database),
             "--confirmed-scope", str(database), "--source-key-file", str(source),
             "--target-key-file", str(target), "--target-profile", request["profile"],
-        ]
+        ], (database, source, target)
+
+    def fingerprints(self, request, mode):
+        argv, paths = self.arguments(request, mode)
+        return argv, tuple(fingerprint(path) for path in paths)
+
+    def checkpoint(self, checkpoint_id):
+        self.check_root()
+        return self.root / f"checkpoint-{checkpoint_id}"
+
+    def check_checkpoint_files(self, parent):
+        private_directory(parent)
+        output = parent / "files"
+        private_directory(output)
+        if private_file(output / "status", 128).read_bytes() != CLI_STATUS:
+            raise ValueError("CLI checkpoint was not verified")
+        return {name: fingerprint(private_file(output / name, 2 * MAX_DATABASE))
+                for name in ("before.sqlite", "after.sqlite")}
+
+    def complete_checkpoint(self, parent):
+        checkpoint = self.check_checkpoint_files(parent)
+        pending, marker = parent / ".verified", parent / "verified"
+        with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(json.dumps(checkpoint, sort_keys=True).encode("ascii") + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, marker)
+        try:
+            sync_directory(parent)
+        except OSError:
+            marker.unlink(missing_ok=True)
+            raise
+
+    def checkpoint_status(self, checkpoint_id):
+        if self.active_checkpoint == checkpoint_id:
+            return "running"
+        parent = self.checkpoint(checkpoint_id)
+        if not os.path.lexists(parent):
+            return "not-started"
+        try:
+            private_directory(parent)
+            receipt = json.loads(private_file(parent / "verified", 256).read_bytes())
+            if receipt == self.check_checkpoint_files(parent):
+                return "verified"
+        except (OSError, ValueError):
+            pass
+        return "incomplete"
 
 
 class AdminHandler(BaseHTTPRequestHandler):
@@ -150,17 +233,30 @@ class AdminHandler(BaseHTTPRequestHandler):
                 catalog = self.server.workspace.catalog
                 self.reply(200, databases=sorted(catalog["databases"]), keys=sorted(catalog["keys"]),
                            profiles=PROFILES)
+        elif self.path.startswith("/api/columnfile/checkpoints/"):
+            if self.authorize():
+                checkpoint_id = self.path.rsplit("/", 1)[-1]
+                if self.path != f"/api/columnfile/checkpoints/{checkpoint_id}" or not CHECKPOINT_ID.fullmatch(checkpoint_id):
+                    self.reply(400, error="Enter a valid checkpoint ID.")
+                    return
+                try:
+                    state = self.server.workspace.checkpoint_status(checkpoint_id)
+                except (OSError, ValueError):
+                    self.reply(503, error="The workspace is unavailable.")
+                    return
+                self.reply(200, checkpointId=checkpoint_id, checkpointState=state)
         else:
             self.reply(404, error="Page unavailable.")
 
     def do_POST(self):
         if not self.verify_host():
             return
-        if self.path != "/api/columnfile/dry-run":
+        mode = OPERATIONS.get(self.path)
+        if not mode:
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
-            self.reply(403, error="Submit the dry run from the local admin page.")
+            self.reply(403, error="Submit the operation from the local admin page.")
             return
         if not self.authorize():
             return
@@ -178,43 +274,93 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         workspace = self.server.workspace
         if not workspace.worker.acquire(blocking=False):
-            self.reply(409, error="A dry run is already in progress.")
+            self.reply(409, error="A ColumnFile operation is already in progress.")
             return
         try:
-            self.dry_run(workspace, request)
+            self.run_columnfile(workspace, request, mode)
         finally:
+            workspace.active_checkpoint = None
             workspace.worker.release()
 
-    def dry_run(self, workspace, request):
+    def run_columnfile(self, workspace, request, mode):
+        committing = mode == "--commit"
+        review = workspace.review
+        parent = None
+        if committing:
+            if (not isinstance(request, dict) or request.keys() != {"checkpointId", "confirmedCommit"}
+                    or request["confirmedCommit"] is not True):
+                self.reply(400, error="Review the dry run and explicitly confirm staging.")
+                return
+            if (review is None or request["checkpointId"] != review.id or monotonic() >= review.expires):
+                self.reply(409, error="Run a fresh dry run before staging.")
+                return
+            request = review.request
+        workspace.review = None
         try:
-            argv = workspace.arguments(request)
+            argv, pins = workspace.fingerprints(request, mode)
         except OSError:
             self.reply(400, error="A selected workspace file is unavailable or unsafe.")
             return
         except ValueError as exc:
             self.reply(400, error=str(exc))
             return
+        if committing:
+            if pins != review.fingerprints:
+                self.reply(409, error="An export or key changed since the dry run. Start a new review.")
+                return
+            try:
+                parent = workspace.checkpoint(review.id)
+                parent.mkdir(mode=0o700)
+                sync_directory(workspace.root)
+            except (OSError, ValueError):
+                self.reply(502, error="Could not reserve the host checkpoint. Check its status before retrying.")
+                return
+            workspace.active_checkpoint = review.id
+            argv.extend(("--output-dir", str(parent / "files")))
+
+        status = {"checkpointId": review.id, "checkpointState": "incomplete"} if committing else {}
         try:
             result = subprocess.run(argv, cwd=workspace.root, env={"PATH": os.defpath, "LANG": "C"},
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     timeout=CLI_TIMEOUT, check=False)
         except subprocess.TimeoutExpired:
-            self.reply(504, error="The dry run exceeded the time limit.")
+            self.reply(504, error="The operation exceeded the time limit.", **status)
             return
         except OSError:
-            self.reply(502, error="Could not start the installed CLI.")
+            self.reply(502, error="Could not start the installed CLI.", **status)
             return
 
         if result.returncode != 0:
-            self.reply(422, error="The CLI refused the dry run. Verify the export, keys, and profile on the host.",
-                       exitCode=result.returncode)
+            self.reply(422, error="The CLI could not complete the operation. Inspect the workspace on the host.",
+                       exitCode=result.returncode, **status)
             return
         match = SUMMARY.fullmatch(result.stdout)
-        if not match:
-            self.reply(502, error="The CLI returned an unexpected result.")
+        expected = b"staged commit" if committing else b"dry-run"
+        if not match or match[1] != expected:
+            self.reply(502, error="The CLI returned an unexpected result.", **status)
             return
-        data, metadata, protected = (int(value) for value in match.groups())
-        self.reply(200, exitCode=0, dataRows=data, metaRows=metadata, protectedValueRows=protected)
+        try:
+            _, current_pins = workspace.fingerprints(request, mode)
+            if current_pins != pins:
+                raise ValueError("changed inputs")
+        except (OSError, ValueError):
+            self.reply(409, error="The export or key changed during the operation.", **status)
+            return
+
+        if committing:
+            try:
+                workspace.complete_checkpoint(parent)
+            except (OSError, ValueError):
+                self.reply(502, error="Could not verify the host checkpoint. Preserve the staged files.", **status)
+                return
+            status["checkpointState"] = "verified"
+            workspace.active_checkpoint = None
+        else:
+            checkpoint_id = secrets.token_hex(16)
+            workspace.review = Review(checkpoint_id, request, pins, monotonic() + REVIEW_TIMEOUT)
+            status["checkpointId"] = checkpoint_id
+        data, metadata, protected = (int(value) for value in match.groups()[1:])
+        self.reply(200, exitCode=0, dataRows=data, metaRows=metadata, protectedValueRows=protected, **status)
 
 
 def main():
