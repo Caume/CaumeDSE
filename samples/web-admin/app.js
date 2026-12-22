@@ -8,6 +8,7 @@ const checkpointForm = get("checkpoint-form");
 const storageForm = get("storage-form");
 const storageCommitForm = get("storage-commit");
 const storageResumeForm = get("storage-resume");
+const witnessForm = get("witness-form");
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
 const counts = ["dataRows", "metaRows", "protectedValueRows"];
@@ -63,6 +64,7 @@ function clearResult() {
 function busy(value) {
   get("run-fields").disabled = value;
   get("storage-fields").disabled = value;
+  get("witness-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
   storageCommitForm.querySelector("button").disabled = value;
   storageResumeForm.querySelector("button").disabled = value;
@@ -128,16 +130,19 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("profile", catalog.profiles, "Select a profile");
     get("unlock-panel").hidden = true;
     get("config-panel").hidden = catalog.databases.length === 0;
-    get("checkpoint-panel").hidden = false;
     const exports = catalog.storageExports ?? [];
+    const witnesses = catalog.witnessCheckpoints ?? [];
+    get("checkpoint-panel").hidden = !catalog.databases.length && !exports.length;
     populate("storageExport", exports, "Select a storage export");
     populate("storageSourceKey", catalog.keys, "Select the current key");
     populate("storageTargetKey", catalog.keys, "Select the intended key");
     populate("storageSourceProfile", catalog.profiles, "Select the current profile");
     populate("storageTargetProfile", catalog.profiles, "Select the intended profile");
     get("storage-panel").hidden = exports.length === 0;
+    populate("witness-checkpoint", witnesses, "Select a checkpoint");
+    get("witness-panel").hidden = witnesses.length === 0;
     lock.hidden = false;
-    get(catalog.databases.length ? "database" : "storageExport").focus();
+    get(catalog.databases.length ? "database" : exports.length ? "storageExport" : "witness-checkpoint").focus();
     report();
   } catch (error) {
     token = "";
@@ -156,6 +161,10 @@ lock.addEventListener("click", () => {
   checkpointForm.reset();
   clearResume();
   storageForm.reset();
+  witnessForm.reset();
+  get("witness-checkpoint").replaceChildren();
+  report("", false, "witness-status");
+  get("witness-panel").hidden = true;
   Object.values(storageControls).forEach((id) => get(id).replaceChildren());
   clearStorageResult();
   report("", false, "storage-status");
@@ -304,5 +313,30 @@ storageResumeForm.addEventListener("submit", async (event) => {
   } finally {
     busy(false);
     get(resumableCheckpoint ? "storage-confirmed-resume" : "checkpoint-id").focus();
+  }
+});
+
+witnessForm.addEventListener("input", (event) => {
+  if (event.target.id !== "witness-confirmed") get("witness-confirmed").checked = false;
+  report("", false, "witness-status");
+});
+
+witnessForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const request = {
+    witnessCheckpoint: get("witness-checkpoint").value,
+    confirmedOffline: get("witness-confirmed").checked,
+  };
+  busy(true);
+  report("Verifying witness checkpoint…", false, "witness-status");
+  try {
+    await api("/api/witness/checkpoint-verify", request);
+    report("Witness checkpoint verified.", false, "witness-status");
+  } catch (error) {
+    report(error.message, true, "witness-status");
+  } finally {
+    get("witness-confirmed").checked = false;
+    busy(false);
+    get("witness-confirmed").focus();
   }
 });

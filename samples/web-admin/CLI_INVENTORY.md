@@ -4,6 +4,7 @@ This inventory covers the installed `caumedse-admin` entry points for TODO #156.
 Use it to plan the [sample web app's](README.md) offline operations.
 The sample implements dry runs and checkpoint staging for both ColumnFile
 and whole-storage exports, plus whole-storage checkpoint resume.
+It also verifies witness checkpoints against scoped custody records.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
