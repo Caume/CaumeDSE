@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-operator loopback sample for offline ColumnFile verification."""
+"""Single-operator loopback sample for offline re-protection."""
 import argparse
 from dataclasses import dataclass
 from hashlib import sha256
@@ -20,11 +20,14 @@ HERE = Path(__file__).resolve().parent
 PROFILES = ("aes-256-gcm", "aes-256-cbc")
 MAX_REQUEST = 4096
 MAX_DATABASE = 16 * 1024 * 1024
+MAX_EXPORT_BYTES = 64 * 1024 * 1024
+MAX_EXPORT_FILES = 256
 CLI_TIMEOUT = 45
 REVIEW_TIMEOUT = 300
 OPERATIONS = {
     "/api/columnfile/dry-run": "--dry-run",
     "/api/columnfile/commit": "--commit",
+    "/api/storage/dry-run": "storage-dry-run",
 }
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -32,10 +35,19 @@ ASSETS = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 FIELDS = {"database", "sourceKey", "targetKey", "profile", "confirmedOffline"}
+STORAGE_FIELDS = {"storageExport", "sourceKey", "targetKey", "sourceProfile", "targetProfile", "confirmedOffline"}
 SUMMARY = re.compile(
     rb"(dry-run|staged commit) verified: dataRows=([0-9]{1,10}) metaRows=([0-9]{1,10}) "
     rb"protectedValueRows=([0-9]{1,10}); source unchanged\n"
 )
+STORAGE_PROFILES = (*PROFILES, "herradura-hske-nla1-aead-256", "herradura-hske-duplex-256")
+STORAGE_SUMMARY = re.compile(
+    rb"dry-run verified: internalDBs=3 payloadParts=([0-9]{1,3}); source unchanged; "
+    rb"runtime default=([a-z0-9-]+)\nSource profiles: "
+    + b" ".join(profile.encode("ascii") + rb"=([0-9]{1,20})" for profile in STORAGE_PROFILES)
+    + rb"\n"
+)
+INTERNAL_DATABASES = {"ResourcesDB", "RolesDB", "LogsDB"}
 CHECKPOINT_ID = re.compile(r"[0-9a-f]{32}")
 CLI_STATUS = b"verified\nsource-unchanged\noffline-staging-only\n"
 
@@ -88,11 +100,12 @@ class Workspace:
             raise ValueError("operator.token must contain a 32-byte URL-safe token")
         self.authorization = b"Bearer " + token
         self.catalog = json.loads(private_file(self.root / "catalog.json", 65536).read_bytes())
-        if not isinstance(self.catalog, dict) or self.catalog.keys() != {"databases", "keys"}:
-            raise ValueError("catalog must define databases and keys")
-        for entries in self.catalog.values():
-            if not isinstance(entries, dict) or not entries or len(entries) > 100:
-                raise ValueError("each catalog section must contain 1 to 100 entries")
+        if (not isinstance(self.catalog, dict) or "keys" not in self.catalog
+                or self.catalog.keys() - {"databases", "keys", "storageExports"}):
+            raise ValueError("catalog must define keys and exports")
+        for section, entries in self.catalog.items():
+            if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
+                raise ValueError("invalid catalog section size or type")
             for alias, filename in entries.items():
                 if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", alias):
                     raise ValueError("invalid catalog alias")
@@ -100,8 +113,11 @@ class Workspace:
                         or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", filename)
                         or filename in {"catalog.json", "operator.token"}):
                     raise ValueError("catalog entries must name files in the workspace")
-        if set(self.catalog["databases"].values()) & set(self.catalog["keys"].values()):
-            raise ValueError("database and key entries must reference distinct files")
+        databases = set(self.catalog.get("databases", {}).values())
+        exports = set(self.catalog.get("storageExports", {}).values())
+        keys = set(self.catalog["keys"].values())
+        if not (databases or exports) or databases & exports or keys & (databases | exports):
+            raise ValueError("configure at least one export with distinct database, storage and key entries")
         self.worker = Lock()
         self.review = None
         self.active_checkpoint = None
@@ -115,7 +131,7 @@ class Workspace:
                 or request["confirmedOffline"] is not True
                 or any(not isinstance(request[field], str) for field in FIELDS - {"confirmedOffline"})):
             raise ValueError("choose a database, both keys, and a profile, then confirm offline scope")
-        databases, keys = self.catalog["databases"], self.catalog["keys"]
+        databases, keys = self.catalog.get("databases", {}), self.catalog["keys"]
         if (request["database"] not in databases or request["sourceKey"] not in keys
                 or request["targetKey"] not in keys or request["profile"] not in PROFILES):
             raise ValueError("choose only the listed database, keys, and target profile")
@@ -139,6 +155,41 @@ class Workspace:
     def fingerprints(self, request, mode):
         argv, paths = self.arguments(request, mode)
         return argv, tuple(fingerprint(path) for path in paths)
+
+    def storage_arguments(self, request):
+        if (not isinstance(request, dict) or request.keys() != STORAGE_FIELDS
+                or request["confirmedOffline"] is not True
+                or any(not isinstance(request[field], str) for field in STORAGE_FIELDS - {"confirmedOffline"})):
+            raise ValueError("choose a storage export, both keys and profiles, then confirm offline scope")
+        exports, keys = self.catalog.get("storageExports", {}), self.catalog["keys"]
+        if (request["storageExport"] not in exports or request["sourceKey"] not in keys
+                or request["targetKey"] not in keys or request["sourceProfile"] not in PROFILES
+                or request["targetProfile"] not in PROFILES):
+            raise ValueError("choose only the listed exports, keys, and profiles")
+        self.check_root()
+        export = self.root / exports[request["storageExport"]]
+        private_directory(export)
+        source = private_file(self.root / keys[request["sourceKey"]], 256)
+        target = private_file(self.root / keys[request["targetKey"]], 256)
+
+        names = set()
+        total = 0
+        for path in export.iterdir():
+            if len(names) >= MAX_EXPORT_FILES or path.name.endswith(("-wal", "-shm", "-journal")):
+                raise ValueError("use a flat export with at most 256 files and no SQLite sidecars")
+            total += private_file(path, MAX_EXPORT_BYTES).stat().st_size
+            if total > MAX_EXPORT_BYTES:
+                raise ValueError("the storage export exceeds 64 MiB")
+            names.add(path.name)
+        if not INTERNAL_DATABASES <= names:
+            raise ValueError("the export must contain ResourcesDB, RolesDB, and LogsDB")
+
+        return [
+            str(self.admin), "reprotect-storage", "--dry-run", "--storage-root", str(export),
+            "--confirmed-scope", str(export), "--source-key-file", str(source),
+            "--target-key-file", str(target), "--source-profile", request["sourceProfile"],
+            "--target-profile", request["targetProfile"],
+        ]
 
     def checkpoint(self, checkpoint_id):
         self.check_root()
@@ -231,8 +282,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/catalog":
             if self.authorize():
                 catalog = self.server.workspace.catalog
-                self.reply(200, databases=sorted(catalog["databases"]), keys=sorted(catalog["keys"]),
-                           profiles=PROFILES)
+                storage = {"storageExports": sorted(catalog["storageExports"])} if "storageExports" in catalog else {}
+                self.reply(200, databases=sorted(catalog.get("databases", {})), keys=sorted(catalog["keys"]),
+                           profiles=PROFILES, **storage)
         elif self.path.startswith("/api/columnfile/checkpoints/"):
             if self.authorize():
                 checkpoint_id = self.path.rsplit("/", 1)[-1]
@@ -274,10 +326,13 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         workspace = self.server.workspace
         if not workspace.worker.acquire(blocking=False):
-            self.reply(409, error="A ColumnFile operation is already in progress.")
+            self.reply(409, error="A re-protection operation is already in progress.")
             return
         try:
-            self.run_columnfile(workspace, request, mode)
+            if mode == "storage-dry-run":
+                self.run_storage_dry_run(workspace, request)
+            else:
+                self.run_columnfile(workspace, request, mode)
         finally:
             workspace.active_checkpoint = None
             workspace.worker.release()
@@ -319,22 +374,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             argv.extend(("--output-dir", str(parent / "files")))
 
         status = {"checkpointId": review.id, "checkpointState": "incomplete"} if committing else {}
-        try:
-            result = subprocess.run(argv, cwd=workspace.root, env={"PATH": os.defpath, "LANG": "C"},
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    timeout=CLI_TIMEOUT, check=False)
-        except subprocess.TimeoutExpired:
-            self.reply(504, error="The operation exceeded the time limit.", **status)
+        stdout = self.run_cli(workspace, argv, **status)
+        if stdout is None:
             return
-        except OSError:
-            self.reply(502, error="Could not start the installed CLI.", **status)
-            return
-
-        if result.returncode != 0:
-            self.reply(422, error="The CLI could not complete the operation. Inspect the workspace on the host.",
-                       exitCode=result.returncode, **status)
-            return
-        match = SUMMARY.fullmatch(result.stdout)
+        match = SUMMARY.fullmatch(stdout)
         expected = b"staged commit" if committing else b"dry-run"
         if not match or match[1] != expected:
             self.reply(502, error="The CLI returned an unexpected result.", **status)
@@ -361,6 +404,43 @@ class AdminHandler(BaseHTTPRequestHandler):
             status["checkpointId"] = checkpoint_id
         data, metadata, protected = (int(value) for value in match.groups()[1:])
         self.reply(200, exitCode=0, dataRows=data, metaRows=metadata, protectedValueRows=protected, **status)
+
+    def run_storage_dry_run(self, workspace, request):
+        try:
+            argv = workspace.storage_arguments(request)
+        except OSError:
+            self.reply(400, error="A selected workspace file is unavailable or unsafe.")
+            return
+        except ValueError as exc:
+            self.reply(400, error=str(exc))
+            return
+        stdout = self.run_cli(workspace, argv)
+        if stdout is None:
+            return
+        match = STORAGE_SUMMARY.fullmatch(stdout)
+        if not match or match[2] != request["targetProfile"].encode("ascii"):
+            self.reply(502, error="The CLI returned an unexpected storage result.")
+            return
+        self.reply(200, exitCode=0, internalDatabases=3, payloadParts=int(match[1]),
+                   targetProfile=request["targetProfile"],
+                   sourceProfiles=dict(zip(STORAGE_PROFILES, map(int, match.groups()[2:]))))
+
+    def run_cli(self, workspace, argv, **status):
+        try:
+            result = subprocess.run(argv, cwd=workspace.root, env={"PATH": os.defpath, "LANG": "C"},
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=CLI_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired:
+            self.reply(504, error="The operation exceeded the time limit.", **status)
+            return None
+        except OSError:
+            self.reply(502, error="Could not start the installed CLI.", **status)
+            return None
+        if result.returncode != 0:
+            self.reply(422, error="The CLI could not complete the operation. Inspect the workspace on the host.",
+                       exitCode=result.returncode, **status)
+            return None
+        return result.stdout
 
 
 def main():

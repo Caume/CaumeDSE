@@ -15,8 +15,8 @@
     </div>
   </header>
   <main class="shell">
-    <h1>ColumnFile re-protection</h1>
-    <p class="intro">Verify an offline export, then stage a protected copy using the reviewed keys and profile. Both operations leave the source unchanged.</p>
+    <h1>Offline re-protection</h1>
+    <p class="intro">Verify a complete storage export or stage a protected copy of a ColumnFile. The source stays unchanged.</p>
     <section class="panel" aria-labelledby="unlock-title" id="unlock-panel">
       <h2 id="unlock-title">Unlock workspace</h2>
       <form id="unlock" autocomplete="off">
@@ -29,7 +29,7 @@
       </form>
     </section>
     <section class="panel" aria-labelledby="config-title" id="config-panel" hidden>
-      <h2 id="config-title">Configure dry run</h2>
+      <h2 id="config-title">ColumnFile dry run</h2>
       <form id="dry-run">
         <fieldset id="run-fields">
           <div class="fields">
@@ -67,6 +67,31 @@
         </div>
       </form>
       <p class="status" id="checkpoint-status" role="status" aria-live="polite"></p>
+    </section>
+    <section class="panel checkpoint" id="storage-panel" aria-labelledby="storage-title" hidden>
+      <h2 id="storage-title">Whole-storage dry run</h2>
+      <form id="storage-form">
+        <fieldset id="storage-fields">
+          <div class="fields">
+            <div><label for="storageExport">Storage export</label><select id="storageExport" required></select></div>
+            <div><label for="storageSourceKey">Source key</label><select id="storageSourceKey" required></select></div>
+            <div><label for="storageSourceProfile">Source profile</label><select id="storageSourceProfile" required></select></div>
+            <div><label for="storageTargetKey">Target key</label><select id="storageTargetKey" required></select></div>
+            <div><label for="storageTargetProfile">Target profile</label><select id="storageTargetProfile" required></select></div>
+          </div>
+          <label class="confirm"><input type="checkbox" id="storage-confirmed" required> I have stopped writers and selected a complete offline storage export.</label>
+          <button>Verify storage export</button>
+        </fieldset>
+      </form>
+      <p class="status" id="storage-status" role="status" aria-live="polite"></p>
+      <div id="storage-result" hidden>
+        <dl>
+          <div><dt>Internal databases</dt><dd id="storage-databases"></dd></div>
+          <div><dt>Payload parts</dt><dd id="storage-parts"></dd></div>
+        </dl>
+        <h3>Source profile counts</h3>
+        <ul id="storage-profiles"></ul>
+      </div>
     </section>
   </main>
 </body>

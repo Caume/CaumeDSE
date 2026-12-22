@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -10,6 +11,8 @@ import subprocess
 import tempfile
 import time
 import unittest
+
+from web_admin_client import serve_web_admin
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--admin', required=True)
@@ -107,6 +110,52 @@ class StorageTests(unittest.TestCase):
             self.assertNotIn(secret, result.stdout + result.stderr)
         self.assertEqual(self.hashes(), self.fingerprint)
         return result
+
+    def test_web_admin_matches_storage_dry_run(self):
+        for path in self.source.iterdir():
+            path.chmod(0o600)
+        catalog = {"storageExports": {"bundle": self.source.name},
+                   "keys": {"source": self.old.name, "target": self.new.name}}
+        options = {"storageExport": "bundle", "sourceKey": "source", "targetKey": "target",
+                   "sourceProfile": "aes-256-gcm", "targetProfile": "aes-256-cbc", "confirmedOffline": True}
+        cli = self.command('--dry-run', target_profile=options["targetProfile"])
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        route = "/api/storage/dry-run"
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, response = request("GET", "/api/catalog", **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(response), {"databases": [], "storageExports": ["bundle"],
+                                                   "keys": ["source", "target"], "profiles": ["aes-256-gcm", "aes-256-cbc"]})
+            before = set(self.root.iterdir())
+            result = post(route, options)
+            self.assertEqual(result["exitCode"], 0)
+            self.assertEqual(result["targetProfile"], options["targetProfile"])
+            self.assertIn(f'internalDBs={result["internalDatabases"]} payloadParts={result["payloadParts"]}', cli.stdout)
+            self.assertEqual(result["sourceProfiles"], {
+                name: int(count) for name, count in (item.split('=') for item in cli.stdout.splitlines()[1].split()[2:])
+            })
+            self.assertEqual(set(self.root.iterdir()), before)
+
+            for override in ({"storageExport": "../export"}, {"confirmedOffline": False},
+                             {"sourceProfile": "unknown"}, {"outputDirectory": "elsewhere"}):
+                post(route, options | override, 400)
+            post(route, options, 401, Authorization="Bearer invalid")
+            post(route, options, 403, Origin="http://other-host.example")
+            post("/api/storage/commit", options, 404)
+            post(route, options | {"sourceKey": "target"}, 422)
+
+            unsafe = self.source / "outside"
+            unsafe.symlink_to(self.old)
+            post(route, options, 400)
+            unsafe.unlink()
+            extra = self.source / "unregistered"
+            extra.write_text("unregistered fixture")
+            extra.chmod(0o600)
+            post(route, options, 422)
+            extra.unlink()
+            self.assertEqual(post(route, options), result)
+            self.assertEqual(set(self.root.iterdir()), before)
+        self.assertEqual(self.hashes(), self.fingerprint)
 
     def test_dry_run_and_commit(self):
         self.assertEqual(self.command('--dry-run').returncode, 0)
