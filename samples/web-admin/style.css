@@ -26,7 +26,7 @@ h2 { font-size: 1.2rem; margin-block-end: 1rem; }
 .panel { background: white; border: 1px solid var(--edge); border-radius: 0.75rem; padding: clamp(1rem, 4vw, 1.6rem); }
 label { display: block; font-weight: 650; margin-block-end: 0.3rem; }
 input, select, button { font: inherit; }
-input[type=password], select {
+input[type=password], input[type=text], select {
   display: block;
   min-height: 2.75rem;
   width: 100%;
@@ -59,6 +59,8 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .confirm input { accent-color: var(--accent); margin-top: 0.31rem; }
 .status { margin-block: 1rem; color: var(--muted); }
 .status:empty { display: none; }
+.checkpoint { margin-block-start: 1rem; }
+.checkpoint .status { margin-block-end: 0; }
 .status[data-error=true] { color: #992b21; }
 dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; margin: 0; }
 dt { color: var(--muted); font-size: 0.92rem; }
