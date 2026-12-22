@@ -1,8 +1,9 @@
 # CaumeDSE admin CLI inventory
 
 This inventory covers the installed `caumedse-admin` entry points for TODO #156.
-Use it to plan the sample web app's offline operations. The application and
-its command mappings are still to be implemented.
+Use it to plan the [sample web app's](README.md) offline operations.
+The sample implements the ColumnFile dry run. Other command mappings
+remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
 Each other command has its own `--help`. The help invocations are for discovery.

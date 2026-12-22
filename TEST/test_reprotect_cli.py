@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Installed command contract with synthetic encrypted ColumnFiles."""
 import argparse
+from contextlib import contextmanager
 import hashlib
+from http.client import HTTPConnection
 import importlib.util
+import json
 import os
 from pathlib import Path
+import secrets
+import select
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -64,6 +70,104 @@ class CommandTests(unittest.TestCase):
         self.assertIn('dataRows=2 metaRows=2 protectedValueRows=2', result.stdout)
         self.assertEqual(len(list(self.root.iterdir())), 3)
         self.assert_clean(result)
+
+    @contextmanager
+    def web_admin(self):
+        token = secrets.token_urlsafe(32)
+        files = {"operator.token": token + "\n", "catalog.json": json.dumps({
+            "databases": {"export": self.db.name},
+            "keys": {"source": self.source.name, "target": self.target.name},
+        })}
+        self.db.chmod(0o600)
+        for name, contents in files.items():
+            path = self.root / name
+            path.write_text(contents)
+            path.chmod(0o600)
+        script = Path(__file__).resolve().parents[1] / 'samples/web-admin/server.py'
+        with subprocess.Popen([sys.executable, str(script), '--workspace', str(self.root),
+                               '--admin', ADMIN, '--port', '0'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
+            try:
+                self.assertTrue(select.select([server.stdout], [], [], 5)[0], 'web sample did not start')
+                origin = server.stdout.readline().strip()
+                self.assertRegex(origin, r'^http://127\.0\.0\.1:[0-9]+$')
+                port = int(origin.rsplit(':', 1)[1])
+                authorization = {'Authorization': f'Bearer {token}'}
+                route = '/api/columnfile/dry-run'
+                body = {'database': 'export', 'sourceKey': 'source', 'targetKey': 'target',
+                        'profile': 'aes-256-gcm', 'confirmedOffline': True}
+
+                def request(method, path, payload=None, **headers):
+                    conn = HTTPConnection('127.0.0.1', port, timeout=60)
+                    try:
+                        conn.request(method, path, payload, headers)
+                        response = conn.getresponse()
+                        data = response.read()
+                        self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+                        self.assertEqual(response.getheader('Referrer-Policy'), 'same-origin')
+                        for value in (token, str(self.root), 'fixture-source-key', 'fixture-target-key', 'fixture-alpha'):
+                            self.assertNotIn(value.encode(), data)
+                        return response.status, data
+                    finally:
+                        conn.close()
+
+                def dry_run(expected=200, override=None, **headers):
+                    context = {'Origin': origin, 'Content-Type': 'application/json'} | authorization | headers
+                    status, data = request('POST', route, json.dumps(body | (override or {})), **context)
+                    self.assertEqual(status, expected, data)
+                    return json.loads(data)
+
+                yield request, dry_run, authorization
+            finally:
+                server.terminate()
+                try:
+                    server.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.communicate()
+
+    def test_web_admin_matches_cli_dry_run(self):
+        cli = self.command('--dry-run')
+        self.assertEqual(cli.returncode, 0)
+        with self.web_admin() as (request, dry_run, authorization):
+            self.assertEqual(request('GET', '/')[0], 200)
+            self.assertIn(b'/api/columnfile/dry-run', request('GET', '/app.js')[1])
+            self.assertEqual(request('GET', '/style.css')[0], 200)
+            status, data = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data), {'databases': ['export'], 'keys': ['source', 'target'],
+                                               'profiles': ['aes-256-gcm', 'aes-256-cbc']})
+            before = {path.name: path.read_bytes() for path in self.root.iterdir()}
+            stats = dry_run()
+            reflected = ' '.join(f'{field}={stats[field]}' for field in ('dataRows', 'metaRows', 'protectedValueRows'))
+            self.assertIn(reflected, cli.stdout)
+            self.assertEqual(stats['exitCode'], 0)
+            self.assertEqual(dry_run(422, {'sourceKey': 'target'})['exitCode'], 1)
+            self.assertEqual({path.name: path.read_bytes() for path in self.root.iterdir()}, before)
+
+    def test_web_admin_refuses_unauthorized_or_unsafe_requests(self):
+        with self.web_admin() as (request, dry_run, _):
+            self.assertEqual(request('GET', '/api/catalog')[0], 401)
+            dry_run(401, Authorization='Bearer invalid')
+            dry_run(403, Origin='http://other-host.example')
+            dry_run(403, Origin='null')
+            dry_run(403, Host='other-host.example')
+            dry_run(400, {'confirmedOffline': False})
+            dry_run(400, {'database': '../column.sqlite'})
+            dry_run(400, {'profile': 'unknown'})
+            dry_run(400, {'outputDirectory': 'checkpoint'})
+            dry_run(415, **{'Content-Type': 'text/plain'})
+            self.target.rename(self.root / 'saved.key')
+            self.target.symlink_to(self.root / 'saved.key')
+            dry_run(400)
+            self.target.unlink()
+            (self.root / 'saved.key').rename(self.target)
+            sidecar = self.db.with_name(self.db.name + '-wal')
+            sidecar.touch()
+            dry_run(400)
+            sidecar.unlink()
+            self.assertEqual(dry_run()['exitCode'], 0)
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), self.original)
 
     def test_commit_and_persisted_readback(self):
         output = self.root / 'checkpoint'
