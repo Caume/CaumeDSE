@@ -227,6 +227,44 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Download a verified cell
+
+Configure a `columnReleases` entry for a completed release. Use private
+files and canonical directories directly under the workspace. Keep the
+release digest and W2 token in the independently retained, host-side files.
+Each file holds the corresponding lowercase hexadecimal value, with an
+optional final newline. See the
+[released cell runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-file-read-command-147-phase-41)
+for the evidence and file permissions.
+
+```json
+{
+  "columnReleases": {
+    "released-export": {
+      "registryDirectory": "registry",
+      "witnessDirectory": "witness",
+      "registryKey": "registry.key",
+      "witnessKey": "witness.key",
+      "deployment": "<deployment-hex>",
+      "organization": "<organization-hex>",
+      "sourceExport": "source-export",
+      "publishedExport": "published-export",
+      "releaseEnvelope": "release.envelope",
+      "releaseDigestFile": "release.digest",
+      "witnessTokenFile": "release.token",
+      "passwordFile": "target.password"
+    }
+  }
+}
+```
+
+After restarting the sample, select the released export and enter the table,
+positive row number, and field. Confirm that export writers are stopped and
+choose **Download cell**. Save `cell.bin` to a private location. It contains
+the verified plaintext bytes from `context-column-read`. Only a successful
+CLI read produces a download. Paths, approvals, and credentials stay on the
+host. A release-only workspace can omit the other catalog sections.
+
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
 host-resolved path as the confirmed scope. Every API operation requires the

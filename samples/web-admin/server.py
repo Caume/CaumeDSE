@@ -23,6 +23,8 @@ HERE = Path(__file__).resolve().parent
 PROFILES = ("aes-256-gcm", "aes-256-cbc")
 MAX_REQUEST = 4096
 MAX_DATABASE = 16 * 1024 * 1024
+MAX_CELL_BYTES = 256 * 1024
+MAX_RELEASE_ENVELOPE = 6 * 1024 * 1024 + 512
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_FILES = 256
 CLI_TIMEOUT = 45
@@ -37,6 +39,7 @@ OPERATIONS = {
 CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
+COLUMN_READ_ROUTE = "/api/columnfile/read"
 WITNESS_ROUTES = {
     "/api/witness/checkpoint-verify": "context-checkpoint-verify",
     "/api/witness/key-preview": "context-witness-key-preview",
@@ -50,6 +53,15 @@ WITNESS_PATHS = {
     "witnessKey": "--witness-key-file",
 }
 WITNESS_FIELDS = WITNESS_PATHS.keys() | {"deployment", "organization", "custodyDirectory", "custodyFile"}
+COLUMN_RELEASE_PATHS = WITNESS_PATHS | {
+    "sourceExport": "--source-export",
+    "publishedExport": "--published-export",
+    "releaseEnvelope": "--release-envelope",
+    "passwordFile": "--password-file",
+}
+COLUMN_RELEASE_FIELDS = COLUMN_RELEASE_PATHS.keys() | {
+    "deployment", "organization", "releaseDigestFile", "witnessTokenFile",
+}
 WITNESS_ANCHORS = rb"registry=[0-9a-f]{146}\ncatalog=[0-9a-f]{80}\nwitness-token=[0-9a-f]{80}\n"
 CHECKPOINT_APPROVAL = re.compile(rb"previous=([0-9a-f]{80})\napproved=([0-9a-f]{80})\n")
 CHECKPOINT_RETAINED = re.compile(rb"state=checkpoint-retained\n" + WITNESS_ANCHORS)
@@ -113,6 +125,19 @@ def validate_catalog_name(name):
         raise ValueError("catalog entries must name files or directories in the workspace")
 
 
+def validate_scope(entry):
+    for field in ("deployment", "organization"):
+        if not isinstance(entry[field], str) or not re.fullmatch(r"[0-9a-f]{32}", entry[field]):
+            raise ValueError("checkpoint scope requires lowercase hex identifiers")
+
+
+def private_hex_pin(path, digits):
+    value = private_file(path, digits + 1).read_bytes().removesuffix(b"\n")
+    if len(value) != digits or not re.fullmatch(rb"[0-9a-f]+", value):
+        raise ValueError("Invalid retained release digest or witness token file.")
+    return value.decode("ascii")
+
+
 def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -169,7 +194,7 @@ class Workspace:
         self.authorization = b"Bearer " + token
         self.catalog = json.loads(private_file(self.root / "catalog.json", 65536).read_bytes())
         if (not isinstance(self.catalog, dict)
-                or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints"}):
+                or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints", "columnReleases"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -179,13 +204,16 @@ class Workspace:
                     raise ValueError("invalid catalog alias")
                 if section == "witnessCheckpoints":
                     self.validate_witness_entry(filename)
+                elif section == "columnReleases":
+                    self.validate_column_release(filename)
                 else:
                     validate_catalog_name(filename)
         databases = set(self.catalog.get("databases", {}).values())
         exports = set(self.catalog.get("storageExports", {}).values())
         keys = set(self.catalog.get("keys", {}).values())
-        if not (databases or exports or self.catalog.get("witnessCheckpoints")):
-            raise ValueError("configure an export or a witness checkpoint")
+        releases = self.catalog.get("columnReleases", {}).values()
+        if not (databases or exports or self.catalog.get("witnessCheckpoints") or releases):
+            raise ValueError("configure an export, witness checkpoint, or column release")
         if (databases or exports) and (not keys or databases & exports or keys & (databases | exports)):
             raise ValueError("configure distinct database, storage and key entries")
         entries = self.catalog.get("witnessCheckpoints", {}).values()
@@ -195,6 +223,7 @@ class Workspace:
             for field in WITNESS_PATHS.keys() | {"custodyDirectory", "newWitnessKey", "checkpointApproval"}
             if field in entry
         }
+        inputs.update(entry[field] for entry in releases for field in COLUMN_RELEASE_FIELDS - {"deployment", "organization"})
         if len(set(destinations)) != len(destinations) or inputs.intersection(destinations):
             raise ValueError("use a separate staging directory for each configured rotation")
         self.worker = Lock()
@@ -211,9 +240,7 @@ class Workspace:
                 or entry.keys() - WITNESS_FIELDS - {"newWitnessKey", "stagingDirectory", "allowKeyRetention",
                                                     "checkpointApproval"}):
             raise ValueError("invalid witness checkpoint catalog entry")
-        for field in ("deployment", "organization"):
-            if not isinstance(entry[field], str) or not re.fullmatch(r"[0-9a-f]{32}", entry[field]):
-                raise ValueError("witness checkpoint scope requires lowercase hex identifiers")
+        validate_scope(entry)
         for field in entry.keys() - {"deployment", "organization", "allowKeyRetention"}:
             validate_catalog_name(entry[field])
         if len({entry[field] for field in ("registryDirectory", "witnessDirectory", "custodyDirectory")}) != 3:
@@ -290,6 +317,46 @@ class Workspace:
         approval_id = sha256(scope + b"\n" + record).hexdigest()
         return previous, approved, dict(approvalId=approval_id, previousRevision=str(predecessor),
                                         approvedRevision=str(successor))
+
+    @staticmethod
+    def validate_column_release(entry):
+        if not isinstance(entry, dict) or entry.keys() != COLUMN_RELEASE_FIELDS:
+            raise ValueError("invalid released column catalog entry")
+        validate_scope(entry)
+        names = [entry[field] for field in COLUMN_RELEASE_FIELDS - {"deployment", "organization"}]
+        for name in names:
+            validate_catalog_name(name)
+        if len(set(names)) != len(names):
+            raise ValueError("configure separate released column files and directories")
+
+    def column_read_arguments(self, request):
+        if (not isinstance(request, dict) or request.keys() != {"release", "table", "row", "field", "confirmedOffline"}
+                or request["confirmedOffline"] is not True or not isinstance(request["release"], str)):
+            raise ValueError("Select a release and confirm that export writers are stopped.")
+        for field in ("table", "field"):
+            value = request[field]
+            if not isinstance(value, str) or "\x00" in value or not 1 <= len(value.encode("utf-8")) <= 256:
+                raise ValueError("Table and field must be nonempty names of at most 256 UTF-8 bytes.")
+        row = request["row"]
+        if not isinstance(row, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", row) or int(row) > 2**63 - 1:
+            raise ValueError("Row must be a positive 64-bit integer.")
+        entry = self.catalog.get("columnReleases", {}).get(request["release"])
+        if entry is None:
+            raise ValueError("Select a configured column release.")
+        self.check_root()
+        args = [str(self.admin), "context-column-read",
+                "--deployment", entry["deployment"], "--organization", entry["organization"]]
+        for field, option in COLUMN_RELEASE_PATHS.items():
+            path = self.root / entry[field]
+            if field in {"registryDirectory", "witnessDirectory", "sourceExport", "publishedExport"}:
+                private_directory(path)
+            else:
+                limit = {"releaseEnvelope": MAX_RELEASE_ENVELOPE, "passwordFile": 256}.get(field, 65)
+                private_file(path, limit)
+            args.extend((option, str(path)))
+        return [*args, "--release-digest", private_hex_pin(self.root / entry["releaseDigestFile"], 64),
+                "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80),
+                "--table", request["table"], "--row", row, "--field", request["field"]]
 
     def arguments(self, request, mode):
         if (not isinstance(request, dict) or request.keys() != FIELDS
@@ -429,12 +496,14 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.request.settimeout(5)
         super().setup()
 
-    def send_body(self, status, content_type, data):
+    def send_body(self, status, content_type, data, *, attachment=False):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if attachment:
+            self.send_header("Content-Disposition", 'attachment; filename="cell.bin"')
         # Keep the origin on same-origin fetch POSTs.
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy",
@@ -487,8 +556,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                                   if "checkpointApproval" in entry)
                 if advances:
                     witness["checkpointAdvances"] = advances
+                releases = {"columnReleases": sorted(catalog["columnReleases"])} if "columnReleases" in catalog else {}
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
-                           keys=sorted(catalog.get("keys", {})), **storage, **witness)
+                           keys=sorted(catalog.get("keys", {})), **storage, **witness, **releases)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
             if self.authorize():
                 match = CHECKPOINT_ROUTES.fullmatch(self.path)
@@ -509,7 +579,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self.verify_host():
             return
         operation = OPERATIONS.get(self.path)
-        if not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES:
+        if (not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES
+                and self.path != COLUMN_READ_ROUTE):
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -538,6 +609,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.run_witness_operation(workspace, request, WITNESS_ROUTES[self.path])
             elif self.path in CHECKPOINT_ADVANCE_ROUTES:
                 self.run_checkpoint_advance(workspace, request, retain=self.path.endswith("-retain"))
+            elif self.path == COLUMN_READ_ROUTE:
+                self.read_released_cell(workspace, request)
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -734,6 +807,27 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(502, error="The CLI returned an unexpected retention receipt.")
             return
         self.reply(200, exitCode=0, checkpointState="retained", **receipt)
+
+    def read_released_cell(self, workspace, request):
+        try:
+            argv = workspace.column_read_arguments(request)
+        except OSError:
+            self.reply(400, error="A configured release file or directory is unavailable.")
+            return
+        except ValueError as exc:
+            self.reply(400, error=str(exc))
+            return
+        cell = self.run_cli(workspace, argv, errors={
+            1: "The CLI could not read the requested cell or validate the configured inputs.",
+            2: "The release or retained witness approval does not match the current authority.",
+            3: "The verified cell reader is unavailable in this CLI build.",
+        })
+        if cell is None:
+            return
+        if len(cell) > MAX_CELL_BYTES:
+            self.reply(502, error="The CLI returned a cell larger than the supported limit.")
+            return
+        self.send_body(200, "application/octet-stream", cell, attachment=True)
 
     def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:

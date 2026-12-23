@@ -7,6 +7,7 @@ and whole-storage exports, plus whole-storage checkpoint resume.
 It also verifies witness checkpoints and supports witness key rotation
 preview, staging, and key ID retention against scoped custody records.
 It can retain an approved checkpoint advance from a private host-side file.
+It also downloads verified cell bytes from configured completed releases.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.

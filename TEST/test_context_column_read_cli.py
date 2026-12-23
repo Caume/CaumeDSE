@@ -18,6 +18,7 @@ from test_context_column import PAYLOAD
 from test_context_manager import token
 from test_context_owner import checkpoint_args, witness_key_preview_output
 from test_context_frame import PASSWORD
+from web_admin_client import serve_web_admin
 
 
 ADMIN = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_ADMIN', './caumedse-admin')).resolve())
@@ -158,6 +159,46 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.read_cell(b'fixture-column', table='meta', row=2, field='attributeData')
         self.assertEqual((self.authority_files(), self.global_path.read_bytes(),
                           (self.authority/'registry.sqlite').read_bytes()), before)
+
+    def test_web_admin_download_matches_cli_and_refuses_stale_release(self):
+        digest = self.private('release.digest', self.global_pin.encode() + b'\n')
+        token_file = self.private('release.token', self.final_token.encode() + b'\n')
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     releaseEnvelope=self.global_path.name, releaseDigestFile=digest.name,
+                     witnessTokenFile=token_file.name, passwordFile=self.password_file.name)
+        route = '/api/columnfile/read'
+        payload = dict(release='verified-export', table='data', row='1', field='value', confirmedOffline=True)
+        before = self.authority_files(), digest.read_bytes(), token_file.read_bytes(), self.password_file.read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, {'columnReleases': {'verified-export': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), dict(columnReleases=['verified-export'], databases=[],
+                                                   keys=[], profiles=['aes-256-gcm', 'aes-256-cbc']))
+            post(route, payload, 401, Authorization='Bearer invalid')
+            post(route, payload, 403, Origin='http://other-host.example')
+            post(route, payload | {'release': '../published-export'}, 400)
+            post(route, payload | {'confirmedOffline': False}, 400)
+            post(route, payload | {'row': '9223372036854775808'}, 400)
+            post(route, payload | {'passwordFile': 'browser-supplied'}, 400)
+            for table, row, field in [('data', '1', 'value'), ('meta', '2', 'attributeData')]:
+                cli = self.cli(table=table, row=row, field=field)
+                self.assertEqual(cli.returncode, 0, cli.stderr)
+                result = post(route, payload | dict(table=table, row=row, field=field), download=True)
+                self.assertEqual(result, cli.stdout)
+            token_file.write_text(self.acknowledged + '\n')
+            self.assertEqual(post(route, payload, 422)['exitCode'], 2)
+            token_file.write_text(self.final_token + '\n')
+            digest.write_text('0' * 64 + '\n')
+            refused = self.cli(release_digest='0' * 64)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(post(route, payload, 422)['exitCode'], refused.returncode)
+            digest.write_text(self.global_pin + '\n')
+            self.assertEqual((self.authority_files(), digest.read_bytes(), token_file.read_bytes(),
+                              self.password_file.read_bytes()), before)
 
     def test_installed_read_metadata_cbc(self):
         self.read_cell()

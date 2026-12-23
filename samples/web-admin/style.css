@@ -55,6 +55,7 @@ button.secondary { background: transparent; border-color: #93b2a7; }
 .hint { margin: 0.6rem 0 0; font-size: 0.92rem; }
 fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.85rem; }
+.column-selectors { margin-block-start: 0.85rem; }
 .confirm { display: flex; align-items: flex-start; gap: 0.5rem; margin-block: 1.15rem; }
 .confirm input { accent-color: var(--accent); margin-top: 0.31rem; }
 .status { margin-block: 1rem; color: var(--muted); }
