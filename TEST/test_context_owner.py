@@ -163,22 +163,28 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         record = witness_custody_record(self.anchor.deployment, self.anchor.organization, token,
                                         witness_key_id(b'w' * 32).hex())
         custody = self.private('custody/current', record)
+        proposed = self.private('proposed.key', (b'n' * 32).hex().encode())
         current = self.verify(custody=custody)
         stale = self.verify(2, custody=custody, registry=old_registry, witness=old_witness)
+        preview = self.verify(custody=custody, new_witness_key=proposed)
+        expected = dict(line.split('=', 1) for line in preview.stdout.decode().splitlines())
 
         entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
                      registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
                      custodyDirectory=custody_dir.name, custodyFile=custody.name,
                      deployment=self.anchor.deployment, organization=self.anchor.organization)
-        catalog = {'witnessCheckpoints': {'current': entry, 'older': entry | {
+        rotation = entry | {'newWitnessKey': proposed.name}
+        catalog = {'witnessCheckpoints': {'verify-only': entry, 'current': rotation, 'older': rotation | {
             'registryDirectory': old_registry.name, 'witnessDirectory': old_witness.name,
         }}}
         route = '/api/witness/checkpoint-verify'
+        preview_route = '/api/witness/key-preview'
         payload = {'witnessCheckpoint': 'current', 'confirmedOffline': True}
         with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
             status, data = request('GET', '/api/catalog', **authorization)
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(data), {'witnessCheckpoints': ['current', 'older'],
+            self.assertEqual(json.loads(data), {'witnessCheckpoints': ['current', 'older', 'verify-only'],
+                                               'witnessKeyPreviews': ['current', 'older'],
                                                'databases': [], 'keys': [], 'profiles': ['aes-256-gcm', 'aes-256-cbc']})
             before = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
             self.assertEqual(post(route, payload), {'exitCode': current.returncode, 'checkpointState': 'verified'})
@@ -190,9 +196,24 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
             post(route, payload | {'confirmedOffline': False}, 400)
             post(route, payload | {'witnessCheckpoint': '../old-registry'}, 400)
             post(route, payload | {'retainedWitnessToken': token}, 400)
+            self.assertEqual(post(preview_route, payload), {
+                'exitCode': preview.returncode, 'currentKeyId': expected['current-key-id'],
+                'newKeyId': expected['new-key-id'], 'rotationDigest': expected['rotation-digest'],
+            })
+            stale_preview = post(preview_route, payload | {'witnessCheckpoint': 'older'}, 422)
+            self.assertEqual(set(stale_preview), {'error', 'exitCode'})
+            self.assertEqual(stale_preview['exitCode'], 2)
+            post(preview_route, payload | {'witnessCheckpoint': 'verify-only'}, 400)
+            post(preview_route, payload | {'newWitnessKey': proposed.name}, 400)
+            post(preview_route, payload, 401, Authorization='Bearer invalid')
+            post(preview_route, payload, 403, Origin='http://other-host.example')
+            proposed.chmod(0o644)
+            post(preview_route, payload, 400)
+            proposed.chmod(0o600)
             self.assertEqual({path.relative_to(self.root): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}, before)
             custody.write_bytes(record[:-1])
             self.assertEqual(post(route, payload, 422)['exitCode'], 1)
+            self.assertEqual(post(preview_route, payload, 422)['exitCode'], 1)
             custody.unlink()
             post(route, payload, 400)
             custody.symlink_to(self.registry_key)

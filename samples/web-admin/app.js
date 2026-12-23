@@ -9,6 +9,8 @@ const storageForm = get("storage-form");
 const storageCommitForm = get("storage-commit");
 const storageResumeForm = get("storage-resume");
 const witnessForm = get("witness-form");
+const witnessPreview = get("witness-key-preview");
+const previewFields = ["currentKeyId", "newKeyId", "rotationDigest"];
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
 const counts = ["dataRows", "metaRows", "protectedValueRows"];
@@ -23,6 +25,7 @@ let token = "";
 let approvedCheckpoint = "";
 let approvedStorageCheckpoint = "";
 let resumableCheckpoint = "";
+let previewAliases = [];
 
 function report(message = "", error = false, region = "status") {
   const status = get(region);
@@ -132,6 +135,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("config-panel").hidden = catalog.databases.length === 0;
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
+    previewAliases = catalog.witnessKeyPreviews ?? [];
     get("checkpoint-panel").hidden = !catalog.databases.length && !exports.length;
     populate("storageExport", exports, "Select a storage export");
     populate("storageSourceKey", catalog.keys, "Select the current key");
@@ -162,6 +166,9 @@ lock.addEventListener("click", () => {
   clearResume();
   storageForm.reset();
   witnessForm.reset();
+  previewAliases = [];
+  witnessPreview.hidden = true;
+  clearWitnessPreview();
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
@@ -316,8 +323,15 @@ storageResumeForm.addEventListener("submit", async (event) => {
   }
 });
 
+function clearWitnessPreview() {
+  get("witness-preview-result").hidden = true;
+  previewFields.forEach((id) => { get(id).textContent = ""; });
+}
+
 witnessForm.addEventListener("input", (event) => {
   if (event.target.id !== "witness-confirmed") get("witness-confirmed").checked = false;
+  witnessPreview.hidden = !previewAliases.includes(get("witness-checkpoint").value);
+  clearWitnessPreview();
   report("", false, "witness-status");
 });
 
@@ -327,11 +341,18 @@ witnessForm.addEventListener("submit", async (event) => {
     witnessCheckpoint: get("witness-checkpoint").value,
     confirmedOffline: get("witness-confirmed").checked,
   };
+  const preview = event.submitter === witnessPreview;
   busy(true);
-  report("Verifying witness checkpoint…", false, "witness-status");
+  clearWitnessPreview();
+  report(preview ? "Preparing key rotation preview…" : "Verifying witness checkpoint…", false, "witness-status");
   try {
-    await api("/api/witness/checkpoint-verify", request);
-    report("Witness checkpoint verified.", false, "witness-status");
+    const result = await api(preview ? "/api/witness/key-preview" : "/api/witness/checkpoint-verify", request);
+    if (preview) {
+      previewFields.forEach((id) => { get(id).textContent = result[id]; });
+      get("witness-preview-result").hidden = false;
+    }
+    report(preview ? "Rotation preview verified." : "Witness checkpoint verified.",
+           false, "witness-status");
   } catch (error) {
     report(error.message, true, "witness-status");
   } finally {

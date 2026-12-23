@@ -115,9 +115,18 @@
           <select id="witness-checkpoint" required></select>
           <label class="confirm"><input type="checkbox" id="witness-confirmed" required> I have stopped authority writers and confirmed that the custody record is current.</label>
           <button>Verify witness checkpoint</button>
+          <button id="witness-key-preview" hidden>Preview key rotation</button>
         </fieldset>
       </form>
       <p class="status" id="witness-status" role="status" aria-live="polite"></p>
+      <section id="witness-preview-result" aria-labelledby="witness-preview-title" hidden>
+        <h3 id="witness-preview-title">Rotation preview</h3>
+        <dl class="rotation-values">
+          <div><dt>Current key ID</dt><dd id="currentKeyId"></dd></div>
+          <div><dt>Proposed key ID</dt><dd id="newKeyId"></dd></div>
+          <div><dt>Rotation digest</dt><dd id="rotationDigest"></dd></div>
+        </dl>
+      </section>
     </section>
   </main>
 </body>
