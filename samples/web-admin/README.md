@@ -265,6 +265,38 @@ the verified plaintext bytes from `context-column-read`. Only a successful
 CLI read produces a download. Paths, approvals, and credentials stay on the
 host. A release-only workspace can omit the other catalog sections.
 
+## Register a released column
+
+Add a `registration` object to a completed `columnReleases` entry. Keep
+the active `ResourcesDB` in its own private directory directly under the
+workspace. Use the exact organization, storage, and document identifiers
+from the released registration. The registration key file holds the
+existing organization key and stays on the host.
+
+```json
+{
+  "catalogDirectory": "engine",
+  "registrationKey": "catalog.key",
+  "metadataProfile": "aes-256-gcm",
+  "orgResourceId": "EngineOrg",
+  "storageId": "EngineStorage",
+  "documentId": "released"
+}
+```
+
+Restart the sample. A registration-only release can omit `passwordFile`.
+Stop the engine and the catalog, release, and authority writers. In
+**Register a released column**, load and review the target, then confirm
+**Install registration**. The server pins the reviewed catalog file and
+retained release evidence. Reload the target if the catalog file is replaced
+or the retained evidence changes.
+
+After a lost response, confirm the same target again. The installed CLI
+reports an exact existing registration as present and refuses conflicting
+rows. Follow the
+[offline registration procedure](../../HERRADURAKEX_AT_REST_PLAN.md#offline-v2-registration-installation-147-phase-47)
+for catalog maintenance and engine startup.
+
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
 host-resolved path as the confirmed scope. Every API operation requires the

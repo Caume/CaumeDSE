@@ -14,6 +14,9 @@ const witnessStageForm = get("witness-stage-form");
 const witnessRetainForm = get("witness-retain-form");
 const checkpointAdvanceForm = get("checkpoint-advance-form");
 const columnReadForm = get("column-read-form");
+const columnRegisterForm = get("column-register-form");
+const registrationFields = ["catalog", "orgResourceId", "storageId", "documentId", "metadataProfile"];
+let registrationApprovalId = "";
 const checkpointApprovalFields = ["previousRevision", "approvedRevision", "approvalId"];
 const previewFields = ["currentKeyId", "newKeyId", "rotationDigest"];
 const lock = get("lock");
@@ -87,6 +90,7 @@ function busy(value) {
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
   get("column-read-fields").disabled = value;
+  get("column-register-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
   storageCommitForm.querySelector("button").disabled = value;
   storageResumeForm.querySelector("button").disabled = value;
@@ -155,6 +159,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
     const releases = catalog.columnReleases ?? [];
+    const registrations = catalog.columnRegistrations ?? [];
     previewAliases = catalog.witnessKeyPreviews ?? [];
     stageAliases = catalog.witnessKeyStages ?? [];
     retentionAliases = catalog.witnessKeyRetentions ?? [];
@@ -170,9 +175,11 @@ unlockForm.addEventListener("submit", async (event) => {
     get("witness-panel").hidden = witnesses.length === 0;
     populate("column-release", releases, "Select a released export");
     get("column-read-panel").hidden = releases.length === 0;
+    populate("registration-release", registrations, "Select a released export");
+    get("column-register-panel").hidden = registrations.length === 0;
     lock.hidden = false;
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
-        witnesses.length ? "witness-checkpoint" : "column-release").focus();
+        witnesses.length ? "witness-checkpoint" : releases.length ? "column-release" : "registration-release").focus();
     report();
   } catch (error) {
     token = "";
@@ -211,6 +218,11 @@ lock.addEventListener("click", () => {
   get("column-release").replaceChildren();
   get("column-read-panel").hidden = true;
   report("", false, "column-read-status");
+  columnRegisterForm.reset();
+  clearRegistrationTarget();
+  get("registration-release").replaceChildren();
+  get("column-register-panel").hidden = true;
+  report("", false, "registration-status");
   Object.values(storageControls).forEach((id) => get(id).replaceChildren());
   clearStorageResult();
   report("", false, "storage-status");
@@ -527,6 +539,60 @@ columnReadForm.addEventListener("submit", async (event) => {
     report("Verified cell download requested.", false, "column-read-status");
   } catch (error) {
     report(error.message, true, "column-read-status");
+  } finally {
+    confirmed.checked = false;
+    busy(false);
+    confirmed.focus();
+  }
+});
+
+function clearRegistrationTarget() {
+  registrationApprovalId = "";
+  get("registration-confirmed").checked = false;
+  get("registration-details").hidden = true;
+  registrationFields.forEach((field) => { get(`registration-${field}`).textContent = ""; });
+}
+
+get("registration-release").addEventListener("input", () => {
+  clearRegistrationTarget();
+  report("", false, "registration-status");
+});
+
+get("load-registration-target").addEventListener("click", async () => {
+  if (!get("registration-release").reportValidity()) return;
+  clearRegistrationTarget();
+  busy(true);
+  report("Loading registration target…", false, "registration-status");
+  try {
+    const target = await api("/api/columnfile/registration-target", { release: get("registration-release").value });
+    registrationApprovalId = target.approvalId;
+    registrationFields.forEach((field) => { get(`registration-${field}`).textContent = target[field]; });
+    get("registration-details").hidden = false;
+    report("", false, "registration-status");
+  } catch (error) {
+    report(error.message, true, "registration-status");
+  } finally {
+    busy(false);
+    get(registrationApprovalId ? "registration-confirmed" : "load-registration-target").focus();
+  }
+});
+
+columnRegisterForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const confirmed = get("registration-confirmed");
+  if (!registrationApprovalId || !confirmed.checked) return;
+  busy(true);
+  report("Installing registration…", false, "registration-status");
+  try {
+    await api("/api/columnfile/register", {
+      release: get("registration-release").value,
+      approvalId: registrationApprovalId,
+      confirmedOffline: true,
+      confirmedRegistration: true,
+    });
+    report("Registration present in the approved catalog.", false, "registration-status");
+  } catch (error) {
+    report(error.message, true, "registration-status");
   } finally {
     confirmed.checked = false;
     busy(false);

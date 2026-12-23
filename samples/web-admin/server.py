@@ -25,6 +25,7 @@ MAX_REQUEST = 4096
 MAX_DATABASE = 16 * 1024 * 1024
 MAX_CELL_BYTES = 256 * 1024
 MAX_RELEASE_ENVELOPE = 6 * 1024 * 1024 + 512
+MAX_CATALOG_BYTES = 256 * 1024 * 1024
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_FILES = 256
 CLI_TIMEOUT = 45
@@ -40,6 +41,7 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COLUMN_READ_ROUTE = "/api/columnfile/read"
+COLUMN_REGISTRATION_ROUTES = {"/api/columnfile/registration-target", "/api/columnfile/register"}
 WITNESS_ROUTES = {
     "/api/witness/checkpoint-verify": "context-checkpoint-verify",
     "/api/witness/key-preview": "context-witness-key-preview",
@@ -57,10 +59,16 @@ COLUMN_RELEASE_PATHS = WITNESS_PATHS | {
     "sourceExport": "--source-export",
     "publishedExport": "--published-export",
     "releaseEnvelope": "--release-envelope",
-    "passwordFile": "--password-file",
 }
+COLUMN_RELEASE_DIRECTORIES = {"registryDirectory", "witnessDirectory", "sourceExport", "publishedExport"}
 COLUMN_RELEASE_FIELDS = COLUMN_RELEASE_PATHS.keys() | {
     "deployment", "organization", "releaseDigestFile", "witnessTokenFile",
+}
+COLUMN_REGISTRATION_OPTIONS = {
+    "metadataProfile": "--metadata-profile",
+    "orgResourceId": "--org-resource-id",
+    "storageId": "--storage-id",
+    "documentId": "--document-id",
 }
 WITNESS_ANCHORS = rb"registry=[0-9a-f]{146}\ncatalog=[0-9a-f]{80}\nwitness-token=[0-9a-f]{80}\n"
 CHECKPOINT_APPROVAL = re.compile(rb"previous=([0-9a-f]{80})\napproved=([0-9a-f]{80})\n")
@@ -223,7 +231,16 @@ class Workspace:
             for field in WITNESS_PATHS.keys() | {"custodyDirectory", "newWitnessKey", "checkpointApproval"}
             if field in entry
         }
-        inputs.update(entry[field] for entry in releases for field in COLUMN_RELEASE_FIELDS - {"deployment", "organization"})
+        for entry in releases:
+            inputs.update(entry[field] for field in entry.keys() - {"deployment", "organization", "registration"})
+            if "registration" in entry:
+                inputs.update(entry["registration"][field] for field in ("catalogDirectory", "registrationKey"))
+        authority_roots = exports | {entry[field] for entry in releases for field in COLUMN_RELEASE_DIRECTORIES}
+        authority_roots.update(entry[field] for entry in entries
+                               for field in ("registryDirectory", "witnessDirectory", "custodyDirectory"))
+        if any(entry["registration"]["catalogDirectory"] in authority_roots
+               for entry in releases if "registration" in entry):
+            raise ValueError("registration catalogs must be separate from configured authorities and exports")
         if len(set(destinations)) != len(destinations) or inputs.intersection(destinations):
             raise ValueError("use a separate staging directory for each configured rotation")
         self.worker = Lock()
@@ -320,10 +337,23 @@ class Workspace:
 
     @staticmethod
     def validate_column_release(entry):
-        if not isinstance(entry, dict) or entry.keys() != COLUMN_RELEASE_FIELDS:
+        if (not isinstance(entry, dict) or not COLUMN_RELEASE_FIELDS <= entry.keys()
+                or entry.keys() - COLUMN_RELEASE_FIELDS - {"passwordFile", "registration"}
+                or not entry.keys() & {"passwordFile", "registration"}):
             raise ValueError("invalid released column catalog entry")
         validate_scope(entry)
-        names = [entry[field] for field in COLUMN_RELEASE_FIELDS - {"deployment", "organization"}]
+        names = [entry[field] for field in entry.keys() - {"deployment", "organization", "registration"}]
+        if "registration" in entry:
+            target = entry["registration"]
+            if (not isinstance(target, dict)
+                    or target.keys() != COLUMN_REGISTRATION_OPTIONS.keys() | {"catalogDirectory", "registrationKey"}
+                    or target["metadataProfile"] not in PROFILES):
+                raise ValueError("invalid column registration target")
+            for field in ("orgResourceId", "storageId", "documentId"):
+                value = target[field]
+                if not isinstance(value, str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,256}", value):
+                    raise ValueError("invalid registration identifier")
+            names.extend((target["catalogDirectory"], target["registrationKey"]))
         for name in names:
             validate_catalog_name(name)
         if len(set(names)) != len(names):
@@ -340,23 +370,52 @@ class Workspace:
         row = request["row"]
         if not isinstance(row, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", row) or int(row) > 2**63 - 1:
             raise ValueError("Row must be a positive 64-bit integer.")
-        entry = self.catalog.get("columnReleases", {}).get(request["release"])
+        entry = self.column_release(request["release"])
+        if "passwordFile" not in entry:
+            raise ValueError("This release has no configured download access.")
+        args = self.column_release_arguments(entry, "context-column-read")
+        password = private_file(self.root / entry["passwordFile"], 256)
+        return [*args, "--password-file", str(password), "--table", request["table"], "--row", row,
+                "--field", request["field"]]
+
+    def column_release(self, alias):
+        entry = self.catalog.get("columnReleases", {}).get(alias)
         if entry is None:
             raise ValueError("Select a configured column release.")
+        return entry
+
+    def column_release_arguments(self, entry, command):
         self.check_root()
-        args = [str(self.admin), "context-column-read",
+        args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
         for field, option in COLUMN_RELEASE_PATHS.items():
             path = self.root / entry[field]
-            if field in {"registryDirectory", "witnessDirectory", "sourceExport", "publishedExport"}:
+            if field in COLUMN_RELEASE_DIRECTORIES:
                 private_directory(path)
             else:
-                limit = {"releaseEnvelope": MAX_RELEASE_ENVELOPE, "passwordFile": 256}.get(field, 65)
+                limit = MAX_RELEASE_ENVELOPE if field == "releaseEnvelope" else 65
                 private_file(path, limit)
             args.extend((option, str(path)))
         return [*args, "--release-digest", private_hex_pin(self.root / entry["releaseDigestFile"], 64),
-                "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80),
-                "--table", request["table"], "--row", row, "--field", request["field"]]
+                "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)]
+
+    def column_registration(self, alias):
+        entry = self.column_release(alias)
+        if "registration" not in entry:
+            raise ValueError("This release has no configured registration target.")
+        args = self.column_release_arguments(entry, "context-column-register")
+        target = entry["registration"]
+        parent = self.root / target["catalogDirectory"]
+        private_directory(parent)
+        catalog = private_file(parent / "ResourcesDB", MAX_CATALOG_BYTES)
+        key = private_file(self.root / target["registrationKey"], 256)
+        args.extend(("--active-resources", str(catalog), "--registration-key-file", str(key)))
+        for field, flag in COLUMN_REGISTRATION_OPTIONS.items():
+            args.extend((flag, target[field]))
+        identity = catalog.stat()
+        approval = sha256(json.dumps([alias, args, identity.st_dev, identity.st_ino]).encode()).hexdigest()
+        details = {field: target[field] for field in COLUMN_REGISTRATION_OPTIONS}
+        return args, dict(details, catalog=target["catalogDirectory"], approvalId=approval)
 
     def arguments(self, request, mode):
         if (not isinstance(request, dict) or request.keys() != FIELDS
@@ -556,7 +615,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                                   if "checkpointApproval" in entry)
                 if advances:
                     witness["checkpointAdvances"] = advances
-                releases = {"columnReleases": sorted(catalog["columnReleases"])} if "columnReleases" in catalog else {}
+                releases = {}
+                if "columnReleases" in catalog:
+                    entries = catalog["columnReleases"].items()
+                    releases["columnReleases"] = sorted(alias for alias, entry in entries if "passwordFile" in entry)
+                    registrations = sorted(alias for alias, entry in entries if "registration" in entry)
+                    if registrations:
+                        releases["columnRegistrations"] = registrations
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
                            keys=sorted(catalog.get("keys", {})), **storage, **witness, **releases)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
@@ -580,7 +645,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         operation = OPERATIONS.get(self.path)
         if (not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES
-                and self.path != COLUMN_READ_ROUTE):
+                and self.path != COLUMN_READ_ROUTE and self.path not in COLUMN_REGISTRATION_ROUTES):
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -611,6 +676,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.run_checkpoint_advance(workspace, request, retain=self.path.endswith("-retain"))
             elif self.path == COLUMN_READ_ROUTE:
                 self.read_released_cell(workspace, request)
+            elif self.path in COLUMN_REGISTRATION_ROUTES:
+                self.run_column_registration(workspace, request, register=self.path.endswith("/register"))
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -828,6 +895,43 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(502, error="The CLI returned a cell larger than the supported limit.")
             return
         self.send_body(200, "application/octet-stream", cell, attachment=True)
+
+    def run_column_registration(self, workspace, request, *, register):
+        fields = {"release"}
+        if register:
+            fields.update({"approvalId", "confirmedOffline", "confirmedRegistration"})
+        if not isinstance(request, dict) or request.keys() != fields or not isinstance(request["release"], str):
+            self.reply(400, error="Select a configured column registration target.")
+            return
+        if register and (request["confirmedOffline"] is not True or request["confirmedRegistration"] is not True
+                         or not isinstance(request["approvalId"], str)):
+            self.reply(400, error="Review the target and explicitly confirm offline registration.")
+            return
+        try:
+            argv, details = workspace.column_registration(request["release"])
+        except OSError:
+            self.reply(400, error="A configured release or registration file is unavailable.")
+            return
+        except ValueError as exc:
+            self.reply(400, error=str(exc))
+            return
+        if not register:
+            self.reply(200, **details)
+            return
+        if request["approvalId"] != details["approvalId"]:
+            self.reply(409, error="The configured release or catalog target changed. Review it again.")
+            return
+        stdout = self.run_cli(workspace, argv, errors={
+            1: "The CLI could not confirm registration. Check for conflicting rows or invalid inputs before retrying.",
+            2: "The release or retained witness approval does not match the current authority.",
+            3: "Column registration is unavailable in this CLI build.",
+        })
+        if stdout is None:
+            return
+        if stdout != b"registration=present\n":
+            self.reply(502, error="The CLI returned an unexpected registration receipt.")
+            return
+        self.reply(200, exitCode=0, registration="present")
 
     def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:
