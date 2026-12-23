@@ -20,6 +20,7 @@ import test_context_column_read_cli as read_cli
 from test_context_crypto import available
 from test_context_column import PAYLOAD
 from test_context_owner import checkpoint_args, witness_custody_record, witness_key_id
+from web_admin_client import serve_web_admin
 
 
 SERVER = Path(os.environ.get('CDSE_CONTEXT_LIVE_SERVER', './CaumeDSE-debug-tests')).resolve()
@@ -526,6 +527,65 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
         published = self.published / 'ResourcesDB'
         with closing(sqlite3.connect(f'{published.as_uri()}?mode=ro', uri=True)) as db:
             return db.execute('SELECT * FROM documents WHERE id=?', (self.fields()['destination_row'],)).fetchone()
+
+    def web_registration_entry(self):
+        fields = self.fields()
+        digest = self.private('register.digest', self.global_pin.encode() + b'\n')
+        token = self.private('register.token', self.final_token.encode() + b'\n')
+        return dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                    registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                    deployment=self.anchor.deployment, organization=self.anchor.organization,
+                    sourceExport=self.source_root.name, publishedExport=self.published.name,
+                    releaseEnvelope=self.global_path.name, releaseDigestFile=digest.name,
+                    witnessTokenFile=token.name,
+                    registration=dict(catalogDirectory=self.data.name, registrationKey=self.registration_key.name,
+                                      metadataProfile=self.metadata_profile, orgResourceId=fields['organization_resource'],
+                                      storageId=fields['storage_id'], documentId=fields['destination_document']))
+
+    def test_web_admin_registers_reviewed_target_and_refuses_conflict(self):
+        active = self.initialize_catalog()
+        entry = self.web_registration_entry()
+        approved = self.approved_registration()
+        authority = self.authority_files()
+        select_alias = {'release': 'released-export'}
+        review_route = '/api/columnfile/registration-target'
+        register_route = '/api/columnfile/register'
+        with serve_web_admin(self, self.root, read_cli.ADMIN, {'columnReleases': {'released-export': entry}}) as (
+                request, authorization, post):
+            _, catalog = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(json.loads(catalog)['columnRegistrations'], ['released-export'])
+            self.assertEqual(json.loads(catalog)['columnReleases'], [])
+            before = active.read_bytes()
+            target = post(review_route, select_alias)
+            self.assertEqual({k: v for k, v in target.items() if k != 'approvalId'}, {
+                'catalog': self.data.name, 'metadataProfile': self.metadata_profile,
+                'orgResourceId': self.fields()['organization_resource'], 'storageId': self.fields()['storage_id'],
+                'documentId': self.fields()['destination_document'],
+            })
+            payload = select_alias | dict(approvalId=target['approvalId'], confirmedOffline=True,
+                                        confirmedRegistration=True)
+            post(register_route, payload, 401, Authorization='Bearer invalid')
+            post(register_route, payload, 403, Origin='http://other-host.example')
+            post(register_route, payload | {'confirmedRegistration': False}, 400)
+            post(register_route, payload | {'documentId': 'other'}, 400)
+            replacement = active.with_name('original-resources')
+            active.rename(replacement)
+            shutil.copy2(replacement, active)
+            post(register_route, payload, 409)
+            active.unlink()
+            replacement.rename(active)
+            self.assertEqual(active.read_bytes(), before)
+            for _ in range(2):
+                self.assertEqual(post(register_route, payload), {'exitCode': 0, 'registration': 'present'})
+            with closing(sqlite3.connect(active)) as db:
+                rows = db.execute('SELECT * FROM documents').fetchall()
+                self.assertEqual([row[1:] for row in rows], [approved[1:]])
+                with db:
+                    db.execute('UPDATE documents SET documentIdLookup=NULL, storageIdLookup=NULL, orgResourceIdLookup=NULL')
+            conflicting = active.read_bytes()
+            self.assertEqual(post(register_route, payload, 422)['exitCode'], 1)
+            self.assertEqual(active.read_bytes(), conflicting)
+        self.assertEqual(self.authority_files(), authority)
 
     def test_active_catalog_requires_exact_released_registration(self):
         sibling = self.published / 'sibling.sqlite'

@@ -180,6 +180,28 @@
       </form>
       <p class="status" id="column-read-status" role="status" aria-live="polite"></p>
     </section>
+    <section class="panel checkpoint" id="column-register-panel" aria-labelledby="column-register-title" hidden>
+      <h2 id="column-register-title">Register a released column</h2>
+      <form id="column-register-form">
+        <fieldset id="column-register-fields">
+          <label for="registration-release">Released export</label>
+          <select id="registration-release" required></select>
+          <button type="button" id="load-registration-target">Review registration target</button>
+          <div id="registration-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Catalog directory</dt><dd id="registration-catalog"></dd></div>
+              <div><dt>Organization</dt><dd id="registration-orgResourceId"></dd></div>
+              <div><dt>Storage</dt><dd id="registration-storageId"></dd></div>
+              <div><dt>Document</dt><dd id="registration-documentId"></dd></div>
+              <div><dt>Metadata profile</dt><dd id="registration-metadataProfile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="registration-confirmed" required> I approve this target and confirm that the engine and catalog, release, and authority writers are stopped.</label>
+            <button>Install registration</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="registration-status" role="status" aria-live="polite"></p>
+    </section>
   </main>
 </body>
 </html>
