@@ -37,6 +37,8 @@ OPERATIONS = {
 CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 VERIFY_ROUTE = "/api/witness/checkpoint-verify"
+KEY_PREVIEW_ROUTE = "/api/witness/key-preview"
+WITNESS_ROUTES = {VERIFY_ROUTE, KEY_PREVIEW_ROUTE}
 WITNESS_PATHS = {
     "registryDirectory": "--registry-directory",
     "witnessDirectory": "--witness-directory",
@@ -44,9 +46,11 @@ WITNESS_PATHS = {
     "witnessKey": "--witness-key-file",
 }
 WITNESS_FIELDS = WITNESS_PATHS.keys() | {"deployment", "organization", "custodyDirectory", "custodyFile"}
-WITNESS_RECEIPT = re.compile(
-    rb"state=checkpoint-verified\nregistry=[0-9a-f]{146}\n"
-    rb"catalog=[0-9a-f]{80}\nwitness-token=[0-9a-f]{80}\n"
+WITNESS_ANCHORS = rb"registry=[0-9a-f]{146}\ncatalog=[0-9a-f]{80}\nwitness-token=[0-9a-f]{80}\n"
+WITNESS_RECEIPT = re.compile(rb"state=checkpoint-verified\n" + WITNESS_ANCHORS)
+KEY_PREVIEW_RECEIPT = re.compile(
+    rb"state=witness-key-rotation-preview\n" + WITNESS_ANCHORS
+    + rb"current-key-id=([0-9a-f]{64})\nnew-key-id=([0-9a-f]{64})\nrotation-digest=([0-9a-f]{64})\n"
 )
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -186,17 +190,18 @@ class Workspace:
 
     @staticmethod
     def validate_witness_entry(entry):
-        if not isinstance(entry, dict) or entry.keys() != WITNESS_FIELDS:
+        if (not isinstance(entry, dict) or not WITNESS_FIELDS <= entry.keys()
+                or entry.keys() - WITNESS_FIELDS - {"newWitnessKey"}):
             raise ValueError("invalid witness checkpoint catalog entry")
         for field in ("deployment", "organization"):
             if not isinstance(entry[field], str) or not re.fullmatch(r"[0-9a-f]{32}", entry[field]):
                 raise ValueError("witness checkpoint scope requires lowercase hex identifiers")
-        for field in WITNESS_FIELDS - {"deployment", "organization"}:
+        for field in entry.keys() - {"deployment", "organization"}:
             validate_catalog_name(entry[field])
         if len({entry[field] for field in ("registryDirectory", "witnessDirectory", "custodyDirectory")}) != 3:
             raise ValueError("registry, witness, and custody directories must be separate")
 
-    def witness_arguments(self, request):
+    def witness_arguments(self, request, preview):
         if (not isinstance(request, dict) or request.keys() != {"witnessCheckpoint", "confirmedOffline"}
                 or request["confirmedOffline"] is not True or not isinstance(request["witnessCheckpoint"], str)):
             raise ValueError("select a checkpoint and confirm authority writers are stopped")
@@ -204,7 +209,8 @@ class Workspace:
         if entry is None:
             raise ValueError("select a configured witness checkpoint")
         self.check_root()
-        args = [str(self.admin), "context-checkpoint-verify",
+        command = "context-witness-key-preview" if preview else "context-checkpoint-verify"
+        args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
         for field, option in WITNESS_PATHS.items():
             path = self.root / entry[field]
@@ -216,7 +222,13 @@ class Workspace:
         custody = self.root / entry["custodyDirectory"]
         private_directory(custody)
         record = private_file(custody / entry["custodyFile"], 512)
-        return [*args, "--retained-witness-custody-file", str(record)]
+        args.extend(("--retained-witness-custody-file", str(record)))
+        if preview:
+            if "newWitnessKey" not in entry:
+                raise ValueError("This checkpoint has no configured proposed witness key.")
+            key = private_file(self.root / entry["newWitnessKey"], 65)
+            args.extend(("--new-witness-key-file", str(key)))
+        return args
 
     def arguments(self, request, mode):
         if (not isinstance(request, dict) or request.keys() != FIELDS
@@ -398,6 +410,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                 storage = {"storageExports": sorted(catalog["storageExports"])} if "storageExports" in catalog else {}
                 witness = ({"witnessCheckpoints": sorted(catalog["witnessCheckpoints"])}
                            if "witnessCheckpoints" in catalog else {})
+                previews = sorted(alias for alias, entry in catalog.get("witnessCheckpoints", {}).items()
+                                  if "newWitnessKey" in entry)
+                if previews:
+                    witness["witnessKeyPreviews"] = previews
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
                            keys=sorted(catalog.get("keys", {})), **storage, **witness)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
@@ -420,7 +436,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self.verify_host():
             return
         operation = OPERATIONS.get(self.path)
-        if not operation and self.path != VERIFY_ROUTE:
+        if not operation and self.path not in WITNESS_ROUTES:
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -445,8 +461,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(409, error="An offline admin operation is already in progress.")
             return
         try:
-            if self.path == VERIFY_ROUTE:
-                self.verify_witness_checkpoint(workspace, request)
+            if self.path in WITNESS_ROUTES:
+                self.run_witness_operation(workspace, request, preview=self.path == KEY_PREVIEW_ROUTE)
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -568,9 +584,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         data, metadata, protected = map(int, match.groups()[1:])
         return dict(dataRows=data, metaRows=metadata, protectedValueRows=protected)
 
-    def verify_witness_checkpoint(self, workspace, request):
+    def run_witness_operation(self, workspace, request, *, preview):
         try:
-            argv = workspace.witness_arguments(request)
+            argv = workspace.witness_arguments(request, preview)
         except OSError:
             self.reply(400, error="A configured authority or custody file is unavailable.")
             return
@@ -583,10 +599,15 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return
-        if not WITNESS_RECEIPT.fullmatch(stdout):
+        receipt = (KEY_PREVIEW_RECEIPT if preview else WITNESS_RECEIPT).fullmatch(stdout)
+        if not receipt:
             self.reply(502, error="The CLI returned an unexpected checkpoint result.")
             return
-        self.reply(200, exitCode=0, checkpointState="verified")
+        if preview:
+            current, proposed, digest = (value.decode("ascii") for value in receipt.groups())
+            self.reply(200, exitCode=0, currentKeyId=current, newKeyId=proposed, rotationDigest=digest)
+        else:
+            self.reply(200, exitCode=0, checkpointState="verified")
 
     def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:

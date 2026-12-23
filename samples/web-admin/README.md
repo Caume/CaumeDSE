@@ -151,6 +151,20 @@ registry, catalog, and witness tokens on the host. A stale checkpoint is
 reported as a mismatch. Check the retained record and restored pair on
 the host before retrying.
 
+### Preview witness key rotation
+
+To enable a preview for an alias, add `"newWitnessKey": "proposed-witness.key"`
+to its `witnessCheckpoints` entry and restart the sample. Store the fresh
+proposed key in that private workspace file. Select the alias, confirm
+that authority writers are stopped and custody is current, then choose
+**Preview key rotation**.
+
+The sample calls the read-only `context-witness-key-preview` command and
+displays the current key ID, proposed key ID, and rotation digest for review.
+The raw keys and witness tokens stay on the host. The preview leaves the
+checkpoint and custody files unchanged. For the separate staging and cutover
+steps, follow the [rotation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#preview-a-witness-key-rotation-147-phase-70).
+
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
 host-resolved path as the confirmed scope. Every API operation requires the
