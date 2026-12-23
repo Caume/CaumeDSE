@@ -17,6 +17,8 @@ const columnReadForm = get("column-read-form");
 const columnRegisterForm = get("column-register-form");
 const registrationFields = ["catalog", "orgResourceId", "storageId", "documentId", "metadataProfile"];
 let registrationApprovalId = "";
+let registrationAction = "";
+let unregistrationAliases = [];
 const checkpointApprovalFields = ["previousRevision", "approvedRevision", "approvalId"];
 const previewFields = ["currentKeyId", "newKeyId", "rotationDigest"];
 const lock = get("lock");
@@ -160,6 +162,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const witnesses = catalog.witnessCheckpoints ?? [];
     const releases = catalog.columnReleases ?? [];
     const registrations = catalog.columnRegistrations ?? [];
+    unregistrationAliases = catalog.columnUnregistrations ?? [];
     previewAliases = catalog.witnessKeyPreviews ?? [];
     stageAliases = catalog.witnessKeyStages ?? [];
     retentionAliases = catalog.witnessKeyRetentions ?? [];
@@ -220,6 +223,8 @@ lock.addEventListener("click", () => {
   report("", false, "column-read-status");
   columnRegisterForm.reset();
   clearRegistrationTarget();
+  unregistrationAliases = [];
+  get("load-unregistration-target").hidden = true;
   get("registration-release").replaceChildren();
   get("column-register-panel").hidden = true;
   report("", false, "registration-status");
@@ -548,6 +553,7 @@ columnReadForm.addEventListener("submit", async (event) => {
 
 function clearRegistrationTarget() {
   registrationApprovalId = "";
+  registrationAction = "";
   get("registration-confirmed").checked = false;
   get("registration-details").hidden = true;
   registrationFields.forEach((field) => { get(`registration-${field}`).textContent = ""; });
@@ -555,42 +561,55 @@ function clearRegistrationTarget() {
 
 get("registration-release").addEventListener("input", () => {
   clearRegistrationTarget();
+  get("load-unregistration-target").hidden = !unregistrationAliases.includes(get("registration-release").value);
   report("", false, "registration-status");
 });
 
-get("load-registration-target").addEventListener("click", async () => {
+async function reviewRegistrationTarget(action, button) {
   if (!get("registration-release").reportValidity()) return;
+  const removing = action === "unregister";
   clearRegistrationTarget();
   busy(true);
   report("Loading registration target…", false, "registration-status");
   try {
-    const target = await api("/api/columnfile/registration-target", { release: get("registration-release").value });
+    const route = removing ? "/api/columnfile/unregistration-target" : "/api/columnfile/registration-target";
+    const target = await api(route, { release: get("registration-release").value });
     registrationApprovalId = target.approvalId;
+    registrationAction = action;
     registrationFields.forEach((field) => { get(`registration-${field}`).textContent = target[field]; });
+    get("registration-confirmation").textContent =
+      `I approve ${removing ? "removing" : "installing"} this exact registration and confirm that the engine and catalog, release, and authority writers are stopped.`;
+    get("registration-submit").textContent = removing ? "Remove registration" : "Install registration";
     get("registration-details").hidden = false;
     report("", false, "registration-status");
   } catch (error) {
     report(error.message, true, "registration-status");
   } finally {
     busy(false);
-    get(registrationApprovalId ? "registration-confirmed" : "load-registration-target").focus();
+    get(registrationApprovalId ? "registration-confirmed" : button).focus();
   }
-});
+}
+
+get("load-registration-target").addEventListener("click", () => reviewRegistrationTarget("register", "load-registration-target"));
+get("load-unregistration-target").addEventListener("click", () => reviewRegistrationTarget("unregister", "load-unregistration-target"));
 
 columnRegisterForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const confirmed = get("registration-confirmed");
   if (!registrationApprovalId || !confirmed.checked) return;
+  const removing = registrationAction === "unregister";
+  const confirmation = removing ? "confirmedUnregistration" : "confirmedRegistration";
   busy(true);
-  report("Installing registration…", false, "registration-status");
+  report(removing ? "Removing registration…" : "Installing registration…", false, "registration-status");
   try {
-    await api("/api/columnfile/register", {
+    await api(`/api/columnfile/${registrationAction}`, {
       release: get("registration-release").value,
       approvalId: registrationApprovalId,
       confirmedOffline: true,
-      confirmedRegistration: true,
+      [confirmation]: true,
     });
-    report("Registration present in the approved catalog.", false, "registration-status");
+    report(removing ? "Registration absent from the approved catalog." : "Registration present in the approved catalog.",
+           false, "registration-status");
   } catch (error) {
     report(error.message, true, "registration-status");
   } finally {

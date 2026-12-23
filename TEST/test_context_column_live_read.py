@@ -587,6 +587,45 @@ class LiveReadTests(read_cli.ReleasedReadCommandTests):
             self.assertEqual(active.read_bytes(), conflicting)
         self.assertEqual(self.authority_files(), authority)
 
+    def test_web_admin_removes_only_the_reviewed_registration(self):
+        active = self.initialize_catalog()
+        self.change_registration()
+        entry = self.web_registration_entry()
+        opted_in = entry | {'registration': entry['registration'] | {'allowUnregister': True}}
+        catalog = {'columnReleases': {'released-export': opted_in, 'install-only': entry}}
+        source = self.published / 'ResourcesDB'
+        with closing(sqlite3.connect(f'{source.as_uri()}?mode=ro', uri=True)) as db:
+            legacy = db.execute('SELECT * FROM documents WHERE id=?', (self.fields()['source_row'],)).fetchone()
+        with closing(sqlite3.connect(active)) as db, db:
+            registration = db.execute('SELECT * FROM documents').fetchone()
+            legacy = (registration[0] + 1, *legacy[1:])
+            db.execute('INSERT INTO documents VALUES (' + ','.join('?' for _ in legacy) + ')', legacy)
+        authority = self.authority_files()
+        alias = {'release': 'released-export'}
+        review_route = '/api/columnfile/unregistration-target'
+        route = '/api/columnfile/unregister'
+        with serve_web_admin(self, self.root, read_cli.ADMIN, catalog) as (request, authorization, post):
+            _, response = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(json.loads(response)['columnUnregistrations'], ['released-export'])
+            post(review_route, {'release': 'install-only'}, 400)
+            review = post(review_route, alias)
+            install = post('/api/columnfile/registration-target', alias)
+            self.assertNotEqual(review['approvalId'], install['approvalId'])
+            self.assertEqual(review['documentId'], self.fields()['destination_document'])
+            payload = alias | dict(approvalId=review['approvalId'], confirmedOffline=True,
+                                   confirmedUnregistration=True)
+            before = active.read_bytes()
+            post(route, payload, 401, Authorization='Bearer invalid')
+            post(route, payload, 403, Origin='http://other-host.example')
+            post(route, payload | {'confirmedUnregistration': False}, 400)
+            post(route, payload | {'approvalId': install['approvalId']}, 409)
+            self.assertEqual(active.read_bytes(), before)
+            for _ in range(2):
+                self.assertEqual(post(route, payload), {'exitCode': 0, 'registration': 'absent'})
+                with closing(sqlite3.connect(active)) as db:
+                    self.assertEqual(db.execute('SELECT * FROM documents').fetchall(), [legacy])
+        self.assertEqual(self.authority_files(), authority)
+
     def test_active_catalog_requires_exact_released_registration(self):
         sibling = self.published / 'sibling.sqlite'
         self.assertEqual(sibling.read_bytes(), (self.source_root / sibling.name).read_bytes())

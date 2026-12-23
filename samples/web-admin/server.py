@@ -41,7 +41,12 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COLUMN_READ_ROUTE = "/api/columnfile/read"
-COLUMN_REGISTRATION_ROUTES = {"/api/columnfile/registration-target", "/api/columnfile/register"}
+COLUMN_REGISTRATION_ROUTES = {
+    "/api/columnfile/registration-target": ("register", False),
+    "/api/columnfile/register": ("register", True),
+    "/api/columnfile/unregistration-target": ("unregister", False),
+    "/api/columnfile/unregister": ("unregister", True),
+}
 WITNESS_ROUTES = {
     "/api/witness/checkpoint-verify": "context-checkpoint-verify",
     "/api/witness/key-preview": "context-witness-key-preview",
@@ -345,9 +350,11 @@ class Workspace:
         names = [entry[field] for field in entry.keys() - {"deployment", "organization", "registration"}]
         if "registration" in entry:
             target = entry["registration"]
+            required = COLUMN_REGISTRATION_OPTIONS.keys() | {"catalogDirectory", "registrationKey"}
             if (not isinstance(target, dict)
-                    or target.keys() != COLUMN_REGISTRATION_OPTIONS.keys() | {"catalogDirectory", "registrationKey"}
-                    or target["metadataProfile"] not in PROFILES):
+                    or not required <= target.keys() or target.keys() - required - {"allowUnregister"}
+                    or target["metadataProfile"] not in PROFILES
+                    or not isinstance(target.get("allowUnregister", False), bool)):
                 raise ValueError("invalid column registration target")
             for field in ("orgResourceId", "storageId", "documentId"):
                 value = target[field]
@@ -399,12 +406,14 @@ class Workspace:
         return [*args, "--release-digest", private_hex_pin(self.root / entry["releaseDigestFile"], 64),
                 "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)]
 
-    def column_registration(self, alias):
+    def column_registration(self, alias, action):
         entry = self.column_release(alias)
         if "registration" not in entry:
             raise ValueError("This release has no configured registration target.")
-        args = self.column_release_arguments(entry, "context-column-register")
         target = entry["registration"]
+        if action == "unregister" and not target.get("allowUnregister"):
+            raise ValueError("This release has no configured permission to remove its registration.")
+        args = self.column_release_arguments(entry, "context-column-" + action)
         parent = self.root / target["catalogDirectory"]
         private_directory(parent)
         catalog = private_file(parent / "ResourcesDB", MAX_CATALOG_BYTES)
@@ -622,6 +631,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                     registrations = sorted(alias for alias, entry in entries if "registration" in entry)
                     if registrations:
                         releases["columnRegistrations"] = registrations
+                    removals = sorted(alias for alias, entry in entries
+                                      if entry.get("registration", {}).get("allowUnregister"))
+                    if removals:
+                        releases["columnUnregistrations"] = removals
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
                            keys=sorted(catalog.get("keys", {})), **storage, **witness, **releases)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
@@ -677,7 +690,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             elif self.path == COLUMN_READ_ROUTE:
                 self.read_released_cell(workspace, request)
             elif self.path in COLUMN_REGISTRATION_ROUTES:
-                self.run_column_registration(workspace, request, register=self.path.endswith("/register"))
+                self.run_column_registration(workspace, request, *COLUMN_REGISTRATION_ROUTES[self.path])
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -896,26 +909,27 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         self.send_body(200, "application/octet-stream", cell, attachment=True)
 
-    def run_column_registration(self, workspace, request, *, register):
+    def run_column_registration(self, workspace, request, action, execute):
+        confirmation = "confirmedRegistration" if action == "register" else "confirmedUnregistration"
         fields = {"release"}
-        if register:
-            fields.update({"approvalId", "confirmedOffline", "confirmedRegistration"})
+        if execute:
+            fields.update({"approvalId", "confirmedOffline", confirmation})
         if not isinstance(request, dict) or request.keys() != fields or not isinstance(request["release"], str):
             self.reply(400, error="Select a configured column registration target.")
             return
-        if register and (request["confirmedOffline"] is not True or request["confirmedRegistration"] is not True
-                         or not isinstance(request["approvalId"], str)):
-            self.reply(400, error="Review the target and explicitly confirm offline registration.")
+        if execute and (request["confirmedOffline"] is not True or request[confirmation] is not True
+                        or not isinstance(request["approvalId"], str)):
+            self.reply(400, error="Review the target and explicitly confirm the offline catalog action.")
             return
         try:
-            argv, details = workspace.column_registration(request["release"])
+            argv, details = workspace.column_registration(request["release"], action)
         except OSError:
             self.reply(400, error="A configured release or registration file is unavailable.")
             return
         except ValueError as exc:
             self.reply(400, error=str(exc))
             return
-        if not register:
+        if not execute:
             self.reply(200, **details)
             return
         if request["approvalId"] != details["approvalId"]:
@@ -928,10 +942,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return
-        if stdout != b"registration=present\n":
+        state = "present" if action == "register" else "absent"
+        if stdout != f"registration={state}\n".encode("ascii"):
             self.reply(502, error="The CLI returned an unexpected registration receipt.")
             return
-        self.reply(200, exitCode=0, registration="present")
+        self.reply(200, exitCode=0, registration=state)
 
     def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:

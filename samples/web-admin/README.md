@@ -286,7 +286,7 @@ existing organization key and stays on the host.
 
 Restart the sample. A registration-only release can omit `passwordFile`.
 Stop the engine and the catalog, release, and authority writers. In
-**Register a released column**, load and review the target, then confirm
+**Manage a released column registration**, load and review the target, then confirm
 **Install registration**. The server pins the reviewed catalog file and
 retained release evidence. Reload the target if the catalog file is replaced
 or the retained evidence changes.
@@ -296,6 +296,20 @@ reports an exact existing registration as present and refuses conflicting
 rows. Follow the
 [offline registration procedure](../../HERRADURAKEX_AT_REST_PLAN.md#offline-v2-registration-installation-147-phase-47)
 for catalog maintenance and engine startup.
+
+## Remove a released column registration
+
+To enable removal, add `"allowUnregister": true` inside the release's
+`registration` object and restart the sample. Keep the same catalog
+target, keys, and independently retained release evidence. Stop the
+engine and the catalog, release, and authority writers.
+
+Choose **Review removal target**, check the exact target, then separately
+confirm **Remove registration**. The removal approval is specific to
+`context-column-unregister`. The CLI verifies the protected row and
+reports it absent after removing it. An exact retry reports the same
+result. Unrelated registrations and release artifacts are preserved.
+See the [offline retirement procedure](../../HERRADURAKEX_AT_REST_PLAN.md#offline-v2-registration-retirement-147-phase-49).
 
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
