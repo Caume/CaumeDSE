@@ -662,6 +662,73 @@ sys.exit(result.returncode or 1)
         self.verify(2, new_witness_key=candidate, **options)
         self.assertEqual(self.verify(**rotated).stdout, current)
 
+    def test_web_admin_retains_checkpoint_and_retries_exact_approval(self):
+        (self.root / 'custody').mkdir(mode=0o700)
+        previous = self.retained.read_text().strip()
+        scope = (self.anchor.deployment, self.anchor.organization)
+        key_id = witness_key_id(b'w' * 32).hex()
+        original = witness_custody_record(*scope, previous, key_id)
+        custody = self.private('custody/pin', original)
+        approved = self.advance(previous)
+        record = f'previous={previous}\napproved={approved}\n'.encode()
+        approval = self.private('advance.approval', record)
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     custodyDirectory='custody', custodyFile=custody.name,
+                     deployment=scope[0], organization=scope[1])
+        catalog = {'witnessCheckpoints': {
+            'current': entry | {'checkpointApproval': approval.name}, 'verify-only': entry,
+        }}
+        load = '/api/witness/checkpoint-approval'
+        retain = '/api/witness/checkpoint-retain'
+        select_alias = {'witnessCheckpoint': 'current'}
+        paths = (self.authority / 'registry.sqlite', *self.witness.iterdir(),
+                 self.registry_key, self.witness_key)
+        before = [(path.stat().st_ino, path.read_bytes()) for path in paths]
+
+        lost_output = self.private('lost-checkpoint-output', f"""#!{sys.executable}
+import subprocess
+import sys
+
+result = subprocess.run([{ADMIN!r}, *sys.argv[1:]], stdout=subprocess.DEVNULL)
+sys.exit(result.returncode or 1)
+""".encode())
+        lost_output.chmod(0o700)
+        with serve_web_admin(self, self.root, str(lost_output), catalog) as (request, authorization, post):
+            self.assertEqual(json.loads(request('GET', '/api/catalog', **authorization)[1])['checkpointAdvances'],
+                             ['current'])
+            post(load, select_alias, 401, Authorization='Bearer invalid')
+            post(load, {'witnessCheckpoint': 'verify-only'}, 400)
+            review = post(load, select_alias)
+            self.assertEqual(set(review), {'approvalId', 'previousRevision', 'approvedRevision'})
+            self.assertEqual(review['previousRevision'], str(int(previous[:16], 16)))
+            self.assertEqual(review['approvedRevision'], str(int(approved[:16], 16)))
+            self.assertNotIn(previous, json.dumps(review))
+            self.assertNotIn(approved, json.dumps(review))
+            payload = select_alias | dict(approvalId=review['approvalId'], confirmedOffline=True, confirmedRetain=True)
+            post(retain, payload, 403, Origin='http://other-host.example')
+            post(retain, payload | {'confirmedRetain': False}, 400)
+            post(retain, payload | {'approvedToken': approved}, 400)
+            approval.write_bytes(record.replace(approved.encode(), (approved[:16] + '0' * 64).encode()))
+            post(retain, payload, 409)
+            changed = post(load, select_alias)
+            self.assertEqual(post(retain, payload | {'approvalId': changed['approvalId']}, 422)['exitCode'], 2)
+            self.assertEqual(custody.read_bytes(), original)
+            approval.write_bytes(record)
+            self.assertEqual(post(retain, payload, 422)['exitCode'], 1)
+
+        self.assertEqual(custody.read_bytes(), witness_custody_record(*scope, approved, key_id))
+        retained_inode = custody.stat().st_ino
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (_, _, post):
+            self.assertEqual(post(retain, payload), review | {'exitCode': 0, 'checkpointState': 'retained'})
+            self.assertEqual(custody.stat().st_ino, retained_inode)
+            self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in paths], before)
+            self.verify(custody=custody)
+            latest = self.advance(approved, remove=True)
+            self.verify(custody=custody, transition=(approved, latest))
+            self.assertEqual(post(retain, payload, 422)['exitCode'], 2)
+            self.assertEqual(custody.read_bytes(), witness_custody_record(*scope, latest, key_id))
+
     def test_web_admin_retains_staged_witness_key_and_retries(self):
         proposed = self.private('next.key', (b'n' * 32).hex().encode())
         (self.root / 'custody').mkdir(mode=0o700)
