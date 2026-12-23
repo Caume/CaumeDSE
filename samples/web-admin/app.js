@@ -13,6 +13,7 @@ const witnessPreview = get("witness-key-preview");
 const witnessStageForm = get("witness-stage-form");
 const witnessRetainForm = get("witness-retain-form");
 const checkpointAdvanceForm = get("checkpoint-advance-form");
+const columnReadForm = get("column-read-form");
 const checkpointApprovalFields = ["previousRevision", "approvedRevision", "approvalId"];
 const previewFields = ["currentKeyId", "newKeyId", "rotationDigest"];
 const lock = get("lock");
@@ -41,7 +42,7 @@ function report(message = "", error = false, region = "status") {
   status.dataset.error = String(error);
 }
 
-async function api(path, body) {
+async function api(path, body, download = false) {
   const headers = { Authorization: `Bearer ${token}` };
   const options = { headers, credentials: "omit", redirect: "error", mode: "same-origin" };
   if (body) {
@@ -50,6 +51,12 @@ async function api(path, body) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);
+  if (download && response.ok) {
+    if (response.headers.get("Content-Type") !== "application/octet-stream") {
+      throw new Error("The server returned an unexpected download format.");
+    }
+    return response.blob();
+  }
   const result = await response.json();
   if (!response.ok) {
     const exit = Number.isInteger(result.exitCode) ? ` (exit ${result.exitCode})` : "";
@@ -79,6 +86,7 @@ function busy(value) {
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
+  get("column-read-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
   storageCommitForm.querySelector("button").disabled = value;
   storageResumeForm.querySelector("button").disabled = value;
@@ -146,6 +154,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("config-panel").hidden = catalog.databases.length === 0;
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
+    const releases = catalog.columnReleases ?? [];
     previewAliases = catalog.witnessKeyPreviews ?? [];
     stageAliases = catalog.witnessKeyStages ?? [];
     retentionAliases = catalog.witnessKeyRetentions ?? [];
@@ -159,8 +168,11 @@ unlockForm.addEventListener("submit", async (event) => {
     get("storage-panel").hidden = exports.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
+    populate("column-release", releases, "Select a released export");
+    get("column-read-panel").hidden = releases.length === 0;
     lock.hidden = false;
-    get(catalog.databases.length ? "database" : exports.length ? "storageExport" : "witness-checkpoint").focus();
+    get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
+        witnesses.length ? "witness-checkpoint" : "column-release").focus();
     report();
   } catch (error) {
     token = "";
@@ -195,6 +207,10 @@ lock.addEventListener("click", () => {
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
+  columnReadForm.reset();
+  get("column-release").replaceChildren();
+  get("column-read-panel").hidden = true;
+  report("", false, "column-read-status");
   Object.values(storageControls).forEach((id) => get(id).replaceChildren());
   clearStorageResult();
   report("", false, "storage-status");
@@ -473,6 +489,44 @@ checkpointAdvanceForm.addEventListener("submit", async (event) => {
     report("Checkpoint advance retained and verified.", false, "witness-status");
   } catch (error) {
     report(error.message, true, "witness-status");
+  } finally {
+    confirmed.checked = false;
+    busy(false);
+    confirmed.focus();
+  }
+});
+
+columnReadForm.addEventListener("input", (event) => {
+  if (event.target.id !== "column-confirmed") get("column-confirmed").checked = false;
+  report("", false, "column-read-status");
+});
+
+columnReadForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const confirmed = get("column-confirmed");
+  if (!confirmed.checked) return;
+  const request = {
+    release: get("column-release").value,
+    table: get("column-table").value,
+    row: get("column-row").value,
+    field: get("column-field").value,
+    confirmedOffline: true,
+  };
+  busy(true);
+  report("Verifying the released cell…", false, "column-read-status");
+  try {
+    const cell = await api("/api/columnfile/read", request, true);
+    const url = URL.createObjectURL(cell);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "cell.bin";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    report("Verified cell download requested.", false, "column-read-status");
+  } catch (error) {
+    report(error.message, true, "column-read-status");
   } finally {
     confirmed.checked = false;
     busy(false);

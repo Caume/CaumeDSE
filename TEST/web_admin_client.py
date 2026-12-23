@@ -27,7 +27,7 @@ def serve_web_admin(test, root, admin, catalog):
             port = int(origin.rsplit(":", 1)[1])
             authorization = {"Authorization": f"Bearer {token}"}
 
-            def request(method, path, payload=None, **headers):
+            def request(method, path, payload=None, *, download=False, **headers):
                 conn = HTTPConnection("127.0.0.1", port, timeout=60)
                 try:
                     conn.request(method, path, payload, headers)
@@ -35,17 +35,22 @@ def serve_web_admin(test, root, admin, catalog):
                     data = response.read()
                     test.assertEqual(response.getheader("Cache-Control"), "no-store")
                     test.assertEqual(response.getheader("Referrer-Policy"), "same-origin")
+                    if download and response.status == 200:
+                        test.assertEqual(response.getheader("Content-Type"), "application/octet-stream")
+                        test.assertEqual(response.getheader("Content-Disposition"), 'attachment; filename="cell.bin"')
+                        test.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
+                        return response.status, data
                     for value in (token, str(root), "fixture-source-key", "fixture-target-key", "fixture-alpha"):
                         test.assertNotIn(value.encode(), data)
                     return response.status, data
                 finally:
                     conn.close()
 
-            def post(path, payload, expected=200, **headers):
+            def post(path, payload, expected=200, *, download=False, **headers):
                 context = {"Origin": origin, "Content-Type": "application/json"} | authorization | headers
-                status, data = request("POST", path, json.dumps(payload), **context)
-                test.assertEqual(status, expected, data)
-                return json.loads(data)
+                status, data = request("POST", path, json.dumps(payload), download=download, **context)
+                test.assertEqual(status, expected, None if download else data)
+                return data if download else json.loads(data)
 
             yield request, authorization, post
         finally:

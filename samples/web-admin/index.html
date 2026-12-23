@@ -16,7 +16,7 @@
   </header>
   <main class="shell">
     <h1>Offline administration</h1>
-    <p class="intro">Verify a witness checkpoint, or verify and stage a protected export.</p>
+    <p class="intro">Verify witness checkpoints, stage protected exports, or download a verified cell.</p>
     <section class="panel" aria-labelledby="unlock-title" id="unlock-panel">
       <h2 id="unlock-title">Unlock workspace</h2>
       <form id="unlock" autocomplete="off">
@@ -162,6 +162,23 @@
           <div><dt>Rotation digest</dt><dd id="rotationDigest"></dd></div>
         </dl>
       </section>
+    </section>
+    <section class="panel checkpoint" id="column-read-panel" aria-labelledby="column-read-title" hidden>
+      <h2 id="column-read-title">Download a verified cell</h2>
+      <form id="column-read-form" autocomplete="off">
+        <fieldset id="column-read-fields">
+          <label for="column-release">Released export</label>
+          <select id="column-release" required></select>
+          <div class="fields column-selectors">
+            <div><label for="column-table">Table</label><input id="column-table" type="text" required maxlength="256"></div>
+            <div><label for="column-row">Row number</label><input id="column-row" type="text" inputmode="numeric" required pattern="[1-9][0-9]{0,18}" maxlength="19"></div>
+            <div><label for="column-field">Field</label><input id="column-field" type="text" required maxlength="256"></div>
+          </div>
+          <label class="confirm"><input id="column-confirmed" type="checkbox" required> I have stopped export writers and will save the plaintext to a private location.</label>
+          <button>Download cell</button>
+        </fieldset>
+      </form>
+      <p class="status" id="column-read-status" role="status" aria-live="polite"></p>
     </section>
   </main>
 </body>
