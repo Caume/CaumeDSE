@@ -127,6 +127,17 @@
           <button>Stage replacement witness</button>
         </fieldset>
       </form>
+      <form id="witness-retain-form" hidden>
+        <fieldset id="witness-retain-fields">
+          <h3>Retain the staged witness key</h3>
+          <p class="hint">This updates the current key ID in custody. Verify the staged witness before resuming readers.</p>
+          <label for="witness-retain-digest">Approved rotation digest</label>
+          <input id="witness-retain-digest" type="text" required pattern="[0-9a-f]{64}" maxlength="64"
+                 autocomplete="off" spellcheck="false">
+          <label class="confirm"><input type="checkbox" id="witness-retain-confirmed" required> I approve updating custody for this digest and confirm that readers, authority writers, and other custody writers are stopped.</label>
+          <button>Retain staged key ID</button>
+        </fieldset>
+      </form>
       <p class="status" id="witness-status" role="status" aria-live="polite"></p>
       <section id="witness-preview-result" aria-labelledby="witness-preview-title" hidden>
         <h3 id="witness-preview-title">Rotation details</h3>

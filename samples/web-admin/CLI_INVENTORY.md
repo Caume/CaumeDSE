@@ -5,7 +5,7 @@ Use it to plan the [sample web app's](README.md) offline operations.
 The sample implements dry runs and checkpoint staging for both ColumnFile
 and whole-storage exports, plus whole-storage checkpoint resume.
 It also verifies witness checkpoints and supports witness key rotation
-preview and staging against scoped custody records.
+preview, staging, and key ID retention against scoped custody records.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.

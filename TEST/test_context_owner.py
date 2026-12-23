@@ -662,6 +662,70 @@ sys.exit(result.returncode or 1)
         self.verify(2, new_witness_key=candidate, **options)
         self.assertEqual(self.verify(**rotated).stdout, current)
 
+    def test_web_admin_retains_staged_witness_key_and_retries(self):
+        proposed = self.private('next.key', (b'n' * 32).hex().encode())
+        (self.root / 'custody').mkdir(mode=0o700)
+        token = self.retained.read_text().strip()
+        current_id = witness_key_id(b'w' * 32).hex()
+        new_id = witness_key_id(b'n' * 32).hex()
+        scope = (self.anchor.deployment, self.anchor.organization)
+        original = witness_custody_record(*scope, token, current_id)
+        custody = self.private('custody/pin', original)
+        preview = dict(line.split('=', 1) for line in
+                       self.verify(custody=custody, new_witness_key=proposed).stdout.decode().splitlines())
+        digest = preview['rotation-digest']
+        dest = self.root / 'replacement'
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     custodyDirectory='custody', custodyFile=custody.name, deployment=scope[0],
+                     organization=scope[1], newWitnessKey=proposed.name)
+        catalog = {'witnessCheckpoints': {
+            'current': entry | {'stagingDirectory': dest.name, 'allowKeyRetention': True},
+            'stage-only': entry | {'stagingDirectory': 'other-replacement'},
+        }}
+        route = '/api/witness/key-retain'
+        payload = dict(witnessCheckpoint='current', rotationDigest=digest,
+                       confirmedOffline=True, confirmedCutover=True)
+        lost_output = self.private('lost-retention-output', f"""#!{sys.executable}
+import os
+import subprocess
+import sys
+
+args = [{ADMIN!r}, *sys.argv[1:]]
+if sys.argv[1] != 'context-witness-key-retain':
+    os.execv(args[0], args)
+result = subprocess.run(args, stdout=subprocess.DEVNULL)
+sys.exit(result.returncode or 1)
+""".encode())
+        lost_output.chmod(0o700)
+        with serve_web_admin(self, self.root, str(lost_output), catalog) as (request, authorization, post):
+            body = json.loads(request('GET', '/api/catalog', **authorization)[1])
+            self.assertEqual(body['witnessKeyRetentions'], ['current'])
+            post(route, payload, 401, Authorization='Bearer invalid')
+            post(route, payload, 403, Origin='http://other-host.example')
+            post(route, payload | {'witnessCheckpoint': 'stage-only'}, 400)
+            post(route, payload | {'confirmedCutover': False}, 400)
+            post(route, payload | {'stagingDirectory': 'anywhere'}, 400)
+            post(route, payload, 422)
+            self.assertFalse(dest.exists())
+            stage = dict(new_witness_key=proposed, stage=(dest, digest), custody=custody)
+            self.verify(**stage)
+            self.assertEqual(post(route, payload | {'rotationDigest': '0' * 64}, 422)['exitCode'], 2)
+            self.assertEqual(custody.read_bytes(), original)
+            paths = (self.authority / 'registry.sqlite', *self.witness.iterdir(), *dest.iterdir())
+            before = [(path.stat().st_ino, path.read_bytes()) for path in paths]
+            self.assertEqual(post(route, payload, 422)['exitCode'], 1)
+        self.assertEqual(custody.read_bytes(), witness_custody_record(*scope, token, new_id))
+        retained_inode = custody.stat().st_ino
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (_, _, post):
+            self.assertEqual(post(route, payload), {
+                'exitCode': 0, 'currentKeyId': current_id, 'newKeyId': new_id, 'rotationDigest': digest,
+            })
+        self.assertEqual(custody.stat().st_ino, retained_inode)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in paths], before)
+        self.verify(2, custody=custody)
+        self.verify(custody=custody, witness=dest, witness_key=proposed)
+
     def test_witness_key_retention_requires_approved_stage_and_current_pin(self):
         original_id = witness_key_id(b'w' * 32).hex().encode()
         pin = self.private('retained-key-id', original_id)

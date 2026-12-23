@@ -11,6 +11,7 @@ const storageResumeForm = get("storage-resume");
 const witnessForm = get("witness-form");
 const witnessPreview = get("witness-key-preview");
 const witnessStageForm = get("witness-stage-form");
+const witnessRetainForm = get("witness-retain-form");
 const previewFields = ["currentKeyId", "newKeyId", "rotationDigest"];
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
@@ -28,6 +29,7 @@ let approvedStorageCheckpoint = "";
 let resumableCheckpoint = "";
 let previewAliases = [];
 let stageAliases = [];
+let retentionAliases = [];
 
 function report(message = "", error = false, region = "status") {
   const status = get(region);
@@ -71,6 +73,7 @@ function busy(value) {
   get("storage-fields").disabled = value;
   get("witness-fields").disabled = value;
   get("witness-stage-fields").disabled = value;
+  get("witness-retain-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
   storageCommitForm.querySelector("button").disabled = value;
   storageResumeForm.querySelector("button").disabled = value;
@@ -140,6 +143,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const witnesses = catalog.witnessCheckpoints ?? [];
     previewAliases = catalog.witnessKeyPreviews ?? [];
     stageAliases = catalog.witnessKeyStages ?? [];
+    retentionAliases = catalog.witnessKeyRetentions ?? [];
     get("checkpoint-panel").hidden = !catalog.databases.length && !exports.length;
     populate("storageExport", exports, "Select a storage export");
     populate("storageSourceKey", catalog.keys, "Select the current key");
@@ -172,9 +176,12 @@ lock.addEventListener("click", () => {
   witnessForm.reset();
   previewAliases = [];
   stageAliases = [];
+  retentionAliases = [];
   witnessPreview.hidden = true;
   witnessStageForm.hidden = true;
   witnessStageForm.reset();
+  witnessRetainForm.hidden = true;
+  witnessRetainForm.reset();
   clearWitnessPreview();
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
@@ -345,7 +352,11 @@ witnessForm.addEventListener("input", (event) => {
   const alias = get("witness-checkpoint").value;
   witnessPreview.hidden = !previewAliases.includes(alias);
   witnessStageForm.hidden = !stageAliases.includes(alias);
-  if (event.target.id === "witness-checkpoint") witnessStageForm.reset();
+  witnessRetainForm.hidden = !retentionAliases.includes(alias);
+  if (event.target.id === "witness-checkpoint") {
+    witnessStageForm.reset();
+    witnessRetainForm.reset();
+  }
   clearWitnessPreview();
   report("", false, "witness-status");
 });
@@ -374,31 +385,36 @@ witnessForm.addEventListener("submit", async (event) => {
   }
 });
 
-witnessStageForm.addEventListener("input", (event) => {
-  if (event.target.id === "witness-stage-digest") get("witness-stage-confirmed").checked = false;
-});
+function bindWitnessApproval(form, operation, confirmation, progress, success) {
+  const digest = get(`witness-${operation}-digest`);
+  const approved = get(`witness-${operation}-confirmed`);
+  digest.addEventListener("input", () => { approved.checked = false; });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!approved.checked) return;
+    const request = {
+      witnessCheckpoint: get("witness-checkpoint").value,
+      rotationDigest: digest.value,
+      confirmedOffline: true,
+      [confirmation]: true,
+    };
+    busy(true);
+    clearWitnessPreview();
+    report(progress, false, "witness-status");
+    try {
+      showRotationDetails(await api(`/api/witness/key-${operation}`, request));
+      report(success, false, "witness-status");
+    } catch (error) {
+      report(error.message, true, "witness-status");
+    } finally {
+      approved.checked = false;
+      busy(false);
+      approved.focus();
+    }
+  });
+}
 
-witnessStageForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const confirmed = get("witness-stage-confirmed").checked;
-  if (!confirmed) return;
-  const request = {
-    witnessCheckpoint: get("witness-checkpoint").value,
-    rotationDigest: get("witness-stage-digest").value,
-    confirmedOffline: confirmed,
-    confirmedStage: confirmed,
-  };
-  busy(true);
-  clearWitnessPreview();
-  report("Staging replacement witness…", false, "witness-status");
-  try {
-    showRotationDetails(await api("/api/witness/key-stage", request));
-    report("Replacement witness staged and verified.", false, "witness-status");
-  } catch (error) {
-    report(error.message, true, "witness-status");
-  } finally {
-    get("witness-stage-confirmed").checked = false;
-    busy(false);
-    get("witness-stage-confirmed").focus();
-  }
-});
+bindWitnessApproval(witnessStageForm, "stage", "confirmedStage",
+                    "Staging replacement witness…", "Replacement witness staged and verified.");
+bindWitnessApproval(witnessRetainForm, "retain", "confirmedCutover",
+                    "Updating witness custody…", "Staged key ID retained. Verify the staged witness before resuming readers.");

@@ -40,6 +40,7 @@ WITNESS_ROUTES = {
     "/api/witness/checkpoint-verify": "context-checkpoint-verify",
     "/api/witness/key-preview": "context-witness-key-preview",
     "/api/witness/key-stage": "context-witness-key-stage",
+    "/api/witness/key-retain": "context-witness-key-retain",
 }
 WITNESS_PATHS = {
     "registryDirectory": "--registry-directory",
@@ -54,6 +55,7 @@ WITNESS_RECEIPTS = {
     "context-checkpoint-verify": re.compile(rb"state=checkpoint-verified\n" + WITNESS_ANCHORS),
     "context-witness-key-preview": re.compile(rb"state=witness-key-rotation-preview\n" + WITNESS_ANCHORS + ROTATION_FIELDS),
     "context-witness-key-stage": re.compile(rb"state=witness-key-rotation-staged\n" + WITNESS_ANCHORS + ROTATION_FIELDS),
+    "context-witness-key-retain": re.compile(rb"state=witness-key-id-retained\n" + WITNESS_ANCHORS + ROTATION_FIELDS),
 }
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -202,32 +204,38 @@ class Workspace:
     @staticmethod
     def validate_witness_entry(entry):
         if (not isinstance(entry, dict) or not WITNESS_FIELDS <= entry.keys()
-                or entry.keys() - WITNESS_FIELDS - {"newWitnessKey", "stagingDirectory"}):
+                or entry.keys() - WITNESS_FIELDS - {"newWitnessKey", "stagingDirectory", "allowKeyRetention"}):
             raise ValueError("invalid witness checkpoint catalog entry")
         for field in ("deployment", "organization"):
             if not isinstance(entry[field], str) or not re.fullmatch(r"[0-9a-f]{32}", entry[field]):
                 raise ValueError("witness checkpoint scope requires lowercase hex identifiers")
-        for field in entry.keys() - {"deployment", "organization"}:
+        for field in entry.keys() - {"deployment", "organization", "allowKeyRetention"}:
             validate_catalog_name(entry[field])
         if len({entry[field] for field in ("registryDirectory", "witnessDirectory", "custodyDirectory")}) != 3:
             raise ValueError("registry, witness, and custody directories must be separate")
         if "stagingDirectory" in entry and "newWitnessKey" not in entry:
             raise ValueError("witness staging requires a proposed key")
+        retention = entry.get("allowKeyRetention", False)
+        if not isinstance(retention, bool) or (retention and "stagingDirectory" not in entry):
+            raise ValueError("witness key retention requires explicit opt-in and a staging destination")
 
     def witness_arguments(self, request, command):
-        staging = command == "context-witness-key-stage"
+        approval = {"context-witness-key-stage": "confirmedStage",
+                    "context-witness-key-retain": "confirmedCutover"}.get(command)
         fields = {"witnessCheckpoint", "confirmedOffline"}
-        if staging:
-            fields.update({"confirmedStage", "rotationDigest"})
+        if approval:
+            fields.update({approval, "rotationDigest"})
         if (not isinstance(request, dict) or request.keys() != fields
                 or request["confirmedOffline"] is not True or not isinstance(request["witnessCheckpoint"], str)):
             raise ValueError("select a checkpoint and confirm authority writers are stopped")
-        if staging and (request["confirmedStage"] is not True or not isinstance(request["rotationDigest"], str)
-                        or not re.fullmatch(r"[0-9a-f]{64}", request["rotationDigest"])):
-            raise ValueError("supply the approved rotation digest and explicitly confirm staging")
+        if approval and (request[approval] is not True or not isinstance(request["rotationDigest"], str)
+                         or not re.fullmatch(r"[0-9a-f]{64}", request["rotationDigest"])):
+            raise ValueError("supply the approved rotation digest and explicitly confirm the operation")
         entry = self.catalog.get("witnessCheckpoints", {}).get(request["witnessCheckpoint"])
         if entry is None:
             raise ValueError("select a configured witness checkpoint")
+        if approval == "confirmedCutover" and not entry.get("allowKeyRetention"):
+            raise ValueError("This checkpoint has no configured permission to update custody.")
         self.check_root()
         args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
@@ -247,7 +255,7 @@ class Workspace:
                 raise ValueError("This checkpoint has no configured proposed witness key.")
             key = private_file(self.root / entry["newWitnessKey"], 65)
             args.extend(("--new-witness-key-file", str(key)))
-        if staging:
+        if approval:
             if "stagingDirectory" not in entry:
                 raise ValueError("This checkpoint has no configured staging destination.")
             args.extend(("--approved-rotation-digest", request["rotationDigest"],
@@ -442,6 +450,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                                  if "stagingDirectory" in entry)
                 if staging:
                     witness["witnessKeyStages"] = staging
+                retention = sorted(alias for alias, entry in catalog.get("witnessCheckpoints", {}).items()
+                                   if entry.get("allowKeyRetention"))
+                if retention:
+                    witness["witnessKeyRetentions"] = retention
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
                            keys=sorted(catalog.get("keys", {})), **storage, **witness)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
@@ -621,11 +633,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.reply(400, error=str(exc))
             return
-        staging = command == "context-witness-key-stage"
+        committing = command in {"context-witness-key-stage", "context-witness-key-retain"}
         errors = ({
-            1: "The CLI could not confirm staging. Check the inputs and retry the exact approval.",
+            1: "The CLI could not confirm the rotation operation. Check the inputs and retry the exact approval.",
             2: "The rotation approval or checkpoint conflicts with the current authority and custody.",
-        } if staging else {
+        } if committing else {
             1: "The CLI could not read or validate the configured checkpoint inputs.",
             2: "The checkpoint does not match the independently retained custody record.",
         })
@@ -638,8 +650,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         if receipt.groups():
             current, proposed, digest = (value.decode("ascii") for value in receipt.groups())
-            if staging and digest != request["rotationDigest"]:
-                self.reply(502, error="The staged receipt does not match the approved digest.")
+            if committing and digest != request["rotationDigest"]:
+                self.reply(502, error="The rotation receipt does not match the approved digest.")
                 return
             self.reply(200, exitCode=0, currentKeyId=current, newKeyId=proposed, rotationDigest=digest)
         else:

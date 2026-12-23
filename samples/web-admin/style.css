@@ -68,7 +68,7 @@ dt { color: var(--muted); font-size: 0.92rem; }
 dd { margin: 0; font-size: 1.4rem; font-weight: 700; }
 .rotation-values { grid-template-columns: 1fr; }
 .rotation-values dd { font: 0.9rem ui-monospace, monospace; overflow-wrap: anywhere; }
-#witness-stage-form { margin-block-start: 1rem; }
+#witness-stage-form, #witness-retain-form { margin-block-start: 1rem; }
 @media (max-width: 34rem) {
   .fields, dl { grid-template-columns: 1fr; }
 }

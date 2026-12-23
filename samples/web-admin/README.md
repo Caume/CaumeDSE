@@ -183,6 +183,23 @@ retained digest. The CLI confirms an existing exact staged copy and refuses a
 conflicting destination. For recovery and cutover on the host, follow the
 [staging runbook](../../HERRADURAKEX_AT_REST_PLAN.md#stage-an-approved-witness-key-rotation-147-phase-71).
 
+### Retain the staged witness key ID
+
+On the custody host, add `"allowKeyRetention": true` to the staged alias
+and restart the sample. Keep the original authority and key references,
+the staged destination, and the independently retained rotation digest
+available until the cutover receipt is confirmed.
+
+Stop readers, authority writers, and other custody writers. Select the alias,
+enter the same approved digest, and separately confirm **Retain staged key ID**.
+The CLI authenticates the staged witness and updates the key ID in the scoped
+custody record. If the response is lost, retry with the same alias and digest.
+
+Verify the staged witness with the proposed key and updated custody record
+before configuring readers to use the new pair. Follow the
+[custody publication procedure](../../HERRADURAKEX_AT_REST_PLAN.md#publish-an-approved-change-to-the-scoped-custody-record-159)
+for service configuration and restart.
+
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
 host-resolved path as the confirmed scope. Every API operation requires the
