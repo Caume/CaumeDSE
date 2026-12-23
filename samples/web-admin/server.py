@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-operator loopback sample for offline re-protection."""
+"""Single-operator loopback sample for offline CaumeDSE administration."""
 import argparse
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -36,6 +36,18 @@ OPERATIONS = {
 }
 CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
+VERIFY_ROUTE = "/api/witness/checkpoint-verify"
+WITNESS_PATHS = {
+    "registryDirectory": "--registry-directory",
+    "witnessDirectory": "--witness-directory",
+    "registryKey": "--registry-key-file",
+    "witnessKey": "--witness-key-file",
+}
+WITNESS_FIELDS = WITNESS_PATHS.keys() | {"deployment", "organization", "custodyDirectory", "custodyFile"}
+WITNESS_RECEIPT = re.compile(
+    rb"state=checkpoint-verified\nregistry=[0-9a-f]{146}\n"
+    rb"catalog=[0-9a-f]{80}\nwitness-token=[0-9a-f]{80}\n"
+)
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -81,6 +93,12 @@ def private_file(path, limit, *, minimum=1):
             or info.st_mode & 0o077 or not minimum <= info.st_size <= limit):
         raise ValueError("unsafe workspace file")
     return path
+
+
+def validate_catalog_name(name):
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", name)
+            or name in {"catalog.json", "operator.token"}):
+        raise ValueError("catalog entries must name files or directories in the workspace")
 
 
 def sync_directory(path):
@@ -138,24 +156,26 @@ class Workspace:
             raise ValueError("operator.token must contain a 32-byte URL-safe token")
         self.authorization = b"Bearer " + token
         self.catalog = json.loads(private_file(self.root / "catalog.json", 65536).read_bytes())
-        if (not isinstance(self.catalog, dict) or "keys" not in self.catalog
-                or self.catalog.keys() - {"databases", "keys", "storageExports"}):
-            raise ValueError("catalog must define keys and exports")
+        if (not isinstance(self.catalog, dict)
+                or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints"}):
+            raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
                 raise ValueError("invalid catalog section size or type")
             for alias, filename in entries.items():
                 if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", alias):
                     raise ValueError("invalid catalog alias")
-                if (not isinstance(filename, str)
-                        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", filename)
-                        or filename in {"catalog.json", "operator.token"}):
-                    raise ValueError("catalog entries must name files in the workspace")
+                if section == "witnessCheckpoints":
+                    self.validate_witness_entry(filename)
+                else:
+                    validate_catalog_name(filename)
         databases = set(self.catalog.get("databases", {}).values())
         exports = set(self.catalog.get("storageExports", {}).values())
-        keys = set(self.catalog["keys"].values())
-        if not (databases or exports) or databases & exports or keys & (databases | exports):
-            raise ValueError("configure at least one export with distinct database, storage and key entries")
+        keys = set(self.catalog.get("keys", {}).values())
+        if not (databases or exports or self.catalog.get("witnessCheckpoints")):
+            raise ValueError("configure an export or a witness checkpoint")
+        if (databases or exports) and (not keys or databases & exports or keys & (databases | exports)):
+            raise ValueError("configure distinct database, storage and key entries")
         self.worker = Lock()
         self.reviews = {}
         self.active_checkpoint = None
@@ -164,12 +184,46 @@ class Workspace:
         if private_directory(self.root) != self.identity:
             raise ValueError("workspace directory changed")
 
+    @staticmethod
+    def validate_witness_entry(entry):
+        if not isinstance(entry, dict) or entry.keys() != WITNESS_FIELDS:
+            raise ValueError("invalid witness checkpoint catalog entry")
+        for field in ("deployment", "organization"):
+            if not isinstance(entry[field], str) or not re.fullmatch(r"[0-9a-f]{32}", entry[field]):
+                raise ValueError("witness checkpoint scope requires lowercase hex identifiers")
+        for field in WITNESS_FIELDS - {"deployment", "organization"}:
+            validate_catalog_name(entry[field])
+        if len({entry[field] for field in ("registryDirectory", "witnessDirectory", "custodyDirectory")}) != 3:
+            raise ValueError("registry, witness, and custody directories must be separate")
+
+    def witness_arguments(self, request):
+        if (not isinstance(request, dict) or request.keys() != {"witnessCheckpoint", "confirmedOffline"}
+                or request["confirmedOffline"] is not True or not isinstance(request["witnessCheckpoint"], str)):
+            raise ValueError("select a checkpoint and confirm authority writers are stopped")
+        entry = self.catalog.get("witnessCheckpoints", {}).get(request["witnessCheckpoint"])
+        if entry is None:
+            raise ValueError("select a configured witness checkpoint")
+        self.check_root()
+        args = [str(self.admin), "context-checkpoint-verify",
+                "--deployment", entry["deployment"], "--organization", entry["organization"]]
+        for field, option in WITNESS_PATHS.items():
+            path = self.root / entry[field]
+            if field.endswith("Directory"):
+                private_directory(path)
+            else:
+                private_file(path, 65)
+            args.extend((option, str(path)))
+        custody = self.root / entry["custodyDirectory"]
+        private_directory(custody)
+        record = private_file(custody / entry["custodyFile"], 512)
+        return [*args, "--retained-witness-custody-file", str(record)]
+
     def arguments(self, request, mode):
         if (not isinstance(request, dict) or request.keys() != FIELDS
                 or request["confirmedOffline"] is not True
                 or any(not isinstance(request[field], str) for field in FIELDS - {"confirmedOffline"})):
             raise ValueError("choose a database, both keys, and a profile, then confirm offline scope")
-        databases, keys = self.catalog.get("databases", {}), self.catalog["keys"]
+        databases, keys = self.catalog.get("databases", {}), self.catalog.get("keys", {})
         if (request["database"] not in databases or request["sourceKey"] not in keys
                 or request["targetKey"] not in keys or request["profile"] not in PROFILES):
             raise ValueError("choose only the listed database, keys, and target profile")
@@ -201,7 +255,7 @@ class Workspace:
                 or request["confirmedOffline"] is not True
                 or any(not isinstance(request[field], str) for field in STORAGE_FIELDS - {"confirmedOffline"})):
             raise ValueError("choose a storage export, both keys and profiles, then confirm offline scope")
-        exports, keys = self.catalog.get("storageExports", {}), self.catalog["keys"]
+        exports, keys = self.catalog.get("storageExports", {}), self.catalog.get("keys", {})
         if (request["storageExport"] not in exports or request["sourceKey"] not in keys
                 or request["targetKey"] not in keys or request["sourceProfile"] not in PROFILES
                 or request["targetProfile"] not in PROFILES):
@@ -342,8 +396,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             if self.authorize():
                 catalog = self.server.workspace.catalog
                 storage = {"storageExports": sorted(catalog["storageExports"])} if "storageExports" in catalog else {}
-                self.reply(200, databases=sorted(catalog.get("databases", {})), keys=sorted(catalog["keys"]),
-                           profiles=PROFILES, **storage)
+                witness = ({"witnessCheckpoints": sorted(catalog["witnessCheckpoints"])}
+                           if "witnessCheckpoints" in catalog else {})
+                self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
+                           keys=sorted(catalog.get("keys", {})), **storage, **witness)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
             if self.authorize():
                 match = CHECKPOINT_ROUTES.fullmatch(self.path)
@@ -364,7 +420,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self.verify_host():
             return
         operation = OPERATIONS.get(self.path)
-        if not operation:
+        if not operation and self.path != VERIFY_ROUTE:
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -386,11 +442,14 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         workspace = self.server.workspace
         if not workspace.worker.acquire(blocking=False):
-            self.reply(409, error="A re-protection operation is already in progress.")
+            self.reply(409, error="An offline admin operation is already in progress.")
             return
         try:
-            with ExitStack() as resources:
-                self.run_reprotect(workspace, request, *operation, resources)
+            if self.path == VERIFY_ROUTE:
+                self.verify_witness_checkpoint(workspace, request)
+            else:
+                with ExitStack() as resources:
+                    self.run_reprotect(workspace, request, *operation, resources)
         finally:
             workspace.active_checkpoint = None
             workspace.worker.release()
@@ -509,7 +568,27 @@ class AdminHandler(BaseHTTPRequestHandler):
         data, metadata, protected = map(int, match.groups()[1:])
         return dict(dataRows=data, metaRows=metadata, protectedValueRows=protected)
 
-    def run_cli(self, workspace, argv, pass_fds, **status):
+    def verify_witness_checkpoint(self, workspace, request):
+        try:
+            argv = workspace.witness_arguments(request)
+        except OSError:
+            self.reply(400, error="A configured authority or custody file is unavailable.")
+            return
+        except ValueError as exc:
+            self.reply(400, error=str(exc))
+            return
+        stdout = self.run_cli(workspace, argv, errors={
+            1: "The CLI could not read or validate the configured checkpoint inputs.",
+            2: "The checkpoint does not match the independently retained custody record.",
+        })
+        if stdout is None:
+            return
+        if not WITNESS_RECEIPT.fullmatch(stdout):
+            self.reply(502, error="The CLI returned an unexpected checkpoint result.")
+            return
+        self.reply(200, exitCode=0, checkpointState="verified")
+
+    def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:
             result = subprocess.run(argv, cwd=workspace.root, env={"PATH": os.defpath, "LANG": "C"},
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -521,8 +600,9 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(502, error="Could not start the installed CLI.", **status)
             return None
         if result.returncode != 0:
-            self.reply(422, error="The CLI could not complete the operation. Inspect the workspace on the host.",
-                       exitCode=result.returncode, **status)
+            error = (errors or {}).get(result.returncode,
+                                       "The CLI could not complete the operation. Inspect the workspace on the host.")
+            self.reply(422, error=error, exitCode=result.returncode, **status)
             return None
         return result.stdout
 

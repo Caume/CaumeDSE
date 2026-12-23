@@ -1,4 +1,4 @@
-# Caume Data Security Engine (CaumeDSE) version 2.107.0
+# Caume Data Security Engine (CaumeDSE) version 2.108.0
 
 This is the canonical GitHub-compatible Markdown README. The legacy `README` file is kept as a compatibility pointer for tooling and distribution paths that still expect that filename.
 
@@ -3710,6 +3710,7 @@ lists installed commands, required approvals, and recovery options.
 The [web admin sample](samples/web-admin/README.md) runs offline dry runs
 and stages verified checkpoints for ColumnFile and whole-storage exports.
 It can also resume interrupted whole-storage checkpoints.
+The sample verifies witness checkpoints against independently retained custody records.
 
 CaumeDSE does not automatically migrate protected SQLite values when an
 operator changes an organization key or storage crypto profile. Use an explicit

@@ -15,8 +15,8 @@
     </div>
   </header>
   <main class="shell">
-    <h1>Offline re-protection</h1>
-    <p class="intro">Verify an offline export and stage a protected checkpoint. The source stays unchanged.</p>
+    <h1>Offline administration</h1>
+    <p class="intro">Verify a witness checkpoint, or verify and stage a protected export.</p>
     <section class="panel" aria-labelledby="unlock-title" id="unlock-panel">
       <h2 id="unlock-title">Unlock workspace</h2>
       <form id="unlock" autocomplete="off">
@@ -106,6 +106,18 @@
           <button>Stage storage checkpoint</button>
         </form>
       </div>
+    </section>
+    <section class="panel checkpoint" id="witness-panel" aria-labelledby="witness-title" hidden>
+      <h2 id="witness-title">Witness checkpoint verification</h2>
+      <form id="witness-form">
+        <fieldset id="witness-fields">
+          <label for="witness-checkpoint">Configured checkpoint</label>
+          <select id="witness-checkpoint" required></select>
+          <label class="confirm"><input type="checkbox" id="witness-confirmed" required> I have stopped authority writers and confirmed that the custody record is current.</label>
+          <button>Verify witness checkpoint</button>
+        </fieldset>
+      </form>
+      <p class="status" id="witness-status" role="status" aria-live="polite"></p>
     </section>
   </main>
 </body>

@@ -3,15 +3,17 @@
 The sample verifies offline exports with `reprotect-columnfile --dry-run`
 and `reprotect-storage --dry-run`. It can stage verified checkpoints
 with the corresponding `--commit` commands and resume interrupted
-whole-storage checkpoints with `reprotect-storage --resume`. See the
+whole-storage checkpoints with `reprotect-storage --resume`. It also
+verifies scoped witness checkpoints with `context-checkpoint-verify`. See the
 [CLI inventory](CLI_INVENTORY.md) for the remaining workflows in TODO #156.
 
 ## Set up an offline workspace
 
 Use one trusted local operator account on Linux, Python 3.10 or newer, and a
-current CaumeDSE installation. Stop writers and use a standalone SQLite
-export in rollback-journal mode. The sample accepts ColumnFiles up to
-16 MiB and runs one operation at a time, with a 45-second limit per invocation.
+current CaumeDSE installation. For re-protection, stop writers and use
+standalone SQLite exports in rollback-journal mode. The sample accepts
+ColumnFiles up to 16 MiB and runs one operation at a time, with a 45-second
+limit per invocation.
 
 Create a private workspace in a directory controlled by your account. Keep
 the workspace and its ancestors under trusted local administration and leave
@@ -108,6 +110,46 @@ that already have a web verification receipt. After a successful resume,
 status lookup verifies the refreshed receipt. An interruption before the
 binding and before snapshot are available requires a fresh staging attempt
 under a new ID. Preserve the incomplete directory for inspection.
+
+## Verify a witness checkpoint
+
+Stop registry and witness writers. Prepare consistent private authority
+directories and retrieve the current scoped record from independent custody
+using the [custody runbook](../../HERRADURAKEX_AT_REST_PLAN.md#use-a-scoped-witness-custody-record-159).
+Keep that record outside both restored authority directories. A workspace
+can be dedicated to witness verification or combine it with the export
+workflows.
+
+Add an entry in `catalog.json` and restart the sample. Replace the scope
+placeholders with the 32-character lowercase hexadecimal identifiers.
+Directory and file values are names directly under the private workspace,
+except `custodyFile`, which is a file inside `custodyDirectory`.
+Use private, separate authority and custody directories and private key
+and record files.
+
+```json
+{
+  "witnessCheckpoints": {
+    "restored-authorities": {
+      "registryDirectory": "restored-registry",
+      "witnessDirectory": "restored-witness",
+      "registryKey": "registry.key",
+      "witnessKey": "witness.key",
+      "custodyDirectory": "custody",
+      "custodyFile": "current",
+      "deployment": "<deployment-hex>",
+      "organization": "<organization-hex>"
+    }
+  }
+}
+```
+
+Select the alias in **Witness checkpoint verification**, confirm that the
+authority writers are stopped and that the custody record is current,
+and run verification. The sample reports the CLI result and keeps the
+registry, catalog, and witness tokens on the host. A stale checkpoint is
+reported as a mismatch. Check the retained record and restored pair on
+the host before retrying.
 
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the

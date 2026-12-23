@@ -20,6 +20,7 @@ import time
 import unittest
 
 import test_context_manager as manager_tests
+from web_admin_client import serve_web_admin
 
 ADMIN = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_ADMIN', './caumedse-admin')).resolve())
 PAYLOAD = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_PAYLOAD', './reprotect-fixture')).resolve())
@@ -146,6 +147,56 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
             before = [path.read_bytes() for path in paths]
             self.verify(2, registry=registry, witness=witness)
             self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_web_admin_verifies_current_and_refuses_stale_witness_checkpoint(self):
+        old_registry, old_witness = self.root / 'old-registry', self.root / 'old-witness'
+        shutil.copytree(self.authority, old_registry)
+        shutil.copytree(self.witness, old_witness)
+        old = self.retained.read_text().strip()
+        changed = self.map_store([('column/record/value', 'data', 1, 'value')], resource='column/record/value')
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        advanced = self.command('witness-advance', self.current(), self.map_current(), old, directory=self.witness)
+        self.assertEqual(advanced.returncode, 0, advanced.stderr)
+        token = advanced.stdout.decode().strip()
+        custody_dir = self.root / 'custody'
+        custody_dir.mkdir(mode=0o700)
+        record = witness_custody_record(self.anchor.deployment, self.anchor.organization, token,
+                                        witness_key_id(b'w' * 32).hex())
+        custody = self.private('custody/current', record)
+        current = self.verify(custody=custody)
+        stale = self.verify(2, custody=custody, registry=old_registry, witness=old_witness)
+
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     custodyDirectory=custody_dir.name, custodyFile=custody.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization)
+        catalog = {'witnessCheckpoints': {'current': entry, 'older': entry | {
+            'registryDirectory': old_registry.name, 'witnessDirectory': old_witness.name,
+        }}}
+        route = '/api/witness/checkpoint-verify'
+        payload = {'witnessCheckpoint': 'current', 'confirmedOffline': True}
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, data = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data), {'witnessCheckpoints': ['current', 'older'],
+                                               'databases': [], 'keys': [], 'profiles': ['aes-256-gcm', 'aes-256-cbc']})
+            before = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
+            self.assertEqual(post(route, payload), {'exitCode': current.returncode, 'checkpointState': 'verified'})
+            refused = post(route, payload | {'witnessCheckpoint': 'older'}, 422)
+            self.assertEqual(refused['exitCode'], stale.returncode)
+            self.assertNotIn('checkpointState', refused)
+            post(route, payload, 401, Authorization='Bearer invalid')
+            post(route, payload, 403, Origin='http://other-host.example')
+            post(route, payload | {'confirmedOffline': False}, 400)
+            post(route, payload | {'witnessCheckpoint': '../old-registry'}, 400)
+            post(route, payload | {'retainedWitnessToken': token}, 400)
+            self.assertEqual({path.relative_to(self.root): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}, before)
+            custody.write_bytes(record[:-1])
+            self.assertEqual(post(route, payload, 422)['exitCode'], 1)
+            custody.unlink()
+            post(route, payload, 400)
+            custody.symlink_to(self.registry_key)
+            post(route, payload, 400)
 
     def test_scoped_custody_record_refuses_stale_restore_and_invalid_inputs(self):
         key_id = witness_key_id(b'w' * 32).hex()
