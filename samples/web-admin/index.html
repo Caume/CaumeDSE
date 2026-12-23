@@ -138,6 +138,21 @@
           <button>Retain staged key ID</button>
         </fieldset>
       </form>
+      <form id="checkpoint-advance-form" hidden>
+        <fieldset id="checkpoint-advance-fields">
+          <h3>Retain a witness checkpoint advance</h3>
+          <button type="button" id="load-checkpoint-approval">Load checkpoint approval</button>
+          <div id="checkpoint-advance-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Predecessor revision</dt><dd id="previousRevision"></dd></div>
+              <div><dt>Approved successor revision</dt><dd id="approvedRevision"></dd></div>
+              <div><dt>Approval fingerprint</dt><dd id="approvalId"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="checkpoint-advance-confirmed" required> I approve retaining this exact advance and confirm that readers and authority and custody writers are stopped.</label>
+            <button>Retain checkpoint advance</button>
+          </div>
+        </fieldset>
+      </form>
       <p class="status" id="witness-status" role="status" aria-live="polite"></p>
       <section id="witness-preview-result" aria-labelledby="witness-preview-title" hidden>
         <h3 id="witness-preview-title">Rotation details</h3>

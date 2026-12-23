@@ -12,6 +12,8 @@ const witnessForm = get("witness-form");
 const witnessPreview = get("witness-key-preview");
 const witnessStageForm = get("witness-stage-form");
 const witnessRetainForm = get("witness-retain-form");
+const checkpointAdvanceForm = get("checkpoint-advance-form");
+const checkpointApprovalFields = ["previousRevision", "approvedRevision", "approvalId"];
 const previewFields = ["currentKeyId", "newKeyId", "rotationDigest"];
 const lock = get("lock");
 const selectors = ["database", "sourceKey", "targetKey", "profile"];
@@ -30,6 +32,8 @@ let resumableCheckpoint = "";
 let previewAliases = [];
 let stageAliases = [];
 let retentionAliases = [];
+let advanceAliases = [];
+let advanceApprovalId = "";
 
 function report(message = "", error = false, region = "status") {
   const status = get(region);
@@ -74,6 +78,7 @@ function busy(value) {
   get("witness-fields").disabled = value;
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
+  get("checkpoint-advance-fields").disabled = value;
   commitForm.querySelector("button").disabled = value;
   storageCommitForm.querySelector("button").disabled = value;
   storageResumeForm.querySelector("button").disabled = value;
@@ -144,6 +149,7 @@ unlockForm.addEventListener("submit", async (event) => {
     previewAliases = catalog.witnessKeyPreviews ?? [];
     stageAliases = catalog.witnessKeyStages ?? [];
     retentionAliases = catalog.witnessKeyRetentions ?? [];
+    advanceAliases = catalog.checkpointAdvances ?? [];
     get("checkpoint-panel").hidden = !catalog.databases.length && !exports.length;
     populate("storageExport", exports, "Select a storage export");
     populate("storageSourceKey", catalog.keys, "Select the current key");
@@ -177,6 +183,9 @@ lock.addEventListener("click", () => {
   previewAliases = [];
   stageAliases = [];
   retentionAliases = [];
+  advanceAliases = [];
+  checkpointAdvanceForm.hidden = true;
+  clearCheckpointApproval();
   witnessPreview.hidden = true;
   witnessStageForm.hidden = true;
   witnessStageForm.reset();
@@ -347,15 +356,24 @@ function showRotationDetails(result) {
   get("witness-preview-result").hidden = false;
 }
 
+function clearCheckpointApproval() {
+  advanceApprovalId = "";
+  checkpointAdvanceForm.reset();
+  get("checkpoint-advance-details").hidden = true;
+  checkpointApprovalFields.forEach((id) => { get(id).textContent = ""; });
+}
+
 witnessForm.addEventListener("input", (event) => {
   if (event.target.id !== "witness-confirmed") get("witness-confirmed").checked = false;
   const alias = get("witness-checkpoint").value;
   witnessPreview.hidden = !previewAliases.includes(alias);
   witnessStageForm.hidden = !stageAliases.includes(alias);
   witnessRetainForm.hidden = !retentionAliases.includes(alias);
+  checkpointAdvanceForm.hidden = !advanceAliases.includes(alias);
   if (event.target.id === "witness-checkpoint") {
     witnessStageForm.reset();
     witnessRetainForm.reset();
+    clearCheckpointApproval();
   }
   clearWitnessPreview();
   report("", false, "witness-status");
@@ -418,3 +436,46 @@ bindWitnessApproval(witnessStageForm, "stage", "confirmedStage",
                     "Staging replacement witness…", "Replacement witness staged and verified.");
 bindWitnessApproval(witnessRetainForm, "retain", "confirmedCutover",
                     "Updating witness custody…", "Staged key ID retained. Verify the staged witness before resuming readers.");
+
+get("load-checkpoint-approval").addEventListener("click", async () => {
+  clearCheckpointApproval();
+  busy(true);
+  report("Loading checkpoint approval…", false, "witness-status");
+  try {
+    const result = await api("/api/witness/checkpoint-approval", {
+      witnessCheckpoint: get("witness-checkpoint").value,
+    });
+    advanceApprovalId = result.approvalId;
+    checkpointApprovalFields.forEach((id) => { get(id).textContent = result[id]; });
+    get("checkpoint-advance-details").hidden = false;
+    report("Review the configured checkpoint advance.", false, "witness-status");
+  } catch (error) {
+    report(error.message, true, "witness-status");
+  } finally {
+    busy(false);
+    get(advanceApprovalId ? "checkpoint-advance-confirmed" : "load-checkpoint-approval").focus();
+  }
+});
+
+checkpointAdvanceForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const confirmed = get("checkpoint-advance-confirmed");
+  if (!advanceApprovalId || !confirmed.checked) return;
+  busy(true);
+  report("Retaining checkpoint advance…", false, "witness-status");
+  try {
+    await api("/api/witness/checkpoint-retain", {
+      witnessCheckpoint: get("witness-checkpoint").value,
+      approvalId: advanceApprovalId,
+      confirmedOffline: true,
+      confirmedRetain: true,
+    });
+    report("Checkpoint advance retained and verified.", false, "witness-status");
+  } catch (error) {
+    report(error.message, true, "witness-status");
+  } finally {
+    confirmed.checked = false;
+    busy(false);
+    confirmed.focus();
+  }
+});

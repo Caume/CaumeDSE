@@ -200,6 +200,33 @@ before configuring readers to use the new pair. Follow the
 [custody publication procedure](../../HERRADURAKEX_AT_REST_PLAN.md#publish-an-approved-change-to-the-scoped-custody-record-159)
 for service configuration and restart.
 
+### Retain a witness checkpoint advance
+
+Add `"checkpointApproval": "advance.approval"` to the checkpoint alias on
+the custody host and restart the sample. Create that private file directly
+under the workspace. Use this two-line format with a final newline.
+
+```text
+previous=<independently retained predecessor token>
+approved=<reviewed successor token>
+```
+
+Use the exact 80-character lowercase hexadecimal tokens and a successor
+one revision ahead. Prepare the approval from the independently retained
+predecessor and the reviewed authority advance. See the
+[custody publication procedure](../../HERRADURAKEX_AT_REST_PLAN.md#publish-an-approved-change-to-the-scoped-custody-record-159).
+
+Stop readers, authority writers, and other custody writers. Select the
+configured alias and choose **Load checkpoint approval**. Review the
+revisions and approval fingerprint, then separately confirm **Retain
+checkpoint advance**. The browser sends the fingerprint of the reviewed
+approval. The CLI checks the exact transition, including current custody,
+before changing the scoped record. Both tokens stay on the host.
+
+If the response is lost, use the same alias and approval file to retry.
+The CLI confirms the exact retained successor. If the approval file or
+catalog entry changes, load it again and review the new fingerprint.
+
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
 host-resolved path as the confirmed scope. Every API operation requires the

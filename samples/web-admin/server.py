@@ -36,6 +36,7 @@ OPERATIONS = {
 }
 CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
+CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 WITNESS_ROUTES = {
     "/api/witness/checkpoint-verify": "context-checkpoint-verify",
     "/api/witness/key-preview": "context-witness-key-preview",
@@ -50,6 +51,8 @@ WITNESS_PATHS = {
 }
 WITNESS_FIELDS = WITNESS_PATHS.keys() | {"deployment", "organization", "custodyDirectory", "custodyFile"}
 WITNESS_ANCHORS = rb"registry=[0-9a-f]{146}\ncatalog=[0-9a-f]{80}\nwitness-token=[0-9a-f]{80}\n"
+CHECKPOINT_APPROVAL = re.compile(rb"previous=([0-9a-f]{80})\napproved=([0-9a-f]{80})\n")
+CHECKPOINT_RETAINED = re.compile(rb"state=checkpoint-retained\n" + WITNESS_ANCHORS)
 ROTATION_FIELDS = rb"current-key-id=([0-9a-f]{64})\nnew-key-id=([0-9a-f]{64})\nrotation-digest=([0-9a-f]{64})\n"
 WITNESS_RECEIPTS = {
     "context-checkpoint-verify": re.compile(rb"state=checkpoint-verified\n" + WITNESS_ANCHORS),
@@ -188,7 +191,8 @@ class Workspace:
         entries = self.catalog.get("witnessCheckpoints", {}).values()
         destinations = [entry["stagingDirectory"] for entry in entries if "stagingDirectory" in entry]
         inputs = databases | exports | keys | {
-            entry[field] for entry in entries for field in WITNESS_PATHS.keys() | {"custodyDirectory", "newWitnessKey"}
+            entry[field] for entry in entries
+            for field in WITNESS_PATHS.keys() | {"custodyDirectory", "newWitnessKey", "checkpointApproval"}
             if field in entry
         }
         if len(set(destinations)) != len(destinations) or inputs.intersection(destinations):
@@ -204,7 +208,8 @@ class Workspace:
     @staticmethod
     def validate_witness_entry(entry):
         if (not isinstance(entry, dict) or not WITNESS_FIELDS <= entry.keys()
-                or entry.keys() - WITNESS_FIELDS - {"newWitnessKey", "stagingDirectory", "allowKeyRetention"}):
+                or entry.keys() - WITNESS_FIELDS - {"newWitnessKey", "stagingDirectory", "allowKeyRetention",
+                                                    "checkpointApproval"}):
             raise ValueError("invalid witness checkpoint catalog entry")
         for field in ("deployment", "organization"):
             if not isinstance(entry[field], str) or not re.fullmatch(r"[0-9a-f]{32}", entry[field]):
@@ -231,11 +236,29 @@ class Workspace:
         if approval and (request[approval] is not True or not isinstance(request["rotationDigest"], str)
                          or not re.fullmatch(r"[0-9a-f]{64}", request["rotationDigest"])):
             raise ValueError("supply the approved rotation digest and explicitly confirm the operation")
-        entry = self.catalog.get("witnessCheckpoints", {}).get(request["witnessCheckpoint"])
-        if entry is None:
-            raise ValueError("select a configured witness checkpoint")
+        entry = self.witness_entry(request["witnessCheckpoint"])
         if approval == "confirmedCutover" and not entry.get("allowKeyRetention"):
             raise ValueError("This checkpoint has no configured permission to update custody.")
+        args = self.witness_authority_arguments(entry, command)
+        if command != "context-checkpoint-verify":
+            if "newWitnessKey" not in entry:
+                raise ValueError("This checkpoint has no configured proposed witness key.")
+            key = private_file(self.root / entry["newWitnessKey"], 65)
+            args.extend(("--new-witness-key-file", str(key)))
+        if approval:
+            if "stagingDirectory" not in entry:
+                raise ValueError("This checkpoint has no configured staging destination.")
+            args.extend(("--approved-rotation-digest", request["rotationDigest"],
+                         "--staging-directory", str(self.root / entry["stagingDirectory"])))
+        return args
+
+    def witness_entry(self, alias):
+        entry = self.catalog.get("witnessCheckpoints", {}).get(alias)
+        if entry is None:
+            raise ValueError("select a configured witness checkpoint")
+        return entry
+
+    def witness_authority_arguments(self, entry, command):
         self.check_root()
         args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
@@ -249,18 +272,24 @@ class Workspace:
         custody = self.root / entry["custodyDirectory"]
         private_directory(custody)
         record = private_file(custody / entry["custodyFile"], 512)
-        args.extend(("--retained-witness-custody-file", str(record)))
-        if command != "context-checkpoint-verify":
-            if "newWitnessKey" not in entry:
-                raise ValueError("This checkpoint has no configured proposed witness key.")
-            key = private_file(self.root / entry["newWitnessKey"], 65)
-            args.extend(("--new-witness-key-file", str(key)))
-        if approval:
-            if "stagingDirectory" not in entry:
-                raise ValueError("This checkpoint has no configured staging destination.")
-            args.extend(("--approved-rotation-digest", request["rotationDigest"],
-                         "--staging-directory", str(self.root / entry["stagingDirectory"])))
-        return args
+        return [*args, "--retained-witness-custody-file", str(record)]
+
+    def checkpoint_approval(self, alias, entry):
+        self.check_root()
+        if "checkpointApproval" not in entry:
+            raise ValueError("This checkpoint has no configured advance approval.")
+        record = private_file(self.root / entry["checkpointApproval"], 256).read_bytes()
+        pair = CHECKPOINT_APPROVAL.fullmatch(record)
+        if not pair:
+            raise ValueError("The checkpoint approval file has an invalid format.")
+        previous, approved = (value.decode("ascii") for value in pair.groups())
+        predecessor, successor = int(previous[:16], 16), int(approved[:16], 16)
+        if successor != predecessor + 1:
+            raise ValueError("The checkpoint approval must advance exactly one revision.")
+        scope = json.dumps([str(self.root), alias, entry], sort_keys=True).encode("utf-8")
+        approval_id = sha256(scope + b"\n" + record).hexdigest()
+        return previous, approved, dict(approvalId=approval_id, previousRevision=str(predecessor),
+                                        approvedRevision=str(successor))
 
     def arguments(self, request, mode):
         if (not isinstance(request, dict) or request.keys() != FIELDS
@@ -454,6 +483,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                                    if entry.get("allowKeyRetention"))
                 if retention:
                     witness["witnessKeyRetentions"] = retention
+                advances = sorted(alias for alias, entry in catalog.get("witnessCheckpoints", {}).items()
+                                  if "checkpointApproval" in entry)
+                if advances:
+                    witness["checkpointAdvances"] = advances
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
                            keys=sorted(catalog.get("keys", {})), **storage, **witness)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
@@ -476,7 +509,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self.verify_host():
             return
         operation = OPERATIONS.get(self.path)
-        if not operation and self.path not in WITNESS_ROUTES:
+        if not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES:
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -503,6 +536,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         try:
             if self.path in WITNESS_ROUTES:
                 self.run_witness_operation(workspace, request, WITNESS_ROUTES[self.path])
+            elif self.path in CHECKPOINT_ADVANCE_ROUTES:
+                self.run_checkpoint_advance(workspace, request, retain=self.path.endswith("-retain"))
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -656,6 +691,49 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(200, exitCode=0, currentKeyId=current, newKeyId=proposed, rotationDigest=digest)
         else:
             self.reply(200, exitCode=0, checkpointState="verified")
+
+    def run_checkpoint_advance(self, workspace, request, *, retain):
+        fields = {"witnessCheckpoint"}
+        if retain:
+            fields.update({"confirmedOffline", "confirmedRetain", "approvalId"})
+        if (not isinstance(request, dict) or request.keys() != fields
+                or not isinstance(request["witnessCheckpoint"], str)):
+            self.reply(400, error="Select a configured checkpoint approval.")
+            return
+        if retain and (request["confirmedOffline"] is not True or request["confirmedRetain"] is not True
+                       or not isinstance(request["approvalId"], str)):
+            self.reply(400, error="Review the approval and explicitly confirm updating custody.")
+            return
+        try:
+            alias = request["witnessCheckpoint"]
+            entry = workspace.witness_entry(alias)
+            previous, approved, receipt = workspace.checkpoint_approval(alias, entry)
+            if retain:
+                if request["approvalId"] != receipt["approvalId"]:
+                    self.reply(409, error="The configured approval changed. Review it again before retaining the checkpoint.")
+                    return
+                argv = workspace.witness_authority_arguments(entry, "context-checkpoint-retain")
+        except OSError:
+            self.reply(400, error="A configured approval, authority, or custody file is unavailable.")
+            return
+        except ValueError as exc:
+            self.reply(400, error=str(exc))
+            return
+        if not retain:
+            self.reply(200, **receipt)
+            return
+        argv.extend(("--previous-witness-token", previous, "--approved-witness-token", approved))
+        stdout = self.run_cli(workspace, argv, errors={
+            1: "The CLI could not confirm checkpoint retention. Check the inputs and retry the exact approval.",
+            2: "The checkpoint approval conflicts with the current authority or custody record.",
+        })
+        if stdout is None:
+            return
+        approved_line = b"witness-token=" + approved.encode("ascii") + b"\n"
+        if not CHECKPOINT_RETAINED.fullmatch(stdout) or not stdout.endswith(approved_line):
+            self.reply(502, error="The CLI returned an unexpected retention receipt.")
+            return
+        self.reply(200, exitCode=0, checkpointState="retained", **receipt)
 
     def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:

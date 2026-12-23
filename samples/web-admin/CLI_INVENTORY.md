@@ -6,6 +6,7 @@ The sample implements dry runs and checkpoint staging for both ColumnFile
 and whole-storage exports, plus whole-storage checkpoint resume.
 It also verifies witness checkpoints and supports witness key rotation
 preview, staging, and key ID retention against scoped custody records.
+It can retain an approved checkpoint advance from a private host-side file.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
