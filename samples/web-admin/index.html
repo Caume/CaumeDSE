@@ -118,9 +118,18 @@
           <button id="witness-key-preview" hidden>Preview key rotation</button>
         </fieldset>
       </form>
+      <form id="witness-stage-form" hidden>
+        <fieldset id="witness-stage-fields">
+          <label for="witness-stage-digest">Approved rotation digest</label>
+          <input id="witness-stage-digest" type="text" required pattern="[0-9a-f]{64}" maxlength="64"
+                 autocomplete="off" spellcheck="false">
+          <label class="confirm"><input type="checkbox" id="witness-stage-confirmed" required> I approve this digest for staging, have stopped authority writers, and have confirmed that custody is current.</label>
+          <button>Stage replacement witness</button>
+        </fieldset>
+      </form>
       <p class="status" id="witness-status" role="status" aria-live="polite"></p>
       <section id="witness-preview-result" aria-labelledby="witness-preview-title" hidden>
-        <h3 id="witness-preview-title">Rotation preview</h3>
+        <h3 id="witness-preview-title">Rotation details</h3>
         <dl class="rotation-values">
           <div><dt>Current key ID</dt><dd id="currentKeyId"></dd></div>
           <div><dt>Proposed key ID</dt><dd id="newKeyId"></dd></div>

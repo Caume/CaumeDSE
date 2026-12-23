@@ -457,6 +457,71 @@ class CheckpointOwnerTests(manager_tests.ManagerTests):
         self.assertEqual(updated, witness_key_preview_output(self.current(), self.map_current(), latest,
                                                            b'w' * 32, b'n' * 32))
 
+    def test_web_admin_stages_witness_and_recovers_lost_output(self):
+        proposed = self.private('proposed.key', (b'n' * 32).hex().encode())
+        custody_dir = self.root / 'custody'
+        custody_dir.mkdir(mode=0o700)
+        token = self.retained.read_text().strip()
+        custody = self.private('custody/pin', witness_custody_record(
+            self.anchor.deployment, self.anchor.organization, token, witness_key_id(b'w' * 32).hex()))
+        dest = self.root / 'replacement-witness'
+        occupied = self.root / 'occupied'
+        occupied.mkdir(mode=0o700)
+        extra = self.private('occupied/unrelated', b'preserve')
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     custodyDirectory=custody_dir.name, custodyFile=custody.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     newWitnessKey=proposed.name)
+        catalog = {'witnessCheckpoints': {
+            'current': entry | {'stagingDirectory': dest.name},
+            'occupied': entry | {'stagingDirectory': occupied.name},
+            'preview-only': entry,
+        }}
+        route = '/api/witness/key-stage'
+        preview = self.verify(custody=custody, new_witness_key=proposed).stdout.decode()
+        expected = dict(line.split('=', 1) for line in preview.splitlines())
+        payload = dict(witnessCheckpoint='current', rotationDigest=expected['rotation-digest'],
+                       confirmedOffline=True, confirmedStage=True)
+        source = (self.authority / 'registry.sqlite', self.witness / 'witness.sqlite',
+                  self.witness / 'witness.initialized', custody, self.registry_key, self.witness_key, proposed)
+        before = [(path.stat().st_ino, path.read_bytes()) for path in source]
+        lost_output = self.private('lost-output-cli', f"""#!{sys.executable}
+import subprocess
+import sys
+
+result = subprocess.run([{ADMIN!r}, *sys.argv[1:]], stdout=subprocess.DEVNULL)
+sys.exit(result.returncode or 1)
+""".encode())
+        lost_output.chmod(0o700)
+        with serve_web_admin(self, self.root, str(lost_output), catalog) as (request, authorization, post):
+            body = json.loads(request('GET', '/api/catalog', **authorization)[1])
+            self.assertEqual(body['witnessKeyStages'], ['current', 'occupied'])
+            self.assertNotIn(dest.name, body['witnessKeyStages'])
+            post(route, payload, 401, Authorization='Bearer invalid')
+            post(route, payload, 403, Origin='http://other-host.example')
+            post(route, payload | {'confirmedStage': False}, 400)
+            post(route, payload | {'rotationDigest': 'bad-digest'}, 400)
+            post(route, payload | {'stagingDirectory': 'anything'}, 400)
+            post(route, payload | {'witnessCheckpoint': 'preview-only'}, 400)
+            self.assertEqual(post(route, payload | {'rotationDigest': '0' * 64}, 422)['exitCode'], 2)
+            self.assertEqual(post(route, payload | {'witnessCheckpoint': 'occupied'}, 422)['exitCode'], 1)
+            self.assertEqual(extra.read_bytes(), b'preserve')
+            self.assertFalse(dest.exists())
+            self.assertEqual(post(route, payload, 422)['exitCode'], 1)
+
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
+        self.assertEqual({path.name for path in dest.iterdir()}, {'witness.sqlite', 'witness.initialized'})
+        staged = [(path.stat().st_ino, path.read_bytes()) for path in sorted(dest.iterdir())]
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (_, _, post):
+            self.assertEqual(post(route, payload), {
+                'exitCode': 0, 'rotationDigest': expected['rotation-digest'],
+                'currentKeyId': expected['current-key-id'], 'newKeyId': expected['new-key-id'],
+            })
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in sorted(dest.iterdir())], staged)
+        self.assertEqual(self.verify(witness=dest, witness_key=proposed).stdout, self.verify().stdout)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in source], before)
+
     def test_witness_key_stage_preserves_history_and_recovers_after_lost_output(self):
         usage = subprocess.check_output([ADMIN, '--help'], timeout=30)
         self.assertIn(b'context-witness-key-stage --help', usage)
