@@ -162,8 +162,26 @@ that authority writers are stopped and custody is current, then choose
 The sample calls the read-only `context-witness-key-preview` command and
 displays the current key ID, proposed key ID, and rotation digest for review.
 The raw keys and witness tokens stay on the host. The preview leaves the
-checkpoint and custody files unchanged. For the separate staging and cutover
-steps, follow the [rotation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#preview-a-witness-key-rotation-147-phase-70).
+checkpoint and custody files unchanged.
+
+### Stage an approved witness key rotation
+
+Add `"stagingDirectory": "staged-witness"` to the same checkpoint alias as
+`newWitnessKey` and restart the sample. Choose an unused directory name
+directly under the workspace. Give each configured rotation its own
+destination, separate from configured authorities, custody, keys, and exports.
+
+Review and independently retain the preview digest. Select the same alias,
+enter the approved digest, and confirm that authority writers are stopped and
+custody is current. **Stage replacement witness** invokes
+`context-witness-key-stage` and shows the verified rotation receipt.
+The CLI publishes the replacement under the configured name. Keep serving
+readers from the current witness until the separate cutover is approved.
+
+After an interrupted or lost response, submit the same alias and independently
+retained digest. The CLI confirms an existing exact staged copy and refuses a
+conflicting destination. For recovery and cutover on the host, follow the
+[staging runbook](../../HERRADURAKEX_AT_REST_PLAN.md#stage-an-approved-witness-key-rotation-147-phase-71).
 
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the

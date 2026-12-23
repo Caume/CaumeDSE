@@ -36,9 +36,11 @@ OPERATIONS = {
 }
 CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
-VERIFY_ROUTE = "/api/witness/checkpoint-verify"
-KEY_PREVIEW_ROUTE = "/api/witness/key-preview"
-WITNESS_ROUTES = {VERIFY_ROUTE, KEY_PREVIEW_ROUTE}
+WITNESS_ROUTES = {
+    "/api/witness/checkpoint-verify": "context-checkpoint-verify",
+    "/api/witness/key-preview": "context-witness-key-preview",
+    "/api/witness/key-stage": "context-witness-key-stage",
+}
 WITNESS_PATHS = {
     "registryDirectory": "--registry-directory",
     "witnessDirectory": "--witness-directory",
@@ -47,11 +49,12 @@ WITNESS_PATHS = {
 }
 WITNESS_FIELDS = WITNESS_PATHS.keys() | {"deployment", "organization", "custodyDirectory", "custodyFile"}
 WITNESS_ANCHORS = rb"registry=[0-9a-f]{146}\ncatalog=[0-9a-f]{80}\nwitness-token=[0-9a-f]{80}\n"
-WITNESS_RECEIPT = re.compile(rb"state=checkpoint-verified\n" + WITNESS_ANCHORS)
-KEY_PREVIEW_RECEIPT = re.compile(
-    rb"state=witness-key-rotation-preview\n" + WITNESS_ANCHORS
-    + rb"current-key-id=([0-9a-f]{64})\nnew-key-id=([0-9a-f]{64})\nrotation-digest=([0-9a-f]{64})\n"
-)
+ROTATION_FIELDS = rb"current-key-id=([0-9a-f]{64})\nnew-key-id=([0-9a-f]{64})\nrotation-digest=([0-9a-f]{64})\n"
+WITNESS_RECEIPTS = {
+    "context-checkpoint-verify": re.compile(rb"state=checkpoint-verified\n" + WITNESS_ANCHORS),
+    "context-witness-key-preview": re.compile(rb"state=witness-key-rotation-preview\n" + WITNESS_ANCHORS + ROTATION_FIELDS),
+    "context-witness-key-stage": re.compile(rb"state=witness-key-rotation-staged\n" + WITNESS_ANCHORS + ROTATION_FIELDS),
+}
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -180,6 +183,14 @@ class Workspace:
             raise ValueError("configure an export or a witness checkpoint")
         if (databases or exports) and (not keys or databases & exports or keys & (databases | exports)):
             raise ValueError("configure distinct database, storage and key entries")
+        entries = self.catalog.get("witnessCheckpoints", {}).values()
+        destinations = [entry["stagingDirectory"] for entry in entries if "stagingDirectory" in entry]
+        inputs = databases | exports | keys | {
+            entry[field] for entry in entries for field in WITNESS_PATHS.keys() | {"custodyDirectory", "newWitnessKey"}
+            if field in entry
+        }
+        if len(set(destinations)) != len(destinations) or inputs.intersection(destinations):
+            raise ValueError("use a separate staging directory for each configured rotation")
         self.worker = Lock()
         self.reviews = {}
         self.active_checkpoint = None
@@ -191,7 +202,7 @@ class Workspace:
     @staticmethod
     def validate_witness_entry(entry):
         if (not isinstance(entry, dict) or not WITNESS_FIELDS <= entry.keys()
-                or entry.keys() - WITNESS_FIELDS - {"newWitnessKey"}):
+                or entry.keys() - WITNESS_FIELDS - {"newWitnessKey", "stagingDirectory"}):
             raise ValueError("invalid witness checkpoint catalog entry")
         for field in ("deployment", "organization"):
             if not isinstance(entry[field], str) or not re.fullmatch(r"[0-9a-f]{32}", entry[field]):
@@ -200,16 +211,24 @@ class Workspace:
             validate_catalog_name(entry[field])
         if len({entry[field] for field in ("registryDirectory", "witnessDirectory", "custodyDirectory")}) != 3:
             raise ValueError("registry, witness, and custody directories must be separate")
+        if "stagingDirectory" in entry and "newWitnessKey" not in entry:
+            raise ValueError("witness staging requires a proposed key")
 
-    def witness_arguments(self, request, preview):
-        if (not isinstance(request, dict) or request.keys() != {"witnessCheckpoint", "confirmedOffline"}
+    def witness_arguments(self, request, command):
+        staging = command == "context-witness-key-stage"
+        fields = {"witnessCheckpoint", "confirmedOffline"}
+        if staging:
+            fields.update({"confirmedStage", "rotationDigest"})
+        if (not isinstance(request, dict) or request.keys() != fields
                 or request["confirmedOffline"] is not True or not isinstance(request["witnessCheckpoint"], str)):
             raise ValueError("select a checkpoint and confirm authority writers are stopped")
+        if staging and (request["confirmedStage"] is not True or not isinstance(request["rotationDigest"], str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", request["rotationDigest"])):
+            raise ValueError("supply the approved rotation digest and explicitly confirm staging")
         entry = self.catalog.get("witnessCheckpoints", {}).get(request["witnessCheckpoint"])
         if entry is None:
             raise ValueError("select a configured witness checkpoint")
         self.check_root()
-        command = "context-witness-key-preview" if preview else "context-checkpoint-verify"
         args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
         for field, option in WITNESS_PATHS.items():
@@ -223,11 +242,16 @@ class Workspace:
         private_directory(custody)
         record = private_file(custody / entry["custodyFile"], 512)
         args.extend(("--retained-witness-custody-file", str(record)))
-        if preview:
+        if command != "context-checkpoint-verify":
             if "newWitnessKey" not in entry:
                 raise ValueError("This checkpoint has no configured proposed witness key.")
             key = private_file(self.root / entry["newWitnessKey"], 65)
             args.extend(("--new-witness-key-file", str(key)))
+        if staging:
+            if "stagingDirectory" not in entry:
+                raise ValueError("This checkpoint has no configured staging destination.")
+            args.extend(("--approved-rotation-digest", request["rotationDigest"],
+                         "--staging-directory", str(self.root / entry["stagingDirectory"])))
         return args
 
     def arguments(self, request, mode):
@@ -414,6 +438,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                                   if "newWitnessKey" in entry)
                 if previews:
                     witness["witnessKeyPreviews"] = previews
+                staging = sorted(alias for alias, entry in catalog.get("witnessCheckpoints", {}).items()
+                                 if "stagingDirectory" in entry)
+                if staging:
+                    witness["witnessKeyStages"] = staging
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
                            keys=sorted(catalog.get("keys", {})), **storage, **witness)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
@@ -462,7 +490,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         try:
             if self.path in WITNESS_ROUTES:
-                self.run_witness_operation(workspace, request, preview=self.path == KEY_PREVIEW_ROUTE)
+                self.run_witness_operation(workspace, request, WITNESS_ROUTES[self.path])
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -584,27 +612,35 @@ class AdminHandler(BaseHTTPRequestHandler):
         data, metadata, protected = map(int, match.groups()[1:])
         return dict(dataRows=data, metaRows=metadata, protectedValueRows=protected)
 
-    def run_witness_operation(self, workspace, request, *, preview):
+    def run_witness_operation(self, workspace, request, command):
         try:
-            argv = workspace.witness_arguments(request, preview)
+            argv = workspace.witness_arguments(request, command)
         except OSError:
             self.reply(400, error="A configured authority or custody file is unavailable.")
             return
         except ValueError as exc:
             self.reply(400, error=str(exc))
             return
-        stdout = self.run_cli(workspace, argv, errors={
+        staging = command == "context-witness-key-stage"
+        errors = ({
+            1: "The CLI could not confirm staging. Check the inputs and retry the exact approval.",
+            2: "The rotation approval or checkpoint conflicts with the current authority and custody.",
+        } if staging else {
             1: "The CLI could not read or validate the configured checkpoint inputs.",
             2: "The checkpoint does not match the independently retained custody record.",
         })
+        stdout = self.run_cli(workspace, argv, errors=errors)
         if stdout is None:
             return
-        receipt = (KEY_PREVIEW_RECEIPT if preview else WITNESS_RECEIPT).fullmatch(stdout)
+        receipt = WITNESS_RECEIPTS[command].fullmatch(stdout)
         if not receipt:
             self.reply(502, error="The CLI returned an unexpected checkpoint result.")
             return
-        if preview:
+        if receipt.groups():
             current, proposed, digest = (value.decode("ascii") for value in receipt.groups())
+            if staging and digest != request["rotationDigest"]:
+                self.reply(502, error="The staged receipt does not match the approved digest.")
+                return
             self.reply(200, exitCode=0, currentKeyId=current, newKeyId=proposed, rotationDigest=digest)
         else:
             self.reply(200, exitCode=0, checkpointState="verified")
