@@ -200,6 +200,69 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((self.authority_files(), digest.read_bytes(), token_file.read_bytes(),
                               self.password_file.read_bytes()), before)
 
+    def test_web_admin_prepares_revocation_without_mutating_release(self):
+        digest = self.private('release.digest', self.global_pin.encode() + b'\n')
+        token_file = self.private('release.token', self.final_token.encode() + b'\n')
+        output = self.root / 'revocation'
+        output.mkdir(mode=0o700)
+        envelope = output / 'revocation.envelope'
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     releaseEnvelope=self.global_path.name, releaseDigestFile=digest.name,
+                     witnessTokenFile=token_file.name, revocationDirectory=output.name)
+        target_route = '/api/columnfile/revocation-target'
+        prepare_route = '/api/columnfile/revocation-prepare'
+        selection = dict(release='verified-export')
+        preserved = (self.global_path, self.authority / 'registry.sqlite', digest, token_file)
+        before = self.authority_files(), tuple(path.read_bytes() for path in preserved)
+        with serve_web_admin(self, self.root, ADMIN, {'columnReleases': {'verified-export': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), dict(columnReleases=[], columnRevocations=['verified-export'], databases=[],
+                                                   keys=[], profiles=['aes-256-gcm', 'aes-256-cbc']))
+            post(target_route, selection, 401, Authorization='Bearer invalid')
+            post(target_route, selection, 403, Origin='http://other-host.example')
+            review = post(target_route, selection)
+            self.assertEqual(review, dict(releaseEnvelope=self.global_path.name, envelope='revocation/revocation.envelope',
+                                          approvalId=review['approvalId']))
+            approval = dict(selection, approvalId=review['approvalId'], confirmedOffline=True,
+                            confirmedPreparation=True)
+            post(prepare_route, approval, 401, Authorization='Bearer invalid')
+            post(prepare_route, approval, 403, Origin='http://other-host.example')
+            post(prepare_route, approval | {'confirmedOffline': False}, 400)
+            post(prepare_route, approval | {'confirmedPreparation': False}, 400)
+            post(prepare_route, approval | {'revocationEnvelope': 'another.envelope'}, 400)
+            token_file.write_text(self.acknowledged + '\n')
+            post(prepare_route, approval, 409)
+            stale = post(target_route, selection)['approvalId']
+            self.assertEqual(post(prepare_route, approval | {'approvalId': stale}, 422)['exitCode'], 2)
+            token_file.write_text(self.final_token + '\n')
+            self.assertFalse(envelope.exists())
+            original = output.rename(self.root / 'original-revocation')
+            output.mkdir(mode=0o700)
+            post(prepare_route, approval, 409)
+            output.rmdir()
+            original.rename(output)
+
+            expected = self.root / 'cli-revocation.envelope'
+            cli = self.invoke([*REVOKE, 'prepare', *self.command_options(
+                password_file=None, table=None, row=None, field=None, revocation_envelope=expected)])
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            result = post(prepare_route, approval)
+            saved = envelope.read_bytes()
+            pin = hashlib.sha256(saved).hexdigest()
+            self.assertEqual(result, dict(exitCode=0, envelope=review['envelope'], revocationDigest=pin))
+            self.assertEqual(saved, expected.read_bytes())
+            self.assertEqual(cli.stdout, f'revocation-digest={pin}\n'.encode())
+            self.assertEqual(envelope.stat().st_mode & 0o777, 0o600)
+            post(prepare_route, approval, 409)
+            self.assertEqual(envelope.read_bytes(), saved)
+            self.read_cell()
+            self.assertEqual((self.authority_files(), tuple(path.read_bytes() for path in preserved)), before)
+
     def test_installed_read_metadata_cbc(self):
         self.read_cell()
 
