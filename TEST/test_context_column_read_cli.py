@@ -225,6 +225,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                                                    keys=[], profiles=['aes-256-gcm', 'aes-256-cbc']))
             post(target_route, selection, 401, Authorization='Bearer invalid')
             post(target_route, selection, 403, Origin='http://other-host.example')
+            post('/api/columnfile/revocation-completion-target', selection, 400)
             review = post(target_route, selection)
             self.assertEqual(review, dict(releaseEnvelope=self.global_path.name, envelope='revocation/revocation.envelope',
                                           approvalId=review['approvalId']))
@@ -262,6 +263,82 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(envelope.read_bytes(), saved)
             self.read_cell()
             self.assertEqual((self.authority_files(), tuple(path.read_bytes() for path in preserved)), before)
+
+    def test_web_admin_completes_revocation_and_recovers_exact_result(self):
+        release_pin = self.private('release.digest', self.global_pin.encode() + b'\n')
+        token_file = self.private('release.token', self.final_token.encode() + b'\n')
+        output = self.root / 'revocation'
+        output.mkdir(mode=0o700)
+        envelope = output / 'revocation.envelope'
+        options = dict(password_file=None, table=None, row=None, field=None, revocation_envelope=envelope)
+        prepared = self.invoke([*REVOKE, 'prepare', *self.command_options(**options)])
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        retained = prepared.stdout.decode().strip().removeprefix('revocation-digest=')
+        digest_file = self.private('retained-revocation.digest', retained.encode() + b'\n')
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     releaseEnvelope=self.global_path.name, releaseDigestFile=release_pin.name,
+                     witnessTokenFile=token_file.name, revocationDirectory=output.name,
+                     revocationDigestFile=digest_file.name)
+        selection = dict(release='verified-export')
+        target = '/api/columnfile/revocation-completion-target'
+        complete = '/api/columnfile/revocation-complete'
+        before = self.authority_files()
+        preserved = {path: path.read_bytes() for path in (envelope, self.global_path, release_pin, digest_file)}
+
+        with serve_web_admin(self, self.root, ADMIN, {'columnReleases': {'verified-export': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['columnRevocationCompletions'], ['verified-export'])
+            preparation = post('/api/columnfile/revocation-target', selection)
+            token_file.unlink()  # Completion uses the W2 approval bound to the envelope by the CLI.
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, selection, 403, Origin='http://other-host.example')
+            review = post(target, selection)
+            self.assertEqual(review, dict(releaseEnvelope=self.global_path.name, envelope='revocation/revocation.envelope',
+                                          approvalId=review['approvalId']))
+            approval = dict(selection, approvalId=review['approvalId'], confirmedOffline=True,
+                            confirmedCompletion=True)
+            post(complete, approval, 401, Authorization='Bearer invalid')
+            post(complete, approval, 403, Origin='http://other-host.example')
+            post(complete, approval | {'confirmedOffline': False}, 400)
+            post(complete, approval | {'confirmedCompletion': False}, 400)
+            post(complete, approval | {'revocationDigest': retained}, 400)
+            post(complete, approval | {'approvalId': preparation['approvalId']}, 409)
+            digest_file.write_text('00' * 32 + '\n')
+            post(complete, approval, 400)
+            digest_file.write_bytes(preserved[digest_file])
+            saved = preserved[envelope]
+            envelope.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+            post(complete, approval, 400)
+            envelope.write_bytes(preserved[envelope])
+            self.assertEqual(self.authority_files(), before)
+            self.read_cell()
+
+            with closing(sqlite3.connect(self.witness / 'witness.sqlite')) as db:
+                db.execute('BEGIN IMMEDIATE')
+                self.assertEqual(post(complete, approval, 422)['exitCode'], 1)
+                db.rollback()
+            pending = self.authority_files()
+            self.assertNotEqual(pending[1], before[1])
+            self.assertEqual(pending[2], before[2])
+            self.assertEqual(self.cli().returncode, 2)
+
+            result = post(complete, approval)
+            after = self.authority_files()
+            self.assertEqual(result['catalog'], after[1])
+            self.assertEqual(int(result['witnessToken'][:16], 16), int(self.final_token[:16], 16) + 1)
+            self.assertEqual(post(complete, approval), result)
+            cli = self.invoke([*REVOKE, 'complete', *self.command_options(
+                **options, retained_witness_token=None, revocation_digest=retained)])
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(cli.stdout, f"catalog={result['catalog']}\nwitness-token={result['witnessToken']}\n".encode())
+            self.assertEqual(self.cli(retained_witness_token=result['witnessToken']).returncode, 2)
+            self.assertEqual(self.authority_files(), after)
+            self.assertEqual({path: path.read_bytes() for path in preserved}, preserved)
 
     def test_installed_read_metadata_cbc(self):
         self.read_cell()

@@ -21,6 +21,8 @@ let registrationApprovalId = "";
 let registrationAction = "";
 let unregistrationAliases = [];
 let revocationApprovalId = "";
+let revocationAction = "";
+let revocationCompletionAliases = [];
 const checkpointApprovalFields = ["previousRevision", "approvedRevision", "approvalId"];
 const previewFields = ["currentKeyId", "newKeyId", "rotationDigest"];
 const lock = get("lock");
@@ -166,6 +168,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const releases = catalog.columnReleases ?? [];
     const registrations = catalog.columnRegistrations ?? [];
     const revocations = catalog.columnRevocations ?? [];
+    revocationCompletionAliases = catalog.columnRevocationCompletions ?? [];
     unregistrationAliases = catalog.columnUnregistrations ?? [];
     previewAliases = catalog.witnessKeyPreviews ?? [];
     stageAliases = catalog.witnessKeyStages ?? [];
@@ -237,6 +240,8 @@ lock.addEventListener("click", () => {
   report("", false, "registration-status");
   columnRevokeForm.reset();
   clearRevocationTarget();
+  revocationCompletionAliases = [];
+  get("load-revocation-completion").hidden = true;
   get("revocation-release").replaceChildren();
   get("column-revoke-panel").hidden = true;
   report("", false, "revocation-status");
@@ -633,57 +638,83 @@ columnRegisterForm.addEventListener("submit", async (event) => {
 
 function clearRevocationTarget() {
   revocationApprovalId = "";
+  revocationAction = "";
   get("revocation-confirmed").checked = false;
   get("revocation-details").hidden = true;
   get("revocation-result").hidden = true;
-  ["revocation-source", "revocation-envelope", "revocation-digest"].forEach((id) => {
+  get("revocation-completion-result").hidden = true;
+  ["revocation-source", "revocation-envelope", "revocation-digest", "revocation-catalog",
+    "revocation-witness-token"].forEach((id) => {
     get(id).textContent = "";
   });
 }
 
 get("revocation-release").addEventListener("input", () => {
   clearRevocationTarget();
+  get("load-revocation-completion").hidden = !revocationCompletionAliases.includes(get("revocation-release").value);
   report("", false, "revocation-status");
 });
 
-get("load-revocation-target").addEventListener("click", async () => {
+async function reviewRevocationTarget(action, button) {
   const release = get("revocation-release");
   if (!release.reportValidity()) return;
   clearRevocationTarget();
   busy(true);
   report("Loading revocation target…", false, "revocation-status");
   try {
-    const target = await api("/api/columnfile/revocation-target", { release: release.value });
+    const completing = action === "complete";
+    const route = completing ? "revocation-completion-target" : "revocation-target";
+    const target = await api(`/api/columnfile/${route}`, { release: release.value });
     revocationApprovalId = target.approvalId;
+    revocationAction = action;
     get("revocation-source").textContent = target.releaseEnvelope;
     get("revocation-envelope").textContent = target.envelope;
+    const offline = "I confirm that the engine, export writers, and authority writers are stopped.";
+    get("revocation-confirmation").textContent = completing
+      ? `I approve revoking this release and have retired any registration that needs removal. ${offline}`
+      : `I approve preparing revocation for this release. ${offline}`;
+    get("revocation-submit").textContent = completing ? "Complete revocation" : "Prepare revocation";
     get("revocation-details").hidden = false;
     report("", false, "revocation-status");
   } catch (error) {
     report(error.message, true, "revocation-status");
   } finally {
     busy(false);
-    get(revocationApprovalId ? "revocation-confirmed" : "load-revocation-target").focus();
+    get(revocationApprovalId ? "revocation-confirmed" : button).focus();
   }
-});
+}
+
+get("load-revocation-target").addEventListener("click", () => reviewRevocationTarget("prepare", "load-revocation-target"));
+get("load-revocation-completion").addEventListener("click", () => reviewRevocationTarget("complete", "load-revocation-completion"));
 
 columnRevokeForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!revocationApprovalId || !get("revocation-confirmed").checked) return;
+  const action = revocationAction;
+  const completing = action === "complete";
+  const confirmation = completing ? "confirmedCompletion" : "confirmedPreparation";
   const request = {
     release: get("revocation-release").value,
     approvalId: revocationApprovalId,
     confirmedOffline: true,
-    confirmedPreparation: true,
+    [confirmation]: true,
   };
   clearRevocationTarget();
   busy(true);
-  report("Preparing revocation…", false, "revocation-status");
+  report(completing ? "Completing revocation…" : "Preparing revocation…", false, "revocation-status");
   try {
-    const result = await api("/api/columnfile/revocation-prepare", request);
-    get("revocation-digest").textContent = result.revocationDigest;
-    get("revocation-result").hidden = false;
-    report(`Revocation envelope saved at ${result.envelope}.`, false, "revocation-status");
+    const result = await api(`/api/columnfile/revocation-${action}`, request);
+    if (completing) {
+      get("revocation-catalog").textContent = result.catalog;
+      get("revocation-witness-token").textContent = result.witnessToken;
+      get("revocation-completion-result").hidden = false;
+      report("Release revoked. Retain both successor pins independently before restarting readers.",
+             false, "revocation-status");
+    } else {
+      get("revocation-digest").textContent = result.revocationDigest;
+      get("revocation-result").hidden = false;
+      report(`Revocation envelope saved at ${result.envelope}.`, false, "revocation-status");
+    }
   } catch (error) {
     report(error.message, true, "revocation-status");
   } finally {

@@ -42,12 +42,15 @@ CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COLUMN_READ_ROUTE = "/api/columnfile/read"
 COLUMN_REVOCATION_ROUTES = {
-    "/api/columnfile/revocation-target": False,
-    "/api/columnfile/revocation-prepare": True,
+    "/api/columnfile/revocation-target": ("prepare", False),
+    "/api/columnfile/revocation-prepare": ("prepare", True),
+    "/api/columnfile/revocation-completion-target": ("complete", False),
+    "/api/columnfile/revocation-complete": ("complete", True),
 }
 REVOCATION_ENVELOPE = "revocation.envelope"
 REVOCATION_ENVELOPE_MAX_BYTES = 160
 REVOCATION_RECEIPT = re.compile(rb"revocation-digest=([0-9a-f]{64})\n")
+REVOCATION_COMPLETION = re.compile(rb"catalog=([0-9a-f]{80})\nwitness-token=([0-9a-f]{80})\n")
 COLUMN_REGISTRATION_ROUTES = {
     "/api/columnfile/registration-target": ("register", False),
     "/api/columnfile/register": ("register", True),
@@ -351,9 +354,11 @@ class Workspace:
 
     @staticmethod
     def validate_column_release(entry):
+        optional = {"passwordFile", "registration", "revocationDirectory"}
         if (not isinstance(entry, dict) or not COLUMN_RELEASE_FIELDS <= entry.keys()
-                or entry.keys() - COLUMN_RELEASE_FIELDS - {"passwordFile", "registration", "revocationDirectory"}
-                or not entry.keys() & {"passwordFile", "registration", "revocationDirectory"}):
+                or entry.keys() - COLUMN_RELEASE_FIELDS - optional - {"revocationDigestFile"}
+                or not entry.keys() & optional
+                or ("revocationDigestFile" in entry and "revocationDirectory" not in entry)):
             raise ValueError("invalid released column catalog entry")
         validate_scope(entry)
         names = [entry[field] for field in entry.keys() - {"deployment", "organization", "registration"}]
@@ -400,7 +405,7 @@ class Workspace:
             raise ValueError("Select a configured column release.")
         return entry
 
-    def column_release_arguments(self, entry, command):
+    def column_release_arguments(self, entry, command, *, require_witness=True):
         self.check_root()
         args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
@@ -412,8 +417,10 @@ class Workspace:
                 limit = MAX_RELEASE_ENVELOPE if field == "releaseEnvelope" else 65
                 private_file(path, limit)
             args.extend((option, str(path)))
-        return [*args, "--release-digest", private_hex_pin(self.root / entry["releaseDigestFile"], 64),
-                "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)]
+        args.extend(("--release-digest", private_hex_pin(self.root / entry["releaseDigestFile"], 64)))
+        if require_witness:
+            args.extend(("--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)))
+        return args
 
     def column_registration(self, alias, action):
         entry = self.column_release(alias)
@@ -435,16 +442,24 @@ class Workspace:
         details = {field: target[field] for field in COLUMN_REGISTRATION_OPTIONS}
         return args, dict(details, catalog=target["catalogDirectory"], approvalId=approval)
 
-    def column_revocation(self, alias):
+    def column_revocation(self, alias, action):
         entry = self.column_release(alias)
         if "revocationDirectory" not in entry:
             raise ValueError("This release has no configured revocation destination.")
-        args = self.column_release_arguments(entry, "context-column-revoke")
-        args.insert(2, "prepare")
+        completing = action == "complete"
+        if completing and "revocationDigestFile" not in entry:
+            raise ValueError("This release is not configured for revocation completion.")
+        args = self.column_release_arguments(entry, "context-column-revoke", require_witness=not completing)
+        args.insert(2, action)
         directory = self.root / entry["revocationDirectory"]
         identity = private_directory(directory)
         envelope = directory / REVOCATION_ENVELOPE
         args.extend(("--revocation-envelope", str(envelope)))
+        if completing:
+            digest = private_hex_pin(self.root / entry["revocationDigestFile"], 64)
+            if fingerprint(private_file(envelope, REVOCATION_ENVELOPE_MAX_BYTES)) != digest:
+                raise ValueError("The revocation envelope does not match the independently retained digest.")
+            args.extend(("--revocation-digest", digest))
         approval = sha256(json.dumps([alias, args, identity]).encode()).hexdigest()
         target = str(envelope.relative_to(self.root))
         return args, envelope, dict(releaseEnvelope=entry["releaseEnvelope"], envelope=target, approvalId=approval)
@@ -661,6 +676,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                     revocations = sorted(alias for alias, entry in entries if "revocationDirectory" in entry)
                     if revocations:
                         releases["columnRevocations"] = revocations
+                    completions = sorted(alias for alias, entry in entries if "revocationDigestFile" in entry)
+                    if completions:
+                        releases["columnRevocationCompletions"] = completions
                 self.reply(200, databases=sorted(catalog.get("databases", {})), profiles=PROFILES,
                            keys=sorted(catalog.get("keys", {})), **storage, **witness, **releases)
         elif self.path.startswith(("/api/columnfile/checkpoints/", "/api/storage/checkpoints/")):
@@ -719,7 +737,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             elif self.path in COLUMN_REGISTRATION_ROUTES:
                 self.run_column_registration(workspace, request, *COLUMN_REGISTRATION_ROUTES[self.path])
             elif self.path in COLUMN_REVOCATION_ROUTES:
-                self.prepare_column_revocation(workspace, request, COLUMN_REVOCATION_ROUTES[self.path])
+                self.run_column_revocation(workspace, request, *COLUMN_REVOCATION_ROUTES[self.path])
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -977,21 +995,23 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         self.reply(200, exitCode=0, registration=state)
 
-    def prepare_column_revocation(self, workspace, request, execute):
+    def run_column_revocation(self, workspace, request, action, execute):
+        completing = action == "complete"
+        confirmation = "confirmedCompletion" if completing else "confirmedPreparation"
         fields = {"release"}
         if execute:
-            fields.update({"approvalId", "confirmedOffline", "confirmedPreparation"})
+            fields.update({"approvalId", "confirmedOffline", confirmation})
         if not isinstance(request, dict) or request.keys() != fields or not isinstance(request["release"], str):
-            self.reply(400, error="Select a configured release for revocation preparation.")
+            self.reply(400, error="Select a configured release for this revocation step.")
             return
-        if execute and (request["confirmedOffline"] is not True or request["confirmedPreparation"] is not True
+        if execute and (request["confirmedOffline"] is not True or request[confirmation] is not True
                         or not isinstance(request["approvalId"], str)):
-            self.reply(400, error="Review the release and explicitly confirm offline revocation preparation.")
+            self.reply(400, error="Review the release and explicitly confirm this offline revocation step.")
             return
         try:
-            argv, envelope, details = workspace.column_revocation(request["release"])
+            argv, envelope, details = workspace.column_revocation(request["release"], action)
         except OSError:
-            self.reply(400, error="A configured release file or revocation directory is unavailable.")
+            self.reply(400, error="A configured release or revocation artifact is unavailable.")
             return
         except ValueError as exc:
             self.reply(400, error=str(exc))
@@ -1002,19 +1022,23 @@ class AdminHandler(BaseHTTPRequestHandler):
         if request["approvalId"] != details["approvalId"]:
             self.reply(409, error="The release evidence or revocation destination changed. Review it again.")
             return
-        if os.path.lexists(envelope):
+        if not completing and os.path.lexists(envelope):
             self.reply(409, error="The revocation envelope already exists. Preserve it and inspect it on the host.")
             return
         stdout = self.run_cli(workspace, argv, errors={
-            1: "The CLI could not prepare revocation. Inspect the release and any envelope on the host.",
-            2: "The release or retained witness approval does not match the current authority.",
-            3: "Revocation preparation is unavailable in this CLI build.",
+            1: ("The CLI could not confirm completion. Preserve the approvals and retry the same completion."
+                if completing else "The CLI could not prepare revocation. Inspect the release and any envelope on the host."),
+            2: "The release or retained approval does not match the current authority.",
+            3: "This revocation step is unavailable in this CLI build.",
         })
         if stdout is None:
             return
-        receipt = REVOCATION_RECEIPT.fullmatch(stdout)
+        receipt = (REVOCATION_COMPLETION if completing else REVOCATION_RECEIPT).fullmatch(stdout)
         if not receipt:
             self.reply(502, error="The CLI returned an unexpected revocation receipt. Inspect the envelope on the host.")
+            return
+        if completing:
+            self.reply(200, exitCode=0, catalog=receipt[1].decode("ascii"), witnessToken=receipt[2].decode("ascii"))
             return
         digest = receipt[1].decode("ascii")
         try:

@@ -326,9 +326,29 @@ with the retained release evidence. Save the displayed digest independently
 of the private envelope on the host. If the browser loses the response,
 preserve the existing envelope and inspect it on the host before proceeding.
 
-The release remains readable after preparation. To finish, use the CLI and
-the independently retained digest. Retire any active registration that
-requires removal while the release is still readable. Follow the
+The release remains readable after preparation.
+
+## Complete a released column revocation
+
+Keep the engine and the export and authority writers stopped. Retire any
+active registration that requires removal while the release is still readable.
+Copy the independently retained revocation digest into a private file
+directly under the workspace. Use 64 lowercase hexadecimal digits with
+an optional final newline and set mode `0600`. Add
+`"revocationDigestFile": "retained-revocation.digest"` to the same release
+entry and restart the sample. This enables completion for that release.
+
+Choose **Review completion target**, verify the envelope paths, then
+separately approve **Complete revocation**. The worker checks the envelope
+against the retained digest and calls `context-column-revoke complete`.
+Retain the returned catalog pin and witness token independently before
+restarting readers. Update independent witness custody and rebind other
+maps as required by your deployment.
+
+If completion is interrupted or the response is lost, review and repeat
+completion with the same release, envelope, and retained digest. The CLI
+can finish an interrupted witness advance or recover the same successor
+pins. Follow the
 [witnessed release revocation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-v2-release-revocation-147-phase-50).
 
 The browser sends aliases and an offline confirmation. The worker validates
