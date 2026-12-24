@@ -13,11 +13,13 @@ const witnessPreview = get("witness-key-preview");
 const witnessStageForm = get("witness-stage-form");
 const witnessRetainForm = get("witness-retain-form");
 const checkpointAdvanceForm = get("checkpoint-advance-form");
+const columnReleasePrepForm = get("column-release-prep-form");
 const columnReadForm = get("column-read-form");
 const columnRegisterForm = get("column-register-form");
 const columnRevokeForm = get("column-revoke-form");
 const registrationFields = ["catalog", "orgResourceId", "storageId", "documentId", "metadataProfile"];
 let registrationApprovalId = "";
+let releasePrepApprovalId = "";
 let registrationAction = "";
 let unregistrationAliases = [];
 let revocationApprovalId = "";
@@ -95,6 +97,7 @@ function busy(value) {
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
+  get("column-release-prep-fields").disabled = value;
   get("column-read-fields").disabled = value;
   get("column-register-fields").disabled = value;
   get("column-revoke-fields").disabled = value;
@@ -165,6 +168,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("config-panel").hidden = catalog.databases.length === 0;
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
+    const preparations = catalog.columnReleasePreparations ?? [];
     const releases = catalog.columnReleases ?? [];
     const registrations = catalog.columnRegistrations ?? [];
     const revocations = catalog.columnRevocations ?? [];
@@ -183,6 +187,8 @@ unlockForm.addEventListener("submit", async (event) => {
     get("storage-panel").hidden = exports.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
+    populate("release-prep-export", preparations, "Select an admitted export");
+    get("column-release-prep-panel").hidden = preparations.length === 0;
     populate("column-release", releases, "Select a released export");
     get("column-read-panel").hidden = releases.length === 0;
     populate("registration-release", registrations, "Select a released export");
@@ -191,7 +197,8 @@ unlockForm.addEventListener("submit", async (event) => {
     get("column-revoke-panel").hidden = revocations.length === 0;
     lock.hidden = false;
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
-        witnesses.length ? "witness-checkpoint" : releases.length ? "column-release" :
+        witnesses.length ? "witness-checkpoint" : preparations.length ? "release-prep-export" :
+        releases.length ? "column-release" :
         registrations.length ? "registration-release" : "revocation-release").focus();
     report();
   } catch (error) {
@@ -227,6 +234,11 @@ lock.addEventListener("click", () => {
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
+  columnReleasePrepForm.reset();
+  clearReleasePreparation();
+  get("release-prep-export").replaceChildren();
+  get("column-release-prep-panel").hidden = true;
+  report("", false, "release-prep-status");
   columnReadForm.reset();
   get("column-release").replaceChildren();
   get("column-read-panel").hidden = true;
@@ -717,6 +729,66 @@ columnRevokeForm.addEventListener("submit", async (event) => {
     }
   } catch (error) {
     report(error.message, true, "revocation-status");
+  } finally {
+    busy(false);
+  }
+});
+
+function clearReleasePreparation() {
+  releasePrepApprovalId = "";
+  get("release-prep-confirmed").checked = false;
+  get("release-prep-details").hidden = true;
+  get("release-prep-result").hidden = true;
+  ["published", "journal", "envelope", "digest"].forEach((field) => {
+    get(`release-prep-${field}`).textContent = "";
+  });
+}
+
+get("release-prep-export").addEventListener("input", () => {
+  clearReleasePreparation();
+  report("", false, "release-prep-status");
+});
+
+get("load-release-prep").addEventListener("click", async () => {
+  const selection = get("release-prep-export");
+  if (!selection.reportValidity()) return;
+  clearReleasePreparation();
+  busy(true);
+  report("Loading release target…", false, "release-prep-status");
+  try {
+    const target = await api("/api/columnfile/release-preparation-target", { export: selection.value });
+    releasePrepApprovalId = target.approvalId;
+    get("release-prep-published").textContent = target.publishedExport;
+    get("release-prep-journal").textContent = target.admissionJournal;
+    get("release-prep-envelope").textContent = target.envelope;
+    get("release-prep-details").hidden = false;
+    report("", false, "release-prep-status");
+  } catch (error) {
+    report(error.message, true, "release-prep-status");
+  } finally {
+    busy(false);
+    get(releasePrepApprovalId ? "release-prep-confirmed" : "load-release-prep").focus();
+  }
+});
+
+columnReleasePrepForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!releasePrepApprovalId || !get("release-prep-confirmed").checked) return;
+  const request = {
+    export: get("release-prep-export").value,
+    approvalId: releasePrepApprovalId,
+    confirmedOffline: true,
+  };
+  clearReleasePreparation();
+  busy(true);
+  report("Preparing release…", false, "release-prep-status");
+  try {
+    const result = await api("/api/columnfile/release-prepare", request);
+    get("release-prep-digest").textContent = result.releaseDigest;
+    get("release-prep-result").hidden = false;
+    report(`Release envelope saved at ${result.envelope}.`, false, "release-prep-status");
+  } catch (error) {
+    report(error.message, true, "release-prep-status");
   } finally {
     busy(false);
   }

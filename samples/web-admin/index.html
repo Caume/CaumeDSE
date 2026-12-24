@@ -163,6 +163,31 @@
         </dl>
       </section>
     </section>
+    <section class="panel" id="column-release-prep-panel" aria-labelledby="column-release-prep-title" hidden>
+      <h2 id="column-release-prep-title">Prepare a column release</h2>
+      <form id="column-release-prep-form">
+        <fieldset id="column-release-prep-fields">
+          <label for="release-prep-export">Admitted export</label>
+          <select id="release-prep-export" required></select>
+          <button type="button" id="load-release-prep">Review release target</button>
+          <div id="release-prep-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Published export</dt><dd id="release-prep-published"></dd></div>
+              <div><dt>Admission journal</dt><dd id="release-prep-journal"></dd></div>
+              <div><dt>Output envelope on host</dt><dd id="release-prep-envelope"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="release-prep-confirmed" required>
+              <span>I approve preparing this release and confirm that export and authority writers are stopped.</span>
+            </label>
+            <button>Prepare release</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="release-prep-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="release-prep-result" hidden>
+        <div><dt>Release digest to retain independently</dt><dd id="release-prep-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel checkpoint" id="column-read-panel" aria-labelledby="column-read-title" hidden>
       <h2 id="column-read-title">Download a verified cell</h2>
       <form id="column-read-form" autocomplete="off">
