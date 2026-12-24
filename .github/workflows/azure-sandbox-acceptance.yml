@@ -64,7 +64,7 @@ jobs:
           make -j2 CaumeDSE-debug-tests reprotect-fixture
 
       - name: Authenticate to the Azure sandbox
-        uses: Azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: Azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         env:
           AZURE_CONFIG_DIR: ${{ runner.temp }}/cdse-azure-cli
         with:
