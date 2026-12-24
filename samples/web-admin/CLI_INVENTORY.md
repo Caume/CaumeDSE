@@ -9,6 +9,7 @@ preview, staging, and key ID retention against scoped custody records.
 It can retain an approved checkpoint advance from a private host-side file.
 It also downloads verified cell bytes from configured completed releases.
 It installs and removes a released column registration in a reviewed host catalog.
+It prepares a released column revocation and reports the digest of the saved envelope.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
@@ -124,7 +125,7 @@ runbooks.
 | `context-column-read` | — | Release envelope/digest, W2, password file, table, positive row, and field. | Verified cell bytes on stdout. Reconcile failed reads against retained evidence. |
 | `context-column-register` | — | Release envelope/digest, W2, private active ResourcesDB and key, metadata profile, and exact org/storage/document IDs. | `registration=present`. Repeat the exact request if interrupted. |
 | `context-column-unregister` | — | Same registration inputs and original evidence. | `registration=absent`. Repeat the exact request if interrupted. |
-| `context-column-revoke` | `prepare` | Release envelope/digest, W2, and unused revocation envelope path. | Writes the approval envelope and reports its digest. |
+| `context-column-revoke` | `prepare` | Release envelope/digest, W2, and unused revocation envelope path. | Writes the approval envelope and reports its digest. The sample web app supports preparation after review of the configured release and destination. |
 | `context-column-revoke` | `complete` | Original release and revocation envelopes and independently retained digests. | Prints revoked catalog and witness pins. Repeat the same approval after interruption. |
 
 ## Retained copy plans

@@ -311,6 +311,26 @@ reports it absent after removing it. An exact retry reports the same
 result. Unrelated registrations and release artifacts are preserved.
 See the [offline retirement procedure](../../HERRADURAKEX_AT_REST_PLAN.md#offline-v2-registration-retirement-147-phase-49).
 
+## Prepare a released column revocation
+
+Add `"revocationDirectory": "revocation"` to a completed `columnReleases`
+entry. Create that directory directly under the workspace with mode
+`0700` and leave `revocation.envelope` unused. Assign a separate directory
+to each configured release and restart the sample. A release configured
+only for preparation can omit `passwordFile` and `registration`.
+
+Stop the engine and the release and authority writers. Choose **Review
+revocation target** and confirm the release envelope and the output
+location. **Prepare revocation** invokes `context-column-revoke prepare`
+with the retained release evidence. Save the displayed digest independently
+of the private envelope on the host. If the browser loses the response,
+preserve the existing envelope and inspect it on the host before proceeding.
+
+The release remains readable after preparation. To finish, use the CLI and
+the independently retained digest. Retire any active registration that
+requires removal while the release is still readable. Follow the
+[witnessed release revocation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-v2-release-revocation-147-phase-50).
+
 The browser sends aliases and an offline confirmation. The worker validates
 them against the private catalog and invokes fixed CLI arguments with the
 host-resolved path as the confirmed scope. Every API operation requires the

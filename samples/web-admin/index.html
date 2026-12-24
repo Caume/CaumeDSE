@@ -203,6 +203,30 @@
       </form>
       <p class="status" id="registration-status" role="status" aria-live="polite"></p>
     </section>
+    <section class="panel" id="column-revoke-panel" aria-labelledby="column-revoke-title" hidden>
+      <h2 id="column-revoke-title">Prepare a released column revocation</h2>
+      <form id="column-revoke-form">
+        <fieldset id="column-revoke-fields">
+          <label for="revocation-release">Released export</label>
+          <select id="revocation-release" required></select>
+          <button type="button" id="load-revocation-target">Review revocation target</button>
+          <div id="revocation-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Release envelope</dt><dd id="revocation-source"></dd></div>
+              <div><dt>Output envelope on host</dt><dd id="revocation-envelope"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="revocation-confirmed" required>
+              <span>I approve preparing revocation for this release and confirm the engine and release and authority writers are stopped.</span>
+            </label>
+            <button>Prepare revocation</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="revocation-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="revocation-result" hidden>
+        <div><dt>Revocation digest to retain independently</dt><dd id="revocation-digest"></dd></div>
+      </dl>
+    </section>
   </main>
 </body>
 </html>
