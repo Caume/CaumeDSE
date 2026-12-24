@@ -227,6 +227,50 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Prepare a column release
+
+Use a published export with completed admission. Keep the original admission
+journal and separately retained admission digest and W1 witness token. Create
+a `columnReleasePreparations` section in the private workspace catalog. All
+paths are names of entries directly under the workspace. Keep the evidence and
+keys private, and use an unused filename for the release envelope. Store the
+digest and token as 64 and 80 lowercase hexadecimal digits, respectively,
+with an optional final newline.
+
+```json
+{
+  "columnReleasePreparations": {
+    "admitted-export": {
+      "registryDirectory": "registry",
+      "witnessDirectory": "witness",
+      "registryKey": "registry.key",
+      "witnessKey": "witness.key",
+      "deployment": "<deployment-hex>",
+      "organization": "<organization-hex>",
+      "sourceExport": "source-export",
+      "publishedExport": "published-export",
+      "admissionJournal": "admission.journal",
+      "admissionDigestFile": "admission.digest",
+      "witnessTokenFile": "admission.token",
+      "releaseEnvelope": "release.envelope"
+    }
+  }
+}
+```
+
+Restart the sample and stop export and authority writers. Choose **Review
+release target**, verify the published export, journal, and output filename,
+then confirm **Prepare release**. The CLI saves a private envelope, and the
+web app verifies and shows its digest. Retain it independently. If the
+response is lost, preserve any saved envelope for inspection on the host.
+Use a fresh output name if you need to prepare again.
+
+Preparation leaves the catalog and witness unchanged. Complete the release
+with the installed CLI and retain the W2 token before configuring a
+`columnReleases` entry for that envelope. Remove the preparation entry when
+reconfiguring the same envelope as an input. Follow the
+[release runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v5-release-command-147-phase-42).
+
 ## Download a verified cell
 
 Configure a `columnReleases` entry for a completed release. Use private

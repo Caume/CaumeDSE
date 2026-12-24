@@ -24,7 +24,8 @@ PROFILES = ("aes-256-gcm", "aes-256-cbc")
 MAX_REQUEST = 4096
 MAX_DATABASE = 16 * 1024 * 1024
 MAX_CELL_BYTES = 256 * 1024
-MAX_RELEASE_ENVELOPE = 6 * 1024 * 1024 + 512
+MAX_ADMISSION_JOURNAL = 6 * 1024 * 1024
+MAX_RELEASE_ENVELOPE = MAX_ADMISSION_JOURNAL + 512
 MAX_CATALOG_BYTES = 256 * 1024 * 1024
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_FILES = 256
@@ -41,6 +42,11 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COLUMN_READ_ROUTE = "/api/columnfile/read"
+COLUMN_RELEASE_PREPARATION_ROUTES = {
+    "/api/columnfile/release-preparation-target": False,
+    "/api/columnfile/release-prepare": True,
+}
+RELEASE_RECEIPT = re.compile(rb"release-digest=([0-9a-f]{64})\n")
 COLUMN_REVOCATION_ROUTES = {
     "/api/columnfile/revocation-target": ("prepare", False),
     "/api/columnfile/revocation-prepare": ("prepare", True),
@@ -70,14 +76,15 @@ WITNESS_PATHS = {
     "witnessKey": "--witness-key-file",
 }
 WITNESS_FIELDS = WITNESS_PATHS.keys() | {"deployment", "organization", "custodyDirectory", "custodyFile"}
-COLUMN_RELEASE_PATHS = WITNESS_PATHS | {
+COLUMN_EXPORT_PATHS = WITNESS_PATHS | {
     "sourceExport": "--source-export",
     "publishedExport": "--published-export",
-    "releaseEnvelope": "--release-envelope",
 }
 COLUMN_RELEASE_DIRECTORIES = {"registryDirectory", "witnessDirectory", "sourceExport", "publishedExport"}
-COLUMN_RELEASE_FIELDS = COLUMN_RELEASE_PATHS.keys() | {
-    "deployment", "organization", "releaseDigestFile", "witnessTokenFile",
+COLUMN_SCOPE_FIELDS = COLUMN_EXPORT_PATHS.keys() | {"deployment", "organization", "witnessTokenFile"}
+COLUMN_RELEASE_FIELDS = COLUMN_SCOPE_FIELDS | {"releaseEnvelope", "releaseDigestFile"}
+COLUMN_RELEASE_PREPARATION_FIELDS = COLUMN_SCOPE_FIELDS | {
+    "admissionJournal", "admissionDigestFile", "releaseEnvelope",
 }
 COLUMN_REGISTRATION_OPTIONS = {
     "metadataProfile": "--metadata-profile",
@@ -157,7 +164,7 @@ def validate_scope(entry):
 def private_hex_pin(path, digits):
     value = private_file(path, digits + 1).read_bytes().removesuffix(b"\n")
     if len(value) != digits or not re.fullmatch(rb"[0-9a-f]+", value):
-        raise ValueError("Invalid retained release digest or witness token file.")
+        raise ValueError("Invalid retained digest or witness token file.")
     return value.decode("ascii")
 
 
@@ -217,7 +224,8 @@ class Workspace:
         self.authorization = b"Bearer " + token
         self.catalog = json.loads(private_file(self.root / "catalog.json", 65536).read_bytes())
         if (not isinstance(self.catalog, dict)
-                or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints", "columnReleases"}):
+                or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints",
+                                          "columnReleases", "columnReleasePreparations"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -229,19 +237,23 @@ class Workspace:
                     self.validate_witness_entry(filename)
                 elif section == "columnReleases":
                     self.validate_column_release(filename)
+                elif section == "columnReleasePreparations":
+                    self.validate_column_release_preparation(filename)
                 else:
                     validate_catalog_name(filename)
         databases = set(self.catalog.get("databases", {}).values())
         exports = set(self.catalog.get("storageExports", {}).values())
         keys = set(self.catalog.get("keys", {}).values())
         releases = self.catalog.get("columnReleases", {}).values()
-        if not (databases or exports or self.catalog.get("witnessCheckpoints") or releases):
-            raise ValueError("configure an export, witness checkpoint, or column release")
+        preparations = self.catalog.get("columnReleasePreparations", {}).values()
+        if not (databases or exports or self.catalog.get("witnessCheckpoints") or releases or preparations):
+            raise ValueError("configure an export, witness checkpoint, column release, or release preparation")
         if (databases or exports) and (not keys or databases & exports or keys & (databases | exports)):
             raise ValueError("configure distinct database, storage and key entries")
         entries = self.catalog.get("witnessCheckpoints", {}).values()
         destinations = [entry["stagingDirectory"] for entry in entries if "stagingDirectory" in entry]
         destinations.extend(entry["revocationDirectory"] for entry in releases if "revocationDirectory" in entry)
+        destinations.extend(entry["releaseEnvelope"] for entry in preparations)
         inputs = databases | exports | keys | {
             entry[field] for entry in entries
             for field in WITNESS_PATHS.keys() | {"custodyDirectory", "newWitnessKey", "checkpointApproval"}
@@ -252,6 +264,8 @@ class Workspace:
                           entry.keys() - {"deployment", "organization", "registration", "revocationDirectory"})
             if "registration" in entry:
                 inputs.update(entry["registration"][field] for field in ("catalogDirectory", "registrationKey"))
+        for entry in preparations:
+            inputs.update(entry[field] for field in entry.keys() - {"deployment", "organization", "releaseEnvelope"})
         authority_roots = exports | {entry[field] for entry in releases for field in COLUMN_RELEASE_DIRECTORIES}
         authority_roots.update(entry[field] for entry in entries
                                for field in ("registryDirectory", "witnessDirectory", "custodyDirectory"))
@@ -259,7 +273,7 @@ class Workspace:
                for entry in releases if "registration" in entry):
             raise ValueError("registration catalogs must be separate from configured authorities and exports")
         if len(set(destinations)) != len(destinations) or inputs.intersection(destinations):
-            raise ValueError("use distinct output directories for witness staging and release revocation")
+            raise ValueError("use distinct output paths for witness staging, revocation, and release preparation")
         self.worker = Lock()
         self.reviews = {}
         self.active_checkpoint = None
@@ -353,6 +367,17 @@ class Workspace:
                                         approvedRevision=str(successor))
 
     @staticmethod
+    def validate_column_release_preparation(entry):
+        if not isinstance(entry, dict) or entry.keys() != COLUMN_RELEASE_PREPARATION_FIELDS:
+            raise ValueError("invalid column release preparation catalog entry")
+        validate_scope(entry)
+        names = [entry[field] for field in entry.keys() - {"deployment", "organization"}]
+        for name in names:
+            validate_catalog_name(name)
+        if len(set(names)) != len(names):
+            raise ValueError("configure separate release preparation files and directories")
+
+    @staticmethod
     def validate_column_release(entry):
         optional = {"passwordFile", "registration", "revocationDirectory"}
         if (not isinstance(entry, dict) or not COLUMN_RELEASE_FIELDS <= entry.keys()
@@ -405,22 +430,42 @@ class Workspace:
             raise ValueError("Select a configured column release.")
         return entry
 
-    def column_release_arguments(self, entry, command, *, require_witness=True):
+    def column_export_arguments(self, entry, command):
         self.check_root()
         args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
-        for field, option in COLUMN_RELEASE_PATHS.items():
+        for field, option in COLUMN_EXPORT_PATHS.items():
             path = self.root / entry[field]
             if field in COLUMN_RELEASE_DIRECTORIES:
                 private_directory(path)
             else:
-                limit = MAX_RELEASE_ENVELOPE if field == "releaseEnvelope" else 65
-                private_file(path, limit)
+                private_file(path, 65)
             args.extend((option, str(path)))
+        return args
+
+    def column_release_arguments(self, entry, command, *, require_witness=True):
+        args = self.column_export_arguments(entry, command)
+        envelope = private_file(self.root / entry["releaseEnvelope"], MAX_RELEASE_ENVELOPE)
+        args.extend(("--release-envelope", str(envelope)))
         args.extend(("--release-digest", private_hex_pin(self.root / entry["releaseDigestFile"], 64)))
         if require_witness:
             args.extend(("--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)))
         return args
+
+    def column_release_preparation(self, alias):
+        entry = self.catalog.get("columnReleasePreparations", {}).get(alias)
+        if entry is None:
+            raise ValueError("Select a configured admitted export.")
+        args = self.column_export_arguments(entry, "context-column-release")
+        args.insert(2, "prepare")
+        journal = private_file(self.root / entry["admissionJournal"], MAX_ADMISSION_JOURNAL)
+        envelope = self.root / entry["releaseEnvelope"]
+        args.extend(("--release-envelope", str(envelope), "--admission-journal", str(journal),
+                     "--admission-digest", private_hex_pin(self.root / entry["admissionDigestFile"], 64),
+                     "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)))
+        approval = sha256(json.dumps([alias, args, self.identity]).encode()).hexdigest()
+        return args, envelope, dict(admissionJournal=journal.name, publishedExport=entry["publishedExport"],
+                                    envelope=envelope.name, approvalId=approval)
 
     def column_registration(self, alias, action):
         entry = self.column_release(alias)
@@ -663,6 +708,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 if advances:
                     witness["checkpointAdvances"] = advances
                 releases = {}
+                if "columnReleasePreparations" in catalog:
+                    releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "columnReleases" in catalog:
                     entries = catalog["columnReleases"].items()
                     releases["columnReleases"] = sorted(alias for alias, entry in entries if "passwordFile" in entry)
@@ -703,7 +750,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         operation = OPERATIONS.get(self.path)
         if (not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES
                 and self.path != COLUMN_READ_ROUTE and self.path not in COLUMN_REGISTRATION_ROUTES
-                and self.path not in COLUMN_REVOCATION_ROUTES):
+                and self.path not in COLUMN_REVOCATION_ROUTES and self.path not in COLUMN_RELEASE_PREPARATION_ROUTES):
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -738,6 +785,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.run_column_registration(workspace, request, *COLUMN_REGISTRATION_ROUTES[self.path])
             elif self.path in COLUMN_REVOCATION_ROUTES:
                 self.run_column_revocation(workspace, request, *COLUMN_REVOCATION_ROUTES[self.path])
+            elif self.path in COLUMN_RELEASE_PREPARATION_ROUTES:
+                self.prepare_column_release(workspace, request, COLUMN_RELEASE_PREPARATION_ROUTES[self.path])
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -1040,15 +1089,56 @@ class AdminHandler(BaseHTTPRequestHandler):
         if completing:
             self.reply(200, exitCode=0, catalog=receipt[1].decode("ascii"), witnessToken=receipt[2].decode("ascii"))
             return
-        digest = receipt[1].decode("ascii")
+        self.reply_prepared_envelope(envelope, receipt[1], REVOCATION_ENVELOPE_MAX_BYTES,
+                                     details["envelope"], "revocationDigest")
+
+    def prepare_column_release(self, workspace, request, execute):
+        fields = {"export", "approvalId", "confirmedOffline"} if execute else {"export"}
+        if (not isinstance(request, dict) or request.keys() != fields or not isinstance(request["export"], str)
+                or (execute and (request["confirmedOffline"] is not True
+                                 or not isinstance(request["approvalId"], str)))):
+            self.reply(400, error="Select a configured admitted export and review it before confirming preparation.")
+            return
         try:
-            saved = fingerprint(private_file(envelope, REVOCATION_ENVELOPE_MAX_BYTES))
+            argv, envelope, details = workspace.column_release_preparation(request["export"])
+        except OSError:
+            self.reply(400, error="A configured release preparation input is unavailable.")
+            return
+        except ValueError as exc:
+            self.reply(400, error=str(exc))
+            return
+        if not execute:
+            self.reply(200, **details)
+            return
+        if request["approvalId"] != details["approvalId"]:
+            self.reply(409, error="The admission evidence or release destination changed. Review it again.")
+            return
+        if os.path.lexists(envelope):
+            self.reply(409, error="The release envelope already exists. Preserve it and inspect it on the host.")
+            return
+        stdout = self.run_cli(workspace, argv, errors={
+            1: "The CLI could not prepare the release. Inspect the admission and any envelope on the host.",
+            2: "The admission or retained witness approval does not match the current authority.",
+            3: "Release preparation is unavailable in this CLI build.",
+        })
+        if stdout is None:
+            return
+        receipt = RELEASE_RECEIPT.fullmatch(stdout)
+        if not receipt:
+            self.reply(502, error="The CLI returned an unexpected release receipt. Inspect the envelope on the host.")
+            return
+        self.reply_prepared_envelope(envelope, receipt[1], MAX_RELEASE_ENVELOPE, details["envelope"], "releaseDigest")
+
+    def reply_prepared_envelope(self, envelope, pin, limit, display_path, digest_field):
+        digest = pin.decode("ascii")
+        try:
+            saved = fingerprint(private_file(envelope, limit))
         except (OSError, ValueError):
             saved = None
         if saved != digest:
-            self.reply(502, error="The saved envelope did not match the revocation receipt.")
+            self.reply(502, error="The saved envelope did not match the CLI receipt.")
             return
-        self.reply(200, exitCode=0, envelope=details["envelope"], revocationDigest=digest)
+        self.reply(200, exitCode=0, envelope=display_path, **{digest_field: digest})
 
     def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:

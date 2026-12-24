@@ -340,6 +340,64 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(self.authority_files(), after)
             self.assertEqual({path: path.read_bytes() for path in preserved}, preserved)
 
+    def test_web_admin_prepares_admitted_release_pending(self):
+        admission_pin = self.private('retained-admission.digest', self.admission_pin.encode() + b'\n')
+        witness_pin = self.private('retained-admission.token', self.acknowledged.encode() + b'\n')
+        envelope = self.root / 'web-release.envelope'
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     admissionJournal=self.admission_path.name, admissionDigestFile=admission_pin.name,
+                     witnessTokenFile=witness_pin.name, releaseEnvelope=envelope.name)
+        target = '/api/columnfile/release-preparation-target'
+        prepare = '/api/columnfile/release-prepare'
+        selection = {'export': 'admitted-export'}
+        registry = self.authority / 'registry.sqlite'
+        before = self.authority_files(), registry.read_bytes(), self.admission_path.read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, {'columnReleasePreparations': {'admitted-export': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), dict(columnReleasePreparations=['admitted-export'],
+                                                   databases=[], keys=[], profiles=['aes-256-gcm', 'aes-256-cbc']))
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, selection, 403, Origin='http://other-host.example')
+            review = post(target, selection)
+            self.assertEqual(review, dict(admissionJournal=self.admission_path.name, envelope=envelope.name,
+                                          publishedExport=self.published.name, approvalId=review['approvalId']))
+            approval = dict(selection, approvalId=review['approvalId'], confirmedOffline=True)
+            post(prepare, approval, 401, Authorization='Bearer invalid')
+            post(prepare, approval, 403, Origin='http://other-host.example')
+            post(prepare, approval | {'confirmedOffline': False}, 400)
+            post(prepare, approval | {'releaseEnvelope': 'browser-supplied'}, 400)
+            self.assertFalse(envelope.exists())
+
+            wrong_pin = self.acknowledged[:-1] + ('1' if self.acknowledged.endswith('0') else '0')
+            witness_pin.write_text(wrong_pin + '\n')
+            post(prepare, approval, 409)
+            stale_review = post(target, selection)
+            self.assertEqual(post(prepare, approval | {'approvalId': stale_review['approvalId']}, 422)['exitCode'], 2)
+            self.assertFalse(envelope.exists())
+            witness_pin.write_text(self.acknowledged + '\n')
+
+            result = post(prepare, approval)
+            self.assertEqual(result, dict(exitCode=0, envelope=envelope.name, releaseDigest=self.global_pin))
+            self.assertEqual(envelope.read_bytes(), self.global_bytes)
+            self.assertEqual(envelope.stat().st_mode & 0o777, 0o600)
+            post(prepare, approval, 409)
+            self.assertEqual(envelope.read_bytes(), self.global_bytes)
+            self.assertEqual(self.cli().returncode, 2)
+            self.assertEqual((self.authority_files(), registry.read_bytes(), self.admission_path.read_bytes()), before)
+
+        release = [ADMIN, 'context-column-release', 'complete']
+        complete = self.invoke([*release, *self.command_options(
+            release_envelope=envelope, retained_witness_token=None, password_file=None, table=None, row=None, field=None)])
+        self.assertEqual(complete.returncode, 0, complete.stderr)
+        pins = dict(line.split('=', 1) for line in complete.stdout.decode().splitlines())
+        self.assertEqual(pins['catalog'], self.final_catalog)
+        self.read_cell(release_envelope=envelope, retained_witness_token=pins['witness-token'])
+
     def test_installed_read_metadata_cbc(self):
         self.read_cell()
 
