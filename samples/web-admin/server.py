@@ -24,6 +24,7 @@ PROFILES = ("aes-256-gcm", "aes-256-cbc")
 MAX_REQUEST = 4096
 MAX_DATABASE = 16 * 1024 * 1024
 MAX_CELL_BYTES = 256 * 1024
+MAX_ADMISSION_APPROVAL = 4 * 1024 * 1024
 MAX_ADMISSION_JOURNAL = 6 * 1024 * 1024
 MAX_RELEASE_ENVELOPE = MAX_ADMISSION_JOURNAL + 512
 MAX_CATALOG_BYTES = 256 * 1024 * 1024
@@ -48,10 +49,13 @@ COLUMN_COMPLETION_ROUTES = {
     "/api/columnfile/admission-completion-target": ("admission", False),
     "/api/columnfile/admission-complete": ("admission", True),
 }
-COLUMN_RELEASE_PREPARATION_ROUTES = {
-    "/api/columnfile/release-preparation-target": False,
-    "/api/columnfile/release-prepare": True,
+COLUMN_PREPARATION_ROUTES = {
+    "/api/columnfile/release-preparation-target": ("release", False),
+    "/api/columnfile/release-prepare": ("release", True),
+    "/api/columnfile/admission-preparation-target": ("admission", False),
+    "/api/columnfile/admission-prepare": ("admission", True),
 }
+ADMISSION_RECEIPT = re.compile(rb"admission-digest=([0-9a-f]{64})\n")
 RELEASE_RECEIPT = re.compile(rb"release-digest=([0-9a-f]{64})\n")
 COLUMN_REVOCATION_ROUTES = {
     "/api/columnfile/revocation-target": ("prepare", False),
@@ -90,6 +94,9 @@ COLUMN_RELEASE_DIRECTORIES = {"registryDirectory", "witnessDirectory", "sourceEx
 COLUMN_SCOPE_FIELDS = COLUMN_EXPORT_PATHS.keys() | {"deployment", "organization", "witnessTokenFile"}
 COLUMN_RELEASE_FIELDS = COLUMN_SCOPE_FIELDS | {"releaseEnvelope", "releaseDigestFile"}
 COLUMN_ADMISSION_FIELDS = (COLUMN_SCOPE_FIELDS - {"witnessTokenFile"}) | {"admissionJournal", "admissionDigestFile"}
+COLUMN_ADMISSION_PREPARATION_FIELDS = COLUMN_SCOPE_FIELDS | {
+    "approvalFile", "approvalDigestFile", "sourceKey", "registrationKey", "passwordFile", "admissionJournal",
+}
 COLUMN_RELEASE_PREPARATION_FIELDS = COLUMN_SCOPE_FIELDS | {
     "admissionJournal", "admissionDigestFile", "releaseEnvelope",
 }
@@ -233,7 +240,7 @@ class Workspace:
         if (not isinstance(self.catalog, dict)
                 or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints",
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
-                                          "columnAdmissionCompletions"}):
+                                          "columnAdmissionCompletions", "columnAdmissionPreparations"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -247,6 +254,8 @@ class Workspace:
                     self.validate_column_release(filename)
                 elif section == "columnReleasePreparations":
                     self.validate_column_step(filename, COLUMN_RELEASE_PREPARATION_FIELDS)
+                elif section == "columnAdmissionPreparations":
+                    self.validate_column_step(filename, COLUMN_ADMISSION_PREPARATION_FIELDS, {"publicationDigestFile"})
                 elif section == "columnAdmissionCompletions":
                     self.validate_column_step(filename, COLUMN_ADMISSION_FIELDS)
                 elif section == "columnReleaseCompletions":
@@ -257,16 +266,18 @@ class Workspace:
         exports = set(self.catalog.get("storageExports", {}).values())
         keys = set(self.catalog.get("keys", {}).values())
         releases = self.catalog.get("columnReleases", {}).values()
+        admissions = self.catalog.get("columnAdmissionPreparations", {}).values()
         preparations = self.catalog.get("columnReleasePreparations", {}).values()
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
                        *self.catalog.get("columnAdmissionCompletions", {}).values()]
-        if not (databases or exports or self.catalog.get("witnessCheckpoints") or releases or preparations or completions):
+        if not (databases or exports or self.catalog.get("witnessCheckpoints") or releases or admissions or preparations or completions):
             raise ValueError("configure an export, witness checkpoint, column release, or column operation")
         if (databases or exports) and (not keys or databases & exports or keys & (databases | exports)):
             raise ValueError("configure distinct database, storage and key entries")
         entries = self.catalog.get("witnessCheckpoints", {}).values()
         destinations = [entry["stagingDirectory"] for entry in entries if "stagingDirectory" in entry]
         destinations.extend(entry["revocationDirectory"] for entry in releases if "revocationDirectory" in entry)
+        destinations.extend(entry["admissionJournal"] for entry in admissions)
         destinations.extend(entry["releaseEnvelope"] for entry in preparations)
         inputs = databases | exports | keys | {
             entry[field] for entry in entries
@@ -278,11 +289,13 @@ class Workspace:
                           entry.keys() - {"deployment", "organization", "registration", "revocationDirectory"})
             if "registration" in entry:
                 inputs.update(entry["registration"][field] for field in ("catalogDirectory", "registrationKey"))
+        for entry in admissions:
+            inputs.update(entry[field] for field in entry.keys() - {"deployment", "organization", "admissionJournal"})
         for entry in preparations:
             inputs.update(entry[field] for field in entry.keys() - {"deployment", "organization", "releaseEnvelope"})
         for entry in completions:
             inputs.update(entry[field] for field in entry.keys() - {"deployment", "organization"})
-        authority_roots = exports | {entry[field] for entry in (*releases, *preparations, *completions)
+        authority_roots = exports | {entry[field] for entry in (*releases, *admissions, *preparations, *completions)
                                      for field in COLUMN_RELEASE_DIRECTORIES}
         authority_roots.update(entry[field] for entry in entries
                                for field in ("registryDirectory", "witnessDirectory", "custodyDirectory"))
@@ -290,7 +303,7 @@ class Workspace:
                for entry in releases if "registration" in entry):
             raise ValueError("registration catalogs must be separate from configured authorities and exports")
         if len(set(destinations)) != len(destinations) or inputs.intersection(destinations):
-            raise ValueError("use distinct output paths for witness staging, revocation, and release preparation")
+            raise ValueError("use distinct output paths for witness staging, revocation, admission and release preparation")
         self.worker = Lock()
         self.reviews = {}
         self.active_checkpoint = None
@@ -384,8 +397,8 @@ class Workspace:
                                         approvedRevision=str(successor))
 
     @staticmethod
-    def validate_column_step(entry, fields):
-        if not isinstance(entry, dict) or entry.keys() != fields:
+    def validate_column_step(entry, fields, optional=frozenset()):
+        if not isinstance(entry, dict) or not fields <= entry.keys() or entry.keys() - fields - optional:
             raise ValueError("invalid column operation catalog entry")
         validate_scope(entry)
         names = [entry[field] for field in entry.keys() - {"deployment", "organization"}]
@@ -468,6 +481,31 @@ class Workspace:
         if require_witness:
             args.extend(("--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)))
         return args
+
+    def column_admission_preparation(self, alias):
+        entry = self.catalog.get("columnAdmissionPreparations", {}).get(alias)
+        if entry is None:
+            raise ValueError("Select a configured published export.")
+        args = self.column_export_arguments(entry, "context-column-admission")
+        args.insert(2, "prepare")
+        approval = private_file(self.root / entry["approvalFile"], MAX_ADMISSION_APPROVAL)
+        digest = private_hex_pin(self.root / entry["approvalDigestFile"], 64)
+        if fingerprint(approval) != digest:
+            raise ValueError("The approval does not match the independently retained digest.")
+        journal = self.root / entry["admissionJournal"]
+        args.extend(("--approval", str(approval), "--approval-digest", digest, "--admission-journal", str(journal),
+                     "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)))
+        details = dict(publishedExport=entry["publishedExport"], approvalFile=approval.name, approvalDigest=digest,
+                       witnessTokenFile=entry["witnessTokenFile"], admissionJournal=journal.name)
+        if "publicationDigestFile" in entry:
+            pin = private_hex_pin(self.root / entry["publicationDigestFile"], 64)
+            args.extend(("--publication-digest", pin))
+            details["publicationDigest"] = pin
+        for field, option in (("sourceKey", "--source-key-file"), ("registrationKey", "--registration-key-file"),
+                              ("passwordFile", "--password-file")):
+            args.extend((option, str(private_file(self.root / entry[field], 256))))
+        details["approvalId"] = sha256(json.dumps([alias, args, self.identity]).encode()).hexdigest()
+        return args, journal, details
 
     def column_release_preparation(self, alias):
         entry = self.catalog.get("columnReleasePreparations", {}).get(alias)
@@ -751,6 +789,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 releases = {}
                 if "columnReleasePreparations" in catalog:
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
+                if "columnAdmissionPreparations" in catalog:
+                    releases["columnAdmissionPreparations"] = sorted(catalog["columnAdmissionPreparations"])
                 if "columnAdmissionCompletions" in catalog:
                     releases["columnAdmissionCompletions"] = sorted(catalog["columnAdmissionCompletions"])
                 if "columnReleaseCompletions" in catalog:
@@ -795,7 +835,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         operation = OPERATIONS.get(self.path)
         if (not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES
                 and self.path != COLUMN_READ_ROUTE and self.path not in COLUMN_REGISTRATION_ROUTES
-                and self.path not in COLUMN_REVOCATION_ROUTES and self.path not in COLUMN_RELEASE_PREPARATION_ROUTES
+                and self.path not in COLUMN_REVOCATION_ROUTES and self.path not in COLUMN_PREPARATION_ROUTES
                 and self.path not in COLUMN_COMPLETION_ROUTES):
             self.reply(404, error="Operation unavailable.")
             return
@@ -834,8 +874,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             elif self.path in COLUMN_COMPLETION_ROUTES:
                 kind, execute = COLUMN_COMPLETION_ROUTES[self.path]
                 self.run_column_operation(workspace, request, "complete", execute, completion=kind)
-            elif self.path in COLUMN_RELEASE_PREPARATION_ROUTES:
-                self.prepare_column_release(workspace, request, COLUMN_RELEASE_PREPARATION_ROUTES[self.path])
+            elif self.path in COLUMN_PREPARATION_ROUTES:
+                self.prepare_column(workspace, request, *COLUMN_PREPARATION_ROUTES[self.path])
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -1142,20 +1182,23 @@ class AdminHandler(BaseHTTPRequestHandler):
         if completing:
             self.reply(200, exitCode=0, catalog=receipt[1].decode("ascii"), witnessToken=receipt[2].decode("ascii"))
             return
-        self.reply_prepared_envelope(envelope, receipt[1], REVOCATION_ENVELOPE_MAX_BYTES,
+        self.reply_prepared_artifact(envelope, receipt[1], REVOCATION_ENVELOPE_MAX_BYTES,
                                      details["envelope"], "revocationDigest")
 
-    def prepare_column_release(self, workspace, request, execute):
+    def prepare_column(self, workspace, request, operation, execute):
         fields = {"export", "approvalId", "confirmedOffline"} if execute else {"export"}
         if (not isinstance(request, dict) or request.keys() != fields or not isinstance(request["export"], str)
                 or (execute and (request["confirmedOffline"] is not True
                                  or not isinstance(request["approvalId"], str)))):
-            self.reply(400, error="Select a configured admitted export and review it before confirming preparation.")
+            self.reply(400, error="Select a configured export and review it before confirming preparation.")
             return
         try:
-            argv, envelope, details = workspace.column_release_preparation(request["export"])
+            if operation == "admission":
+                argv, output, details = workspace.column_admission_preparation(request["export"])
+            else:
+                argv, output, details = workspace.column_release_preparation(request["export"])
         except OSError:
-            self.reply(400, error="A configured release preparation input is unavailable.")
+            self.reply(400, error="A configured preparation input is unavailable.")
             return
         except ValueError as exc:
             self.reply(400, error=str(exc))
@@ -1164,34 +1207,38 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(200, **details)
             return
         if request["approvalId"] != details["approvalId"]:
-            self.reply(409, error="The admission evidence or release destination changed. Review it again.")
+            self.reply(409, error="The evidence or destination changed. Review it again.")
             return
-        if os.path.lexists(envelope):
-            self.reply(409, error="The release envelope already exists. Preserve it and inspect it on the host.")
+        if os.path.lexists(output):
+            self.reply(409, error="The output already exists. Preserve it and inspect it on the host.")
             return
         stdout = self.run_cli(workspace, argv, errors={
-            1: "The CLI could not prepare the release. Inspect the admission and any envelope on the host.",
-            2: "The admission or retained witness approval does not match the current authority.",
-            3: "Release preparation is unavailable in this CLI build.",
+            1: f"The CLI could not prepare the {operation}. Inspect the evidence and output on the host.",
+            2: "The retained approval does not match the current authority.",
+            3: f"{operation.capitalize()} preparation is unavailable in this CLI build.",
         })
         if stdout is None:
             return
-        receipt = RELEASE_RECEIPT.fullmatch(stdout)
+        receipt = (ADMISSION_RECEIPT if operation == "admission" else RELEASE_RECEIPT).fullmatch(stdout)
         if not receipt:
-            self.reply(502, error="The CLI returned an unexpected release receipt. Inspect the envelope on the host.")
+            self.reply(502, error="The CLI returned an unexpected receipt. Inspect the output on the host.")
             return
-        self.reply_prepared_envelope(envelope, receipt[1], MAX_RELEASE_ENVELOPE, details["envelope"], "releaseDigest")
+        if operation == "admission":
+            self.reply_prepared_artifact(output, receipt[1], MAX_ADMISSION_JOURNAL, output.name,
+                                         "admissionDigest", path_field="admissionJournal")
+        else:
+            self.reply_prepared_artifact(output, receipt[1], MAX_RELEASE_ENVELOPE, output.name, "releaseDigest")
 
-    def reply_prepared_envelope(self, envelope, pin, limit, display_path, digest_field):
+    def reply_prepared_artifact(self, artifact, pin, limit, display_path, digest_field, *, path_field="envelope"):
         digest = pin.decode("ascii")
         try:
-            saved = fingerprint(private_file(envelope, limit))
+            saved = fingerprint(private_file(artifact, limit))
         except (OSError, ValueError):
             saved = None
         if saved != digest:
-            self.reply(502, error="The saved envelope did not match the CLI receipt.")
+            self.reply(502, error="The saved output did not match the CLI receipt.")
             return
-        self.reply(200, exitCode=0, envelope=display_path, **{digest_field: digest})
+        self.reply(200, exitCode=0, **{path_field: display_path, digest_field: digest})
 
     def run_cli(self, workspace, argv, pass_fds=(), *, errors=None, **status):
         try:

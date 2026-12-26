@@ -160,6 +160,78 @@ class InstalledAdmissionTests(OwnerApprovalFixture, admission.AdmissionTests):
         super().setUp()
         self.set_up_owner_approval(self.intent)
 
+    def test_web_admin_prepares_admission_with_retained_evidence(self):
+        pin = self.private('retained-approval.digest', self.approval_pin.encode() + b'\n')
+        witness = self.private('retained-w0.token', self.retained.encode() + b'\n')
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     approvalFile=self.manifest_path.name, approvalDigestFile=pin.name,
+                     sourceKey=self.source_key.name, registrationKey=self.registration_key.name,
+                     passwordFile=self.password_file.name, witnessTokenFile=witness.name,
+                     admissionJournal=self.journal_path.name)
+        selection = {'export': 'published'}
+        target = '/api/columnfile/admission-preparation-target'
+        prepare = '/api/columnfile/admission-prepare'
+        before = self.snapshots()
+        catalog = {'columnAdmissionPreparations': {'published': entry}}
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['columnAdmissionPreparations'], ['published'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, selection, 403, Origin='http://other-host.example')
+            post(target, {'export': 'unknown'}, 400)
+            review = post(target, selection)
+            self.assertEqual(review, dict(publishedExport=self.published.name, approvalFile=self.manifest_path.name,
+                                          approvalDigest=self.approval_pin, witnessTokenFile=witness.name,
+                                          admissionJournal=self.journal_path.name, approvalId=review['approvalId']))
+            approval = dict(selection, confirmedOffline=True, approvalId=review['approvalId'])
+            post(prepare, approval, 401, Authorization='Bearer invalid')
+            post(prepare, approval, 403, Origin='http://other-host.example')
+            post(prepare, approval | {'confirmedOffline': False}, 400)
+            post(prepare, approval | {'admissionJournal': 'browser-chosen'}, 400)
+            self.source_key.chmod(0o644)
+            post(prepare, approval, 400)
+            self.source_key.chmod(0o600)
+            pin.write_text('0' * 64)
+            post(prepare, approval, 400)
+            pin.write_text(self.approval_pin)
+            witness.write_text(self.retained[:-1] + ('1' if self.retained.endswith('0') else '0'))
+            post(prepare, approval, 409)
+            stale = post(target, selection)
+            post(prepare, approval | {'approvalId': stale['approvalId']}, 422)
+            witness.write_text(self.retained)
+            self.assertFalse(self.journal_path.exists())
+            result = post(prepare, approval)
+            post(prepare, approval, 409)
+            journal = self.journal_path.read_bytes()
+            self.assertEqual(result, dict(exitCode=0, admissionJournal=self.journal_path.name,
+                                          admissionDigest=self.sha(journal)))
+            self.assertEqual(self.journal_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.snapshots(), before)
+            self.assertEqual(self.map_current(), self.plan_catalog)
+
+        del self.manifest['publicationDigest']
+        self.approval_pin = self.write_manifest()
+        pin.write_text(self.approval_pin)
+        entry['publicationDigestFile'] = self.private('publication.digest', self.intent.encode()).name
+        entry['admissionJournal'] = 'separate.journal'
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (_, _, post):
+            review = post(target, selection)
+            self.assertEqual(review['publicationDigest'], self.intent)
+            approval = dict(selection, confirmedOffline=True, approvalId=review['approvalId'])
+            separate = post(prepare, approval)
+            self.assertEqual(separate['admissionDigest'], self.sha((self.root/'separate.journal').read_bytes()))
+            self.assertEqual(self.snapshots(), before)
+
+        self.journal_path.unlink()
+        self.prepare_journal(publication_digest=self.intent)
+        self.assertEqual(self.journal, journal)
+        self.assertEqual(self.pin, result['admissionDigest'])
+        self.run_admission_cli()
+
     def test_web_admin_completes_admission_and_recovers_after_catalog_commit(self):
         self.prepare_journal()
         digest = self.private('retained-admission.digest', self.pin.encode() + b'\n')

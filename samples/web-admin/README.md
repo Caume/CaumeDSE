@@ -227,10 +227,55 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Prepare a column admission
+
+Use the published export and the original approval and publication evidence
+from the [admission runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-admission-command-147-phase-43).
+Keep the approval, keys, password and retained pins in private host files.
+Use the independently retained SHA-256 of the exact approval bytes and the
+retained W0 token. Each pin file contains lowercase hexadecimal with an
+optional final newline. Use an unused journal filename.
+
+```json
+{
+  "columnAdmissionPreparations": {
+    "published-export": {
+      "registryDirectory": "registry",
+      "witnessDirectory": "witness",
+      "registryKey": "registry.key",
+      "witnessKey": "witness.key",
+      "deployment": "<deployment-hex>",
+      "organization": "<organization-hex>",
+      "sourceExport": "source-export",
+      "publishedExport": "published-export",
+      "approvalFile": "admission.json",
+      "approvalDigestFile": "approval.digest",
+      "witnessTokenFile": "w0.token",
+      "sourceKey": "source.key",
+      "registrationKey": "registration.key",
+      "passwordFile": "target.password",
+      "admissionJournal": "admission.journal"
+    }
+  }
+}
+```
+
+If the approval omits `publicationDigest`, add `"publicationDigestFile":
+"publication.digest"` to the entry and store the independently retained
+publication digest there. Supply the digest in exactly one place.
+
+Stop export and authority writers and restart the sample. Choose **Review
+admission target** and compare the published export, approval, digest, W0
+filename and journal destination with your records. Confirm offline scope
+and approve **Prepare admission**. The worker runs `context-column-admission
+prepare` and verifies the saved journal against the CLI receipt. Retain
+the displayed digest independently. Preparation leaves the catalog and
+witness unchanged. If the response is lost, preserve the journal for host
+inspection and use a fresh filename for any new preparation.
+
 ## Complete a column admission
 
-Prepare the journal with the installed CLI using the
-[admission runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-admission-command-147-phase-43).
+Replace the preparation entry with a completion entry for the same journal.
 Retain the digest independently. In the private workspace, save the retained
 64-character lowercase digest in a mode `0600` file with an optional final
 newline. Configure the original journal and the same authority, key, scope

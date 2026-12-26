@@ -163,6 +163,36 @@
         </dl>
       </section>
     </section>
+    <section class="panel" id="column-admission-prep-panel" aria-labelledby="column-admission-prep-title" hidden>
+      <h2 id="column-admission-prep-title">Prepare a column admission</h2>
+      <form id="column-admission-prep-form">
+        <fieldset id="column-admission-prep-fields">
+          <label for="admission-prep-export">Published export</label>
+          <select id="admission-prep-export" required></select>
+          <button type="button" id="load-admission-prep">Review admission target</button>
+          <div id="admission-prep-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Published export</dt><dd id="admission-prep-published"></dd></div>
+              <div><dt>Approval file</dt><dd id="admission-prep-approval"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="admission-prep-approval-digest"></dd></div>
+              <div><dt>W0 token file</dt><dd id="admission-prep-witness"></dd></div>
+              <div id="admission-prep-publication-row" hidden>
+                <dt>Retained publication digest</dt><dd id="admission-prep-publication"></dd>
+              </div>
+              <div><dt>Output journal on host</dt><dd id="admission-prep-journal"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="admission-prep-confirmed" required>
+              <span>I approve preparing this admission and confirm that export and authority writers are stopped.</span>
+            </label>
+            <button>Prepare admission</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="admission-prep-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="admission-prep-result" hidden>
+        <div><dt>Admission digest to retain independently</dt><dd id="admission-prep-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="column-admission-complete-panel" aria-labelledby="column-admission-complete-title" hidden>
       <h2 id="column-admission-complete-title">Complete a column admission</h2>
       <form id="column-admission-complete-form">
