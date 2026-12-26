@@ -163,6 +163,27 @@
         </dl>
       </section>
     </section>
+    <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
+      <h2 id="copy-plan-title">Check copy plan status</h2>
+      <form id="copy-plan-form">
+        <fieldset id="copy-plan-fields">
+          <label for="copy-plan">Retained copy plan</label>
+          <select id="copy-plan" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-plan-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Check status</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-plan-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-plan-result" hidden>
+        <div><dt>Allocation</dt><dd id="copy-plan-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-plan-witness"></dd></div>
+        <div><dt>Plan digest</dt><dd id="copy-plan-digest"></dd></div>
+        <div><dt>Planned registry token</dt><dd id="copy-plan-registry"></dd></div>
+        <div><dt>Catalog token</dt><dd id="copy-plan-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="column-publication-prep-panel" aria-labelledby="column-publication-prep-title" hidden>
       <h2 id="column-publication-prep-title">Prepare a publication intent</h2>
       <form id="column-publication-prep-form">
