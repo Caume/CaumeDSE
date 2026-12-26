@@ -398,6 +398,70 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(pins['catalog'], self.final_catalog)
         self.read_cell(release_envelope=envelope, retained_witness_token=pins['witness-token'])
 
+    def test_web_admin_completes_release_and_recovers_pending(self):
+        pin = self.private('retained-release.digest', self.global_pin.encode() + b'\n')
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     releaseEnvelope=self.global_path.name, releaseDigestFile=pin.name)
+        selection = dict(release='prepared')
+        target = '/api/columnfile/release-completion-target'
+        complete = '/api/columnfile/release-complete'
+        before = self.authority_files()
+        catalog = {'columnReleaseCompletions': {'prepared': entry}}
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['columnReleaseCompletions'], ['prepared'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, selection, 403, Origin='http://other-host.example')
+            post(target, dict(release='unknown'), 400)
+            review = post(target, selection)
+            self.assertEqual(review, dict(publishedExport=self.published.name, envelope=self.global_path.name,
+                                          releaseDigest=self.global_pin, approvalId=review['approvalId']))
+            approval = dict(selection, approvalId=review['approvalId'], confirmedOffline=True,
+                            confirmedCompletion=True)
+            post(complete, approval, 401, Authorization='Bearer invalid')
+            post(complete, approval, 403, Origin='http://other-host.example')
+            post(complete, approval | {'confirmedOffline': False}, 400)
+            post(complete, approval | {'confirmedCompletion': False}, 400)
+            post(complete, approval | {'releaseDigest': self.global_pin}, 400)
+            post(complete, approval | {'approvalId': 'wrong'}, 409)
+            pin.unlink()
+            post(complete, approval, 400)
+            self.private(pin.name, b'0' * 64)
+            post(target, selection, 400)
+            pin.write_text(self.global_pin + '\n')
+            self.global_path.write_bytes(self.global_bytes + b'x')
+            post(complete, approval, 400)
+            self.global_path.write_bytes(self.global_bytes)
+            self.assertEqual(self.authority_files(), before)
+            self.assertEqual(self.cli().returncode, 2)
+
+            with closing(sqlite3.connect(self.witness / 'witness.sqlite')) as db:
+                db.execute('BEGIN IMMEDIATE')
+                self.assertEqual(post(complete, approval, 422)['exitCode'], 1)
+                db.rollback()
+            pending = self.authority_files()
+            self.assertNotEqual(pending[1], before[1])
+            self.assertEqual(pending[2], before[2])
+            self.assertEqual(self.cli().returncode, 2)
+
+            result = post(complete, approval)
+            after = self.authority_files()
+            self.assertEqual(result['catalog'], self.final_catalog)
+            self.assertEqual(int(result['witnessToken'][:16], 16), int(self.acknowledged[:16], 16) + 1)
+            self.assertEqual(post(complete, approval), result)
+            cli = self.invoke([ADMIN, 'context-column-release', 'complete', *self.command_options(
+                retained_witness_token=None, password_file=None, table=None, row=None, field=None)])
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(cli.stdout, f"catalog={result['catalog']}\nwitness-token={result['witnessToken']}\n".encode())
+            self.read_cell(retained_witness_token=result['witnessToken'])
+            self.assertEqual(self.authority_files(), after)
+            self.assertEqual(self.global_path.read_bytes(), self.global_bytes)
+            self.assertEqual(pin.read_text(), self.global_pin + '\n')
+
     def test_installed_read_metadata_cbc(self):
         self.read_cell()
 

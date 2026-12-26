@@ -265,11 +265,31 @@ web app verifies and shows its digest. Retain it independently. If the
 response is lost, preserve any saved envelope for inspection on the host.
 Use a fresh output name if you need to prepare again.
 
-Preparation leaves the catalog and witness unchanged. Complete the release
-with the installed CLI and retain the W2 token before configuring a
-`columnReleases` entry for that envelope. Remove the preparation entry when
-reconfiguring the same envelope as an input. Follow the
+Preparation leaves the catalog and witness unchanged. Follow the
 [release runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v5-release-command-147-phase-42).
+
+## Complete a column release
+
+Stop the sample and replace the preparation entry with a
+`columnReleaseCompletions` entry for the same export and envelope. Keep
+the authority directories, keys, deployment, organization and exports.
+Remove `admissionJournal`, `admissionDigestFile` and `witnessTokenFile`.
+Set `releaseDigestFile` to a private file in the workspace containing the
+independently retained 64-character lowercase release digest, optionally
+followed by a newline.
+
+Restart the sample with export and authority writers stopped. Select the
+prepared release and choose **Review completion target**. Compare the
+published export, envelope and digest with your records. Confirm offline
+scope and approve **Complete release**. The worker checks the envelope
+against the retained digest at review and execution and runs
+`context-column-release complete`. Retain the returned catalog pin and
+W2 witness token independently before locking the page.
+
+If the operation is interrupted or the response is lost, preserve the
+original evidence and review and approve the same completion again. The
+CLI recovers the committed result or finishes the pending witness update.
+Use the retained W2 token for subsequent `columnReleases` operations.
 
 ## Download a verified cell
 

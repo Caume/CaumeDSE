@@ -13,13 +13,11 @@ const witnessPreview = get("witness-key-preview");
 const witnessStageForm = get("witness-stage-form");
 const witnessRetainForm = get("witness-retain-form");
 const checkpointAdvanceForm = get("checkpoint-advance-form");
-const columnReleasePrepForm = get("column-release-prep-form");
 const columnReadForm = get("column-read-form");
 const columnRegisterForm = get("column-register-form");
 const columnRevokeForm = get("column-revoke-form");
 const registrationFields = ["catalog", "orgResourceId", "storageId", "documentId", "metadataProfile"];
 let registrationApprovalId = "";
-let releasePrepApprovalId = "";
 let registrationAction = "";
 let unregistrationAliases = [];
 let revocationApprovalId = "";
@@ -98,6 +96,7 @@ function busy(value) {
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
   get("column-release-prep-fields").disabled = value;
+  get("column-release-complete-fields").disabled = value;
   get("column-read-fields").disabled = value;
   get("column-register-fields").disabled = value;
   get("column-revoke-fields").disabled = value;
@@ -189,6 +188,9 @@ unlockForm.addEventListener("submit", async (event) => {
     get("witness-panel").hidden = witnesses.length === 0;
     populate("release-prep-export", preparations, "Select an admitted export");
     get("column-release-prep-panel").hidden = preparations.length === 0;
+    const completions = catalog.columnReleaseCompletions ?? [];
+    populate("release-complete-export", completions, "Select a prepared release");
+    get("column-release-complete-panel").hidden = completions.length === 0;
     populate("column-release", releases, "Select a released export");
     get("column-read-panel").hidden = releases.length === 0;
     populate("registration-release", registrations, "Select a released export");
@@ -198,7 +200,7 @@ unlockForm.addEventListener("submit", async (event) => {
     lock.hidden = false;
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
         witnesses.length ? "witness-checkpoint" : preparations.length ? "release-prep-export" :
-        releases.length ? "column-release" :
+        completions.length ? "release-complete-export" : releases.length ? "column-release" :
         registrations.length ? "registration-release" : "revocation-release").focus();
     report();
   } catch (error) {
@@ -234,11 +236,7 @@ lock.addEventListener("click", () => {
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
-  columnReleasePrepForm.reset();
-  clearReleasePreparation();
-  get("release-prep-export").replaceChildren();
-  get("column-release-prep-panel").hidden = true;
-  report("", false, "release-prep-status");
+  for (const step of releaseSteps) step.reset();
   columnReadForm.reset();
   get("column-release").replaceChildren();
   get("column-read-panel").hidden = true;
@@ -734,62 +732,84 @@ columnRevokeForm.addEventListener("submit", async (event) => {
   }
 });
 
-function clearReleasePreparation() {
-  releasePrepApprovalId = "";
-  get("release-prep-confirmed").checked = false;
-  get("release-prep-details").hidden = true;
-  get("release-prep-result").hidden = true;
-  ["published", "journal", "envelope", "digest"].forEach((field) => {
-    get(`release-prep-${field}`).textContent = "";
+function bindReleaseStep(complete) {
+  const prefix = complete ? "release-complete" : "release-prep";
+  const field = name => get(`${prefix}-${name}`);
+  const form = get(`column-${prefix}-form`);
+  const selection = field("export");
+  const review = get(`load-${prefix}`);
+  const status = `${prefix}-status`;
+  let approvalId = "";
+
+  function clear() {
+    approvalId = "";
+    field("confirmed").checked = false;
+    field("details").hidden = true;
+    field("result").hidden = true;
+    for (const value of form.querySelectorAll("dd")) value.textContent = "";
+    for (const value of field("result").querySelectorAll("dd")) value.textContent = "";
+    report("", false, status);
+  }
+
+  selection.addEventListener("input", clear);
+  review.addEventListener("click", async () => {
+    if (!selection.reportValidity()) return;
+    clear();
+    busy(true);
+    report("Loading release target…", false, status);
+    try {
+      const route = complete ? "release-completion-target" : "release-preparation-target";
+      const target = await api(`/api/columnfile/${route}`, { [complete ? "release" : "export"]: selection.value });
+      approvalId = target.approvalId;
+      field("published").textContent = target.publishedExport;
+      field("envelope").textContent = target.envelope;
+      if (complete) field("digest").textContent = target.releaseDigest;
+      else field("journal").textContent = target.admissionJournal;
+      field("details").hidden = false;
+      report("", false, status);
+    } catch (error) {
+      report(error.message, true, status);
+    } finally {
+      busy(false);
+      (approvalId ? field("confirmed") : review).focus();
+    }
   });
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!approvalId || !field("confirmed").checked) return;
+    const request = { approvalId, confirmedOffline: true };
+    if (complete) Object.assign(request, { release: selection.value, confirmedCompletion: true });
+    else request.export = selection.value;
+    clear();
+    busy(true);
+    report(complete ? "Completing release…" : "Preparing release…", false, status);
+    try {
+      const result = await api(complete ? "/api/columnfile/release-complete" : "/api/columnfile/release-prepare", request);
+      if (complete) {
+        field("catalog").textContent = result.catalog;
+        field("witness-token").textContent = result.witnessToken;
+        report("Release complete. Retain both pins independently.", false, status);
+      } else {
+        field("digest").textContent = result.releaseDigest;
+        report(`Release envelope saved at ${result.envelope}.`, false, status);
+      }
+      field("result").hidden = false;
+    } catch (error) {
+      report(error.message, true, status);
+    } finally {
+      busy(false);
+    }
+  });
+
+  return {
+    reset() {
+      form.reset();
+      clear();
+      selection.replaceChildren();
+      get(`column-${prefix}-panel`).hidden = true;
+    },
+  };
 }
 
-get("release-prep-export").addEventListener("input", () => {
-  clearReleasePreparation();
-  report("", false, "release-prep-status");
-});
-
-get("load-release-prep").addEventListener("click", async () => {
-  const selection = get("release-prep-export");
-  if (!selection.reportValidity()) return;
-  clearReleasePreparation();
-  busy(true);
-  report("Loading release target…", false, "release-prep-status");
-  try {
-    const target = await api("/api/columnfile/release-preparation-target", { export: selection.value });
-    releasePrepApprovalId = target.approvalId;
-    get("release-prep-published").textContent = target.publishedExport;
-    get("release-prep-journal").textContent = target.admissionJournal;
-    get("release-prep-envelope").textContent = target.envelope;
-    get("release-prep-details").hidden = false;
-    report("", false, "release-prep-status");
-  } catch (error) {
-    report(error.message, true, "release-prep-status");
-  } finally {
-    busy(false);
-    get(releasePrepApprovalId ? "release-prep-confirmed" : "load-release-prep").focus();
-  }
-});
-
-columnReleasePrepForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (!releasePrepApprovalId || !get("release-prep-confirmed").checked) return;
-  const request = {
-    export: get("release-prep-export").value,
-    approvalId: releasePrepApprovalId,
-    confirmedOffline: true,
-  };
-  clearReleasePreparation();
-  busy(true);
-  report("Preparing release…", false, "release-prep-status");
-  try {
-    const result = await api("/api/columnfile/release-prepare", request);
-    get("release-prep-digest").textContent = result.releaseDigest;
-    get("release-prep-result").hidden = false;
-    report(`Release envelope saved at ${result.envelope}.`, false, "release-prep-status");
-  } catch (error) {
-    report(error.message, true, "release-prep-status");
-  } finally {
-    busy(false);
-  }
-});
+const releaseSteps = [bindReleaseStep(false), bindReleaseStep(true)];
