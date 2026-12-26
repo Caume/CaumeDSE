@@ -8,6 +8,7 @@ It also verifies witness checkpoints and supports witness key rotation
 preview, staging, and key ID retention against scoped custody records.
 It can retain an approved checkpoint advance from a private host-side file.
 It prepares a column release from a reviewed admission and reports the envelope digest.
+It completes or recovers a reviewed release and reports the catalog and W2 pins.
 It also downloads verified cell bytes from configured completed releases.
 It installs and removes a released column registration in a reviewed host catalog.
 It prepares a released column revocation and reports the digest of the saved envelope.
@@ -123,7 +124,7 @@ runbooks.
 | `context-column-admission` | `prepare` | Approval and digest, W0, source and registration key files, password file, and unused journal path. Supply the publication digest if absent from the approval. | Writes the journal and reports the digest for independent retention. |
 | `context-column-admission` | `complete` | Original admission journal and independently retained digest. | Prints blocked catalog and witness pins (W1). Repeat with the same evidence after interruption. |
 | `context-column-release` | `prepare` | Admission journal/digest, W1, and unused release envelope path. | Writes the release envelope and reports its digest. The web app prepares a configured admission after review. |
-| `context-column-release` | `complete` | Original release envelope and independently retained digest. | Prints released catalog and witness pins (W2). Repeat with the same evidence after interruption. |
+| `context-column-release` | `complete` | Original release envelope and independently retained digest. | Prints released catalog and witness pins (W2). Repeat with the same evidence after interruption. The web app supports both completion and exact retry. |
 | `context-column-read` | — | Release envelope/digest, W2, password file, table, positive row, and field. | Verified cell bytes on stdout. Reconcile failed reads against retained evidence. |
 | `context-column-register` | — | Release envelope/digest, W2, private active ResourcesDB and key, metadata profile, and exact org/storage/document IDs. | `registration=present`. Repeat the exact request if interrupted. |
 | `context-column-unregister` | — | Same registration inputs and original evidence. | `registration=absent`. Repeat the exact request if interrupted. |

@@ -188,6 +188,32 @@
         <div><dt>Release digest to retain independently</dt><dd id="release-prep-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="column-release-complete-panel" aria-labelledby="column-release-complete-title" hidden>
+      <h2 id="column-release-complete-title">Complete a column release</h2>
+      <form id="column-release-complete-form">
+        <fieldset id="column-release-complete-fields">
+          <label for="release-complete-export">Prepared release</label>
+          <select id="release-complete-export" required></select>
+          <button type="button" id="load-release-complete">Review completion target</button>
+          <div id="release-complete-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Published export</dt><dd id="release-complete-published"></dd></div>
+              <div><dt>Retained release digest</dt><dd id="release-complete-digest"></dd></div>
+              <div><dt>Release envelope on host</dt><dd id="release-complete-envelope"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="release-complete-confirmed" required>
+              <span>I approve completing this release and confirm that export and authority writers are stopped.</span>
+            </label>
+            <button>Complete release</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="release-complete-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="release-complete-result" hidden>
+        <div><dt>Successor catalog pin</dt><dd id="release-complete-catalog"></dd></div>
+        <div><dt>Witness token (W2)</dt><dd id="release-complete-witness-token"></dd></div>
+      </dl>
+    </section>
     <section class="panel checkpoint" id="column-read-panel" aria-labelledby="column-read-title" hidden>
       <h2 id="column-read-title">Download a verified cell</h2>
       <form id="column-read-form" autocomplete="off">
