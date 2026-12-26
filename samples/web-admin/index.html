@@ -163,6 +163,32 @@
         </dl>
       </section>
     </section>
+    <section class="panel" id="column-admission-complete-panel" aria-labelledby="column-admission-complete-title" hidden>
+      <h2 id="column-admission-complete-title">Complete a column admission</h2>
+      <form id="column-admission-complete-form">
+        <fieldset id="column-admission-complete-fields">
+          <label for="admission-complete-export">Published export</label>
+          <select id="admission-complete-export" required></select>
+          <button type="button" id="load-admission-complete">Review completion target</button>
+          <div id="admission-complete-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Published export</dt><dd id="admission-complete-published"></dd></div>
+              <div><dt>Retained admission digest</dt><dd id="admission-complete-digest"></dd></div>
+              <div><dt>Admission journal on host</dt><dd id="admission-complete-journal"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="admission-complete-confirmed" required>
+              <span>I approve completing this admission and confirm that export and authority writers are stopped.</span>
+            </label>
+            <button>Complete admission</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="admission-complete-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="admission-complete-result" hidden>
+        <div><dt>Blocked catalog pin</dt><dd id="admission-complete-catalog"></dd></div>
+        <div><dt>Witness token (W1)</dt><dd id="admission-complete-witness-token"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="column-release-prep-panel" aria-labelledby="column-release-prep-title" hidden>
       <h2 id="column-release-prep-title">Prepare a column release</h2>
       <form id="column-release-prep-form">
