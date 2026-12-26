@@ -267,9 +267,33 @@ destination, intent path, approval digest and W0 file against your records.
 Stop export and authority writers, confirm the review and choose **Prepare
 intent**. The worker runs `context-column-publication prepare` and checks
 the saved intent against the CLI receipt. Retain the displayed digest
-independently for CLI publication or recovery with the original evidence.
+independently for publication or recovery with the original evidence.
 If the response is lost, preserve the intent and use the CLI with the
 same approval and W0 to retrieve the digest.
+
+## Publish or recover a column export
+
+Copy the preparation entry into a separate `columnPublications` section
+of `catalog.json` and add `"publicationDigestFile": "publication.digest"`
+to that entry. Store the independently retained intent digest in that
+private file as 64 lowercase hexadecimal characters with an optional newline.
+Keep the original approval, W0, credentials and intent. Restart the sample
+server after changing its catalog.
+
+In **Publish or recover an export**, select the alias and action. Choose
+**Publish staged export** for the first promotion. After an interruption or
+lost response, choose **Recover or verify a publication** with the same
+evidence. Recovery can resume from the stage or verify the destination after
+a rename. Preserve both the intent and any completion marker.
+
+Choose **Review publication target** and compare the current location,
+destination, intent path, retained digests and W0 file with your records.
+Stop export and authority writers and confirm the selected action. Changing
+the action or alias requires another review. The worker checks the private
+intent against the retained digest at review and execution. It reports
+success only after `context-column-publication publish` or
+`context-column-publication recover` returns `publication-complete`.
+Use the original approval and retained digest for admission.
 
 ## Prepare a column admission
 

@@ -8,6 +8,7 @@ It also verifies witness checkpoints and supports witness key rotation
 preview, staging, and key ID retention against scoped custody records.
 It can retain an approved checkpoint advance from a private host-side file.
 It prepares a publication intent from the pinned approval and verifies the saved digest.
+It publishes or recovers the export with the original evidence and retained intent digest.
 It prepares an admission journal from a reviewed approval and reports its digest.
 It completes or recovers a reviewed admission and reports the blocked catalog and W1 pins.
 It prepares a column release from a reviewed admission and reports the envelope digest.
@@ -123,7 +124,7 @@ runbooks.
 | Command | Action | Inputs and approval | Output and recovery |
 | --- | --- | --- | --- |
 | `context-column-publication` | `prepare` | Approval file and retained digest, W0, source/registration keys and password files. | The web app verifies the saved intent against the CLI receipt. Retain the digest independently. |
-| `context-column-publication` | `publish`, `recover` | Prepare inputs plus retained publication digest. | Reports completion after verifying the exact approved publication. Use `recover` with the original pins. |
+| `context-column-publication` | `publish`, `recover` | Prepare inputs plus retained publication digest. | The web app reviews each action separately and reports verified completion. Use `recover` with the original pins. |
 | `context-column-admission` | `prepare` | Approval and digest, W0, source and registration key files, password file, and unused journal path. Supply the publication digest if absent from the approval. | Writes the journal and reports the digest for independent retention. The web app verifies the saved journal against the CLI receipt. |
 | `context-column-admission` | `complete` | Original admission journal and independently retained digest. | Prints blocked catalog and witness pins (W1). Repeat with the same evidence after interruption. The web app supports completion and exact retry. |
 | `context-column-release` | `prepare` | Admission journal/digest, W1, and unused release envelope path. | Writes the release envelope and reports its digest. The web app prepares a configured admission after review. |
