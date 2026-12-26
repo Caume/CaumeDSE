@@ -227,6 +227,50 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Prepare a column publication
+
+Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
+Use the original approval before adding any publication digest. Keep the
+approval, keys, password, retained approval SHA-256 and W0 token in private
+host files. Store the pins as lowercase hexadecimal with an optional newline.
+
+The approval must name a private staging directory in the workspace in
+`staging`, an absolute path to a separate private workspace directory in
+`publicationDirectory`, and an unused filename in `publicationJob`.
+Leave the configured destination absent.
+
+```json
+{
+  "columnPublicationPreparations": {
+    "staged-export": {
+      "registryDirectory": "registry",
+      "witnessDirectory": "witness",
+      "registryKey": "registry.key",
+      "witnessKey": "witness.key",
+      "deployment": "<deployment-hex>",
+      "organization": "<organization-hex>",
+      "sourceExport": "source-export",
+      "publishedExport": "published-export",
+      "approvalFile": "admission.json",
+      "approvalDigestFile": "approval.digest",
+      "witnessTokenFile": "w0.token",
+      "sourceKey": "source.key",
+      "registrationKey": "registration.key",
+      "passwordFile": "target.password"
+    }
+  }
+}
+```
+
+Select the alias and choose **Review publication target**. Compare the stage,
+destination, intent path, approval digest and W0 file against your records.
+Stop export and authority writers, confirm the review and choose **Prepare
+intent**. The worker runs `context-column-publication prepare` and checks
+the saved intent against the CLI receipt. Retain the displayed digest
+independently for CLI publication or recovery with the original evidence.
+If the response is lost, preserve the intent and use the CLI with the
+same approval and W0 to retrieve the digest.
+
 ## Prepare a column admission
 
 Use the published export and the original approval and publication evidence

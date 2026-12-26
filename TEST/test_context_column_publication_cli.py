@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise the installed publication workflow on a real staged export."""
+import json
 import os
 import subprocess
 import unittest
 
 import test_context_column_admission_cli as owner
 import test_context_column_publication as publication
+from web_admin_client import serve_web_admin
 
 
 class PublicationHelpTests(unittest.TestCase):
@@ -90,6 +92,60 @@ class InstalledPublicationTests(owner.OwnerApprovalFixture, publication.Provider
         self.assertEqual(self.sha(original), self.intent)
         self.assertEqual(self.authority_snapshot(), authority)
         self.assertEqual(self.map_read(name=self.destination).returncode, 1)
+
+    def test_web_admin_prepares_publication(self):
+        pin = self.private('approval.digest', self.approval_pin.encode())
+        witness = self.private('w0.token', self.retained.encode())
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     approvalFile=self.manifest_path.name, approvalDigestFile=pin.name,
+                     sourceKey=self.source_key.name, registrationKey=self.registration_key.name,
+                     passwordFile=self.password_file.name, witnessTokenFile=witness.name)
+        catalog = {'columnPublicationPreparations': {'staged': entry}}
+        target = '/api/columnfile/publication-preparation-target'
+        prepare = '/api/columnfile/publication-prepare'
+        selection = {'export': 'staged'}
+        intent = self.control/self.job
+        before = self.authority_snapshot(), self.files(self.source_root), self.files(self.candidate_root)
+        with serve_web_admin(self, self.root, owner.ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['columnPublicationPreparations'], ['staged'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, {'export': 'unknown'}, 400)
+            review = post(target, selection)
+            self.assertEqual(review, dict(publishedExport=self.published.name, staging=self.candidate_root.name,
+                                          publicationIntent=str(intent.relative_to(self.root)),
+                                          approvalFile=self.manifest_path.name, approvalDigest=self.approval_pin,
+                                          witnessTokenFile=witness.name, approvalId=review['approvalId']))
+            approval = dict(selection, confirmedOffline=True, approvalId=review['approvalId'])
+            post(prepare, approval, 403, Origin='http://other-host.example')
+            post(prepare, approval | {'confirmedOffline': False}, 400)
+            post(prepare, approval | {'publicationIntent': 'browser-chosen'}, 400)
+            witness.write_text('0' * 80)
+            post(prepare, approval, 409)
+            witness.write_text(self.retained)
+            pin.write_text(self.write_manifest(publicationJob='../escape'))
+            post(target, selection, 400)
+            pin.write_text(self.write_manifest(publicationDirectory=str(self.root.parent)))
+            post(target, selection, 400)
+            pin.write_text(self.write_manifest())
+            self.published.symlink_to('missing')
+            post(prepare, approval, 400)
+            self.published.unlink()
+            self.assertFalse(intent.exists())
+            result = post(prepare, approval)
+            post(prepare, approval, 409)
+            self.assertEqual(intent.read_bytes(), self.signed_intent())
+            self.assertEqual(result, dict(exitCode=0, publicationIntent=str(intent.relative_to(self.root)),
+                                          publicationDigest=self.sha(intent.read_bytes())))
+            self.assertFalse(self.published.exists())
+            self.assertEqual((self.authority_snapshot(), self.files(self.source_root),
+                              self.files(self.candidate_root)), before)
+        self.intent = result['publicationDigest']
+        self.finish_publication('publish')
 
     def test_prepare_publish_and_admit_with_original_approval(self):
         approval = self.manifest_path.read_bytes()
