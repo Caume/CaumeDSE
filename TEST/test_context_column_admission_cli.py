@@ -9,6 +9,7 @@ import unittest
 
 import test_context_column_admission as admission
 from test_context_frame import PASSWORD
+from web_admin_client import serve_web_admin
 
 
 ADMIN = str(Path(os.environ.get('CDSE_CONTEXT_OWNER_ADMIN', './caumedse-admin')).resolve())
@@ -158,6 +159,64 @@ class InstalledAdmissionTests(OwnerApprovalFixture, admission.AdmissionTests):
     def setUp(self):
         super().setUp()
         self.set_up_owner_approval(self.intent)
+
+    def test_web_admin_completes_admission_and_recovers_after_catalog_commit(self):
+        self.prepare_journal()
+        digest = self.private('retained-admission.digest', self.pin.encode() + b'\n')
+        entry = dict(registryDirectory=self.authority.name, witnessDirectory=self.witness.name,
+                     registryKey=self.registry_key.name, witnessKey=self.witness_key.name,
+                     deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     sourceExport=self.source_root.name, publishedExport=self.published.name,
+                     admissionJournal=self.journal_path.name, admissionDigestFile=digest.name)
+        catalog = {'columnAdmissionCompletions': {'published': entry}}
+        selection = {'export': 'published'}
+        target = '/api/columnfile/admission-completion-target'
+        complete = '/api/columnfile/admission-complete'
+        before = self.snapshots()
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['columnAdmissionCompletions'], ['published'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, selection, 403, Origin='http://other-host.example')
+            post(target, {'export': 'unknown'}, 400)
+            post('/api/columnfile/release-completion-target', {'release': 'published'}, 400)
+            review = post(target, selection)
+            self.assertEqual(review, dict(admissionJournal=self.journal_path.name, admissionDigest=self.pin,
+                                          publishedExport=self.published.name, approvalId=review['approvalId']))
+            approval = dict(selection, approvalId=review['approvalId'], confirmedOffline=True,
+                            confirmedCompletion=True)
+            post(complete, approval, 401, Authorization='Bearer invalid')
+            post(complete, approval, 403, Origin='http://other-host.example')
+            post(complete, approval | {'confirmedOffline': False}, 400)
+            post(complete, approval | {'confirmedCompletion': False}, 400)
+            post(complete, approval | {'admissionDigest': self.pin}, 400)
+            post(complete, approval | {'approvalId': 'stale'}, 409)
+            digest.unlink()
+            post(complete, approval, 400)
+            self.private(digest.name, b'0' * 64)
+            post(target, selection, 400)
+            digest.write_text(self.pin + '\n')
+            self.journal_path.write_bytes(self.journal + b'x')
+            post(complete, approval, 400)
+            self.journal_path.write_bytes(self.journal)
+            self.assertEqual(self.snapshots(), before)
+            self.assertEqual(self.map_current(), self.plan_catalog)
+
+            interrupted = self.invoke(self.run_args(), {'CDSE_CONTEXT_ADMISSION_CRASH': 'after-catalog'})
+            self.assertEqual(interrupted.returncode, 86)
+            self.assertEqual(self.map_current(), self.next_catalog)
+            self.assertEqual(self.snapshots()[1], before[1])
+            for path in (self.manifest_path, self.source_key, self.registration_key, self.password_file):
+                path.unlink()
+            result = post(complete, approval)
+            after = self.snapshots()
+            self.assertEqual(result['catalog'], self.next_catalog)
+            self.assertEqual(post(complete, approval), result)
+            self.assertEqual(result['witnessToken'], self.run_admission_cli())
+            self.assertEqual(self.snapshots(), after)
+            self.assertEqual(after[2], before[2])
+            self.assertEqual(digest.read_text(), self.pin + '\n')
 
     def test_admit_release_and_read_with_separate_acknowledgements(self):
         self.prepare_journal()

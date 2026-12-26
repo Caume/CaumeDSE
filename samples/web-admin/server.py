@@ -42,9 +42,11 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COLUMN_READ_ROUTE = "/api/columnfile/read"
-COLUMN_RELEASE_COMPLETION_ROUTES = {
-    "/api/columnfile/release-completion-target": False,
-    "/api/columnfile/release-complete": True,
+COLUMN_COMPLETION_ROUTES = {
+    "/api/columnfile/release-completion-target": ("release", False),
+    "/api/columnfile/release-complete": ("release", True),
+    "/api/columnfile/admission-completion-target": ("admission", False),
+    "/api/columnfile/admission-complete": ("admission", True),
 }
 COLUMN_RELEASE_PREPARATION_ROUTES = {
     "/api/columnfile/release-preparation-target": False,
@@ -87,6 +89,7 @@ COLUMN_EXPORT_PATHS = WITNESS_PATHS | {
 COLUMN_RELEASE_DIRECTORIES = {"registryDirectory", "witnessDirectory", "sourceExport", "publishedExport"}
 COLUMN_SCOPE_FIELDS = COLUMN_EXPORT_PATHS.keys() | {"deployment", "organization", "witnessTokenFile"}
 COLUMN_RELEASE_FIELDS = COLUMN_SCOPE_FIELDS | {"releaseEnvelope", "releaseDigestFile"}
+COLUMN_ADMISSION_FIELDS = (COLUMN_SCOPE_FIELDS - {"witnessTokenFile"}) | {"admissionJournal", "admissionDigestFile"}
 COLUMN_RELEASE_PREPARATION_FIELDS = COLUMN_SCOPE_FIELDS | {
     "admissionJournal", "admissionDigestFile", "releaseEnvelope",
 }
@@ -229,7 +232,8 @@ class Workspace:
         self.catalog = json.loads(private_file(self.root / "catalog.json", 65536).read_bytes())
         if (not isinstance(self.catalog, dict)
                 or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints",
-                                          "columnReleases", "columnReleasePreparations", "columnReleaseCompletions"}):
+                                          "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
+                                          "columnAdmissionCompletions"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -242,9 +246,11 @@ class Workspace:
                 elif section == "columnReleases":
                     self.validate_column_release(filename)
                 elif section == "columnReleasePreparations":
-                    self.validate_release_step(filename, COLUMN_RELEASE_PREPARATION_FIELDS)
+                    self.validate_column_step(filename, COLUMN_RELEASE_PREPARATION_FIELDS)
+                elif section == "columnAdmissionCompletions":
+                    self.validate_column_step(filename, COLUMN_ADMISSION_FIELDS)
                 elif section == "columnReleaseCompletions":
-                    self.validate_release_step(filename, COLUMN_RELEASE_FIELDS - {"witnessTokenFile"})
+                    self.validate_column_step(filename, COLUMN_RELEASE_FIELDS - {"witnessTokenFile"})
                 else:
                     validate_catalog_name(filename)
         databases = set(self.catalog.get("databases", {}).values())
@@ -252,9 +258,10 @@ class Workspace:
         keys = set(self.catalog.get("keys", {}).values())
         releases = self.catalog.get("columnReleases", {}).values()
         preparations = self.catalog.get("columnReleasePreparations", {}).values()
-        completions = self.catalog.get("columnReleaseCompletions", {}).values()
+        completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
+                       *self.catalog.get("columnAdmissionCompletions", {}).values()]
         if not (databases or exports or self.catalog.get("witnessCheckpoints") or releases or preparations or completions):
-            raise ValueError("configure an export, witness checkpoint, column release, or release operation")
+            raise ValueError("configure an export, witness checkpoint, column release, or column operation")
         if (databases or exports) and (not keys or databases & exports or keys & (databases | exports)):
             raise ValueError("configure distinct database, storage and key entries")
         entries = self.catalog.get("witnessCheckpoints", {}).values()
@@ -377,15 +384,15 @@ class Workspace:
                                         approvedRevision=str(successor))
 
     @staticmethod
-    def validate_release_step(entry, fields):
+    def validate_column_step(entry, fields):
         if not isinstance(entry, dict) or entry.keys() != fields:
-            raise ValueError("invalid column release catalog entry")
+            raise ValueError("invalid column operation catalog entry")
         validate_scope(entry)
         names = [entry[field] for field in entry.keys() - {"deployment", "organization"}]
         for name in names:
             validate_catalog_name(name)
         if len(set(names)) != len(names):
-            raise ValueError("configure separate release files and directories")
+            raise ValueError("configure separate column operation files and directories")
 
     @staticmethod
     def validate_column_release(entry):
@@ -477,19 +484,29 @@ class Workspace:
         return args, envelope, dict(admissionJournal=journal.name, publishedExport=entry["publishedExport"],
                                     envelope=envelope.name, approvalId=approval)
 
-    def column_release_completion(self, alias):
-        entry = self.catalog.get("columnReleaseCompletions", {}).get(alias)
+    def column_completion(self, alias, operation):
+        admission = operation == "admission"
+        section = "columnAdmissionCompletions" if admission else "columnReleaseCompletions"
+        entry = self.catalog.get(section, {}).get(alias)
         if entry is None:
-            raise ValueError("Select a configured release completion.")
-        args = self.column_release_arguments(entry, "context-column-release", require_witness=False)
+            raise ValueError(f"Select a configured {operation} completion.")
+        args = self.column_export_arguments(entry, "context-column-" + operation)
         args.insert(2, "complete")
-        envelope = self.root / entry["releaseEnvelope"]
-        digest = args[args.index("--release-digest") + 1]
-        if fingerprint(envelope) != digest:
-            raise ValueError("The release envelope does not match the independently retained digest.")
+        field = "admissionJournal" if admission else "releaseEnvelope"
+        limit = MAX_ADMISSION_JOURNAL if admission else MAX_RELEASE_ENVELOPE
+        artifact = private_file(self.root / entry[field], limit)
+        digest = private_hex_pin(self.root / entry[operation + "DigestFile"], 64)
+        if fingerprint(artifact) != digest:
+            raise ValueError(f"The {operation} evidence does not match the independently retained digest.")
+        option = "--admission-journal" if admission else "--release-envelope"
+        args.extend((option, str(artifact), "--" + operation + "-digest", digest))
         approval = sha256(json.dumps([alias, args, self.identity]).encode()).hexdigest()
-        return args, envelope, dict(publishedExport=entry["publishedExport"], envelope=envelope.name,
-                                    releaseDigest=digest, approvalId=approval)
+        details = dict(publishedExport=entry["publishedExport"], approvalId=approval)
+        if admission:
+            details.update(admissionJournal=artifact.name, admissionDigest=digest)
+        else:
+            details.update(envelope=artifact.name, releaseDigest=digest)
+        return args, artifact, details
 
     def column_registration(self, alias, action):
         entry = self.column_release(alias)
@@ -734,6 +751,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 releases = {}
                 if "columnReleasePreparations" in catalog:
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
+                if "columnAdmissionCompletions" in catalog:
+                    releases["columnAdmissionCompletions"] = sorted(catalog["columnAdmissionCompletions"])
                 if "columnReleaseCompletions" in catalog:
                     releases["columnReleaseCompletions"] = sorted(catalog["columnReleaseCompletions"])
                 if "columnReleases" in catalog:
@@ -777,7 +796,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         if (not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES
                 and self.path != COLUMN_READ_ROUTE and self.path not in COLUMN_REGISTRATION_ROUTES
                 and self.path not in COLUMN_REVOCATION_ROUTES and self.path not in COLUMN_RELEASE_PREPARATION_ROUTES
-                and self.path not in COLUMN_RELEASE_COMPLETION_ROUTES):
+                and self.path not in COLUMN_COMPLETION_ROUTES):
             self.reply(404, error="Operation unavailable.")
             return
         if self.headers.get_all("Origin") != [f"http://{self.server.authority}"]:
@@ -812,9 +831,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.run_column_registration(workspace, request, *COLUMN_REGISTRATION_ROUTES[self.path])
             elif self.path in COLUMN_REVOCATION_ROUTES:
                 self.run_column_operation(workspace, request, *COLUMN_REVOCATION_ROUTES[self.path])
-            elif self.path in COLUMN_RELEASE_COMPLETION_ROUTES:
-                self.run_column_operation(workspace, request, "complete", COLUMN_RELEASE_COMPLETION_ROUTES[self.path],
-                                          release_completion=True)
+            elif self.path in COLUMN_COMPLETION_ROUTES:
+                kind, execute = COLUMN_COMPLETION_ROUTES[self.path]
+                self.run_column_operation(workspace, request, "complete", execute, completion=kind)
             elif self.path in COLUMN_RELEASE_PREPARATION_ROUTES:
                 self.prepare_column_release(workspace, request, COLUMN_RELEASE_PREPARATION_ROUTES[self.path])
             else:
@@ -1074,24 +1093,25 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         self.reply(200, exitCode=0, registration=state)
 
-    def run_column_operation(self, workspace, request, action, execute, *, release_completion=False):
+    def run_column_operation(self, workspace, request, action, execute, *, completion=None):
         completing = action == "complete"
         confirmation = "confirmedCompletion" if completing else "confirmedPreparation"
-        fields = {"release"}
+        key = "export" if completion == "admission" else "release"
+        fields = {key}
         if execute:
             fields.update({"approvalId", "confirmedOffline", confirmation})
-        if not isinstance(request, dict) or request.keys() != fields or not isinstance(request["release"], str):
-            self.reply(400, error="Select a configured release for this step.")
+        if not isinstance(request, dict) or request.keys() != fields or not isinstance(request[key], str):
+            self.reply(400, error="Select a configured target for this step.")
             return
         if execute and (request["confirmedOffline"] is not True or request[confirmation] is not True
                         or not isinstance(request["approvalId"], str)):
-            self.reply(400, error="Review the release and explicitly confirm this offline step.")
+            self.reply(400, error="Review the target and explicitly confirm this offline step.")
             return
         try:
-            if release_completion:
-                argv, envelope, details = workspace.column_release_completion(request["release"])
+            if completion:
+                argv, envelope, details = workspace.column_completion(request[key], completion)
             else:
-                argv, envelope, details = workspace.column_revocation(request["release"], action)
+                argv, envelope, details = workspace.column_revocation(request[key], action)
         except OSError:
             self.reply(400, error="A configured artifact is unavailable.")
             return
@@ -1110,7 +1130,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         stdout = self.run_cli(workspace, argv, errors={
             1: ("The CLI could not confirm completion. Preserve the approvals and retry the same completion."
                 if completing else "The CLI could not prepare revocation. Inspect the release and any envelope on the host."),
-            2: "The release or retained approval does not match the current authority.",
+            2: "The evidence or retained approval does not match the current authority.",
             3: "This operation is unavailable in this CLI build.",
         })
         if stdout is None:

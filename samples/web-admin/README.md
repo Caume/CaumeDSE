@@ -227,6 +227,46 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Complete a column admission
+
+Prepare the journal with the installed CLI using the
+[admission runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-admission-command-147-phase-43).
+Retain the digest independently. In the private workspace, save the retained
+64-character lowercase digest in a mode `0600` file with an optional final
+newline. Configure the original journal and the same authority, key, scope
+and export references used for preparation.
+
+```json
+{
+  "columnAdmissionCompletions": {
+    "published-export": {
+      "registryDirectory": "registry",
+      "witnessDirectory": "witness",
+      "registryKey": "registry.key",
+      "witnessKey": "witness.key",
+      "deployment": "<deployment-hex>",
+      "organization": "<organization-hex>",
+      "sourceExport": "source-export",
+      "publishedExport": "published-export",
+      "admissionJournal": "admission.journal",
+      "admissionDigestFile": "admission.digest"
+    }
+  }
+}
+```
+
+Stop export and authority writers and restart the sample. Select the
+published export and choose **Review completion target**. Compare the
+journal, export and digest with your records. Confirm offline scope and
+approve **Complete admission**. The worker checks the journal against
+the retained digest twice and runs `context-column-admission complete`.
+
+Retain the blocked catalog pin and W1 witness token independently before
+locking the page. If interrupted or the response is lost, review and
+approve the same admission using the original journal and digest. The CLI
+finishes the pending witness update or returns the existing result. Use
+W1 for release preparation.
+
 ## Prepare a column release
 
 Use a published export with completed admission. Keep the original admission

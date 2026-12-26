@@ -95,6 +95,7 @@ function busy(value) {
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
+  get("column-admission-complete-fields").disabled = value;
   get("column-release-prep-fields").disabled = value;
   get("column-release-complete-fields").disabled = value;
   get("column-read-fields").disabled = value;
@@ -167,6 +168,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("config-panel").hidden = catalog.databases.length === 0;
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
+    const admissions = catalog.columnAdmissionCompletions ?? [];
     const preparations = catalog.columnReleasePreparations ?? [];
     const releases = catalog.columnReleases ?? [];
     const registrations = catalog.columnRegistrations ?? [];
@@ -186,6 +188,8 @@ unlockForm.addEventListener("submit", async (event) => {
     get("storage-panel").hidden = exports.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
+    populate("admission-complete-export", admissions, "Select a published export");
+    get("column-admission-complete-panel").hidden = admissions.length === 0;
     populate("release-prep-export", preparations, "Select an admitted export");
     get("column-release-prep-panel").hidden = preparations.length === 0;
     const completions = catalog.columnReleaseCompletions ?? [];
@@ -199,7 +203,8 @@ unlockForm.addEventListener("submit", async (event) => {
     get("column-revoke-panel").hidden = revocations.length === 0;
     lock.hidden = false;
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
-        witnesses.length ? "witness-checkpoint" : preparations.length ? "release-prep-export" :
+        witnesses.length ? "witness-checkpoint" : admissions.length ? "admission-complete-export" :
+        preparations.length ? "release-prep-export" :
         completions.length ? "release-complete-export" : releases.length ? "column-release" :
         registrations.length ? "registration-release" : "revocation-release").focus();
     report();
@@ -236,7 +241,7 @@ lock.addEventListener("click", () => {
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
-  for (const step of releaseSteps) step.reset();
+  for (const step of columnSteps) step.reset();
   columnReadForm.reset();
   get("column-release").replaceChildren();
   get("column-read-panel").hidden = true;
@@ -732,8 +737,9 @@ columnRevokeForm.addEventListener("submit", async (event) => {
   }
 });
 
-function bindReleaseStep(complete) {
-  const prefix = complete ? "release-complete" : "release-prep";
+function bindColumnStep(prefix, operation, complete) {
+  const alias = prefix === "release-complete" ? "release" : "export";
+  const base = `/api/columnfile/${operation}`;
   const field = name => get(`${prefix}-${name}`);
   const form = get(`column-${prefix}-form`);
   const selection = field("export");
@@ -756,15 +762,15 @@ function bindReleaseStep(complete) {
     if (!selection.reportValidity()) return;
     clear();
     busy(true);
-    report("Loading release target…", false, status);
+    report(`Loading ${operation} target…`, false, status);
     try {
-      const route = complete ? "release-completion-target" : "release-preparation-target";
-      const target = await api(`/api/columnfile/${route}`, { [complete ? "release" : "export"]: selection.value });
+      const route = complete ? "completion-target" : "preparation-target";
+      const target = await api(`${base}-${route}`, { [alias]: selection.value });
       approvalId = target.approvalId;
       field("published").textContent = target.publishedExport;
-      field("envelope").textContent = target.envelope;
-      if (complete) field("digest").textContent = target.releaseDigest;
-      else field("journal").textContent = target.admissionJournal;
+      if (target.envelope) field("envelope").textContent = target.envelope;
+      if (target.admissionJournal) field("journal").textContent = target.admissionJournal;
+      if (complete) field("digest").textContent = target.admissionDigest ?? target.releaseDigest;
       field("details").hidden = false;
       report("", false, status);
     } catch (error) {
@@ -778,18 +784,17 @@ function bindReleaseStep(complete) {
   form.addEventListener("submit", async event => {
     event.preventDefault();
     if (!approvalId || !field("confirmed").checked) return;
-    const request = { approvalId, confirmedOffline: true };
-    if (complete) Object.assign(request, { release: selection.value, confirmedCompletion: true });
-    else request.export = selection.value;
+    const request = { [alias]: selection.value, approvalId, confirmedOffline: true };
+    if (complete) request.confirmedCompletion = true;
     clear();
     busy(true);
-    report(complete ? "Completing release…" : "Preparing release…", false, status);
+    report(complete ? `Completing ${operation}…` : "Preparing release…", false, status);
     try {
-      const result = await api(complete ? "/api/columnfile/release-complete" : "/api/columnfile/release-prepare", request);
+      const result = await api(`${base}-${complete ? "complete" : "prepare"}`, request);
       if (complete) {
         field("catalog").textContent = result.catalog;
         field("witness-token").textContent = result.witnessToken;
-        report("Release complete. Retain both pins independently.", false, status);
+        report("Completion confirmed. Retain both pins independently.", false, status);
       } else {
         field("digest").textContent = result.releaseDigest;
         report(`Release envelope saved at ${result.envelope}.`, false, status);
@@ -812,4 +817,8 @@ function bindReleaseStep(complete) {
   };
 }
 
-const releaseSteps = [bindReleaseStep(false), bindReleaseStep(true)];
+const columnSteps = [
+  bindColumnStep("admission-complete", "admission", true),
+  bindColumnStep("release-prep", "release", false),
+  bindColumnStep("release-complete", "release", true),
+];
