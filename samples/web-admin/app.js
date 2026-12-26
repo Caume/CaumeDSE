@@ -95,6 +95,7 @@ function busy(value) {
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
+  get("column-publication-prep-fields").disabled = value;
   get("column-admission-prep-fields").disabled = value;
   get("column-admission-complete-fields").disabled = value;
   get("column-release-prep-fields").disabled = value;
@@ -169,6 +170,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("config-panel").hidden = catalog.databases.length === 0;
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
+    const publicationPreparations = catalog.columnPublicationPreparations ?? [];
     const admissionPreparations = catalog.columnAdmissionPreparations ?? [];
     const admissions = catalog.columnAdmissionCompletions ?? [];
     const preparations = catalog.columnReleasePreparations ?? [];
@@ -190,7 +192,9 @@ unlockForm.addEventListener("submit", async (event) => {
     get("storage-panel").hidden = exports.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
+    populate("publication-prep-export", publicationPreparations, "Select a publication destination");
     populate("admission-prep-export", admissionPreparations, "Select a published export");
+    get("column-publication-prep-panel").hidden = publicationPreparations.length === 0;
     get("column-admission-prep-panel").hidden = admissionPreparations.length === 0;
     populate("admission-complete-export", admissions, "Select a published export");
     get("column-admission-complete-panel").hidden = admissions.length === 0;
@@ -207,7 +211,9 @@ unlockForm.addEventListener("submit", async (event) => {
     get("column-revoke-panel").hidden = revocations.length === 0;
     lock.hidden = false;
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
-        witnesses.length ? "witness-checkpoint" : admissionPreparations.length ? "admission-prep-export" :
+        witnesses.length ? "witness-checkpoint" :
+        publicationPreparations.length ? "publication-prep-export" :
+        admissionPreparations.length ? "admission-prep-export" :
         admissions.length ? "admission-complete-export" :
         preparations.length ? "release-prep-export" :
         completions.length ? "release-complete-export" : releases.length ? "column-release" :
@@ -780,8 +786,13 @@ function bindColumnStep(prefix, operation, complete) {
         field("approval").textContent = target.approvalFile;
         field("approval-digest").textContent = target.approvalDigest;
         field("witness").textContent = target.witnessTokenFile;
-        field("publication-row").hidden = !target.publicationDigest;
-        field("publication").textContent = target.publicationDigest ?? "";
+        if (operation === "publication") {
+          field("staging").textContent = target.staging;
+          field("intent").textContent = target.publicationIntent;
+        } else {
+          field("publication-row").hidden = !target.publicationDigest;
+          field("publication").textContent = target.publicationDigest ?? "";
+        }
       }
       field("details").hidden = false;
       report("", false, status);
@@ -808,8 +819,8 @@ function bindColumnStep(prefix, operation, complete) {
         field("witness-token").textContent = result.witnessToken;
         report("Completion confirmed. Retain both pins independently.", false, status);
       } else {
-        field("digest").textContent = result.admissionDigest ?? result.releaseDigest;
-        report(`Saved ${result.admissionJournal ?? result.envelope} on the host.`, false, status);
+        field("digest").textContent = result.publicationDigest ?? result.admissionDigest ?? result.releaseDigest;
+        report(`Saved ${result.publicationIntent ?? result.admissionJournal ?? result.envelope} on the host.`, false, status);
       }
       field("result").hidden = false;
     } catch (error) {
@@ -830,6 +841,7 @@ function bindColumnStep(prefix, operation, complete) {
 }
 
 const columnSteps = [
+  bindColumnStep("publication-prep", "publication", false),
   bindColumnStep("admission-prep", "admission", false),
   bindColumnStep("admission-complete", "admission", true),
   bindColumnStep("release-prep", "release", false),

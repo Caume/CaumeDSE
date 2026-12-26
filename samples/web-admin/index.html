@@ -163,6 +163,34 @@
         </dl>
       </section>
     </section>
+    <section class="panel" id="column-publication-prep-panel" aria-labelledby="column-publication-prep-title" hidden>
+      <h2 id="column-publication-prep-title">Prepare a publication intent</h2>
+      <form id="column-publication-prep-form">
+        <fieldset id="column-publication-prep-fields">
+          <label for="publication-prep-export">Publication destination</label>
+          <select id="publication-prep-export" required></select>
+          <button type="button" id="load-publication-prep">Review publication target</button>
+          <div id="publication-prep-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Publication destination</dt><dd id="publication-prep-published"></dd></div>
+              <div><dt>Approval file</dt><dd id="publication-prep-approval"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="publication-prep-approval-digest"></dd></div>
+              <div><dt>W0 token file</dt><dd id="publication-prep-witness"></dd></div>
+              <div><dt>Staged export</dt><dd id="publication-prep-staging"></dd></div>
+              <div><dt>Intent on host</dt><dd id="publication-prep-intent"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="publication-prep-confirmed" required>
+              <span>I approve preparing this publication and confirm that export and authority writers are stopped.</span>
+            </label>
+            <button>Prepare intent</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="publication-prep-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="publication-prep-result" hidden>
+        <div><dt>Publication digest to retain independently</dt><dd id="publication-prep-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="column-admission-prep-panel" aria-labelledby="column-admission-prep-title" hidden>
       <h2 id="column-admission-prep-title">Prepare a column admission</h2>
       <form id="column-admission-prep-form">
