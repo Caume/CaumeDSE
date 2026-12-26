@@ -96,6 +96,7 @@ function busy(value) {
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
   get("column-publication-prep-fields").disabled = value;
+  get("column-publication-finish-fields").disabled = value;
   get("column-admission-prep-fields").disabled = value;
   get("column-admission-complete-fields").disabled = value;
   get("column-release-prep-fields").disabled = value;
@@ -171,6 +172,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
     const publicationPreparations = catalog.columnPublicationPreparations ?? [];
+    const publications = catalog.columnPublications ?? [];
     const admissionPreparations = catalog.columnAdmissionPreparations ?? [];
     const admissions = catalog.columnAdmissionCompletions ?? [];
     const preparations = catalog.columnReleasePreparations ?? [];
@@ -193,8 +195,10 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
     populate("publication-prep-export", publicationPreparations, "Select a publication destination");
+    populate("publication-finish-export", publications, "Select a publication destination");
     populate("admission-prep-export", admissionPreparations, "Select a published export");
     get("column-publication-prep-panel").hidden = publicationPreparations.length === 0;
+    get("column-publication-finish-panel").hidden = publications.length === 0;
     get("column-admission-prep-panel").hidden = admissionPreparations.length === 0;
     populate("admission-complete-export", admissions, "Select a published export");
     get("column-admission-complete-panel").hidden = admissions.length === 0;
@@ -213,6 +217,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
         witnesses.length ? "witness-checkpoint" :
         publicationPreparations.length ? "publication-prep-export" :
+        publications.length ? "publication-finish-export" :
         admissionPreparations.length ? "admission-prep-export" :
         admissions.length ? "admission-complete-export" :
         preparations.length ? "release-prep-export" :
@@ -754,6 +759,7 @@ function bindColumnStep(prefix, operation, complete) {
   const field = name => get(`${prefix}-${name}`);
   const form = get(`column-${prefix}-form`);
   const selection = field("export");
+  const publicationAction = field("action");
   const review = get(`load-${prefix}`);
   const status = `${prefix}-status`;
   let approvalId = "";
@@ -762,20 +768,24 @@ function bindColumnStep(prefix, operation, complete) {
     approvalId = "";
     field("confirmed").checked = false;
     field("details").hidden = true;
-    field("result").hidden = true;
     for (const value of form.querySelectorAll("dd")) value.textContent = "";
-    for (const value of field("result").querySelectorAll("dd")) value.textContent = "";
+    if (!publicationAction) {
+      field("result").hidden = true;
+      for (const value of field("result").querySelectorAll("dd")) value.textContent = "";
+    }
     report("", false, status);
   }
 
   selection.addEventListener("input", clear);
+  publicationAction?.addEventListener("change", clear);
   review.addEventListener("click", async () => {
     if (!selection.reportValidity()) return;
     clear();
     busy(true);
     report(`Loading ${operation} target…`, false, status);
     try {
-      const route = complete ? "completion-target" : "preparation-target";
+      const route = publicationAction ? `${publicationAction.value}-target` :
+        complete ? "completion-target" : "preparation-target";
       const target = await api(`${base}-${route}`, { [alias]: selection.value });
       approvalId = target.approvalId;
       field("published").textContent = target.publishedExport;
@@ -789,6 +799,11 @@ function bindColumnStep(prefix, operation, complete) {
         if (operation === "publication") {
           field("staging").textContent = target.staging;
           field("intent").textContent = target.publicationIntent;
+          if (publicationAction) {
+            field("location").textContent = target.location;
+            field("digest").textContent = target.publicationDigest;
+            field("submit").textContent = publicationAction.value === "publish" ? "Publish export" : "Recover publication";
+          }
         } else {
           field("publication-row").hidden = !target.publicationDigest;
           field("publication").textContent = target.publicationDigest ?? "";
@@ -809,11 +824,18 @@ function bindColumnStep(prefix, operation, complete) {
     if (!approvalId || !field("confirmed").checked) return;
     const request = { [alias]: selection.value, approvalId, confirmedOffline: true };
     if (complete) request.confirmedCompletion = true;
+    if (publicationAction) request.confirmedPublication = true;
+    const action = publicationAction ? publicationAction.value : complete ? "complete" : "prepare";
     clear();
     busy(true);
-    report(complete ? `Completing ${operation}…` : `Preparing ${operation}…`, false, status);
+    report(publicationAction ? "Verifying publication…" :
+      complete ? `Completing ${operation}…` : `Preparing ${operation}…`, false, status);
     try {
-      const result = await api(`${base}-${complete ? "complete" : "prepare"}`, request);
+      const result = await api(`${base}-${action}`, request);
+      if (publicationAction) {
+        report(`Publication verified for ${result.publishedExport}.`, false, status);
+        return;
+      }
       if (complete) {
         field("catalog").textContent = result.catalog;
         field("witness-token").textContent = result.witnessToken;
@@ -842,6 +864,7 @@ function bindColumnStep(prefix, operation, complete) {
 
 const columnSteps = [
   bindColumnStep("publication-prep", "publication", false),
+  bindColumnStep("publication-finish", "publication", false),
   bindColumnStep("admission-prep", "admission", false),
   bindColumnStep("admission-complete", "admission", true),
   bindColumnStep("release-prep", "release", false),

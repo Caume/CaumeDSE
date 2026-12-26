@@ -50,11 +50,15 @@ COLUMN_COMPLETION_ROUTES = {
     "/api/columnfile/admission-completion-target": ("admission", False),
     "/api/columnfile/admission-complete": ("admission", True),
 }
-COLUMN_PREPARATION_ROUTES = {
+COLUMN_STEP_ROUTES = {
     "/api/columnfile/release-preparation-target": ("release", False),
     "/api/columnfile/release-prepare": ("release", True),
     "/api/columnfile/publication-preparation-target": ("publication", False),
     "/api/columnfile/publication-prepare": ("publication", True),
+    "/api/columnfile/publication-publish-target": ("publish", False),
+    "/api/columnfile/publication-publish": ("publish", True),
+    "/api/columnfile/publication-recover-target": ("recover", False),
+    "/api/columnfile/publication-recover": ("recover", True),
     "/api/columnfile/admission-preparation-target": ("admission", False),
     "/api/columnfile/admission-prepare": ("admission", True),
 }
@@ -246,7 +250,7 @@ class Workspace:
                 or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints",
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
-                                          "columnPublicationPreparations"}):
+                                          "columnPublicationPreparations", "columnPublications"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -260,6 +264,8 @@ class Workspace:
                     self.validate_column_release(filename)
                 elif section == "columnReleasePreparations":
                     self.validate_column_step(filename, COLUMN_RELEASE_PREPARATION_FIELDS)
+                elif section == "columnPublications":
+                    self.validate_column_step(filename, COLUMN_PUBLICATION_FIELDS | {"publicationDigestFile"})
                 elif section == "columnPublicationPreparations":
                     self.validate_column_step(filename, COLUMN_PUBLICATION_FIELDS)
                 elif section == "columnAdmissionPreparations":
@@ -274,7 +280,8 @@ class Workspace:
         exports = set(self.catalog.get("storageExports", {}).values())
         keys = set(self.catalog.get("keys", {}).values())
         releases = self.catalog.get("columnReleases", {}).values()
-        publications = self.catalog.get("columnPublicationPreparations", {}).values()
+        publications = [*self.catalog.get("columnPublicationPreparations", {}).values(),
+                        *self.catalog.get("columnPublications", {}).values()]
         admissions = self.catalog.get("columnAdmissionPreparations", {}).values()
         preparations = self.catalog.get("columnReleasePreparations", {}).values()
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
@@ -470,7 +477,7 @@ class Workspace:
             raise ValueError("Select a configured column release.")
         return entry
 
-    def column_export_arguments(self, entry, command):
+    def column_export_arguments(self, entry, command, *, recovery=False):
         self.check_root()
         args = [str(self.admin), command,
                 "--deployment", entry["deployment"], "--organization", entry["organization"]]
@@ -478,7 +485,9 @@ class Workspace:
             path = self.root / entry[field]
             if field == "publishedExport" and command == "context-column-publication":
                 if os.path.lexists(path):
-                    raise ValueError("The publication destination must be absent.")
+                    if not recovery:
+                        raise ValueError("The publication destination must be absent.")
+                    private_directory(path)
             elif field in COLUMN_RELEASE_DIRECTORIES:
                 private_directory(path)
             else:
@@ -495,13 +504,16 @@ class Workspace:
             args.extend(("--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)))
         return args
 
-    def column_approval_preparation(self, alias, operation):
-        section = "columnPublicationPreparations" if operation == "publication" else "columnAdmissionPreparations"
+    def column_approval_step(self, alias, operation):
+        sections = {"publication": "columnPublicationPreparations", "admission": "columnAdmissionPreparations",
+                    "publish": "columnPublications", "recover": "columnPublications"}
+        section = sections[operation]
         entry = self.catalog.get(section, {}).get(alias)
         if entry is None:
             raise ValueError("Select a configured export.")
-        args = self.column_export_arguments(entry, f"context-column-{operation}")
-        args.insert(2, "prepare")
+        command = "context-column-admission" if operation == "admission" else "context-column-publication"
+        args = self.column_export_arguments(entry, command, recovery=operation == "recover")
+        args.insert(2, operation if operation in ("publish", "recover") else "prepare")
         approval = private_file(self.root / entry["approvalFile"], MAX_ADMISSION_APPROVAL)
         digest = private_hex_pin(self.root / entry["approvalDigestFile"], 64)
         if fingerprint(approval) != digest:
@@ -510,23 +522,25 @@ class Workspace:
                      "--retained-witness-token", private_hex_pin(self.root / entry["witnessTokenFile"], 80)))
         details = dict(publishedExport=entry["publishedExport"], approvalFile=approval.name, approvalDigest=digest,
                        witnessTokenFile=entry["witnessTokenFile"])
-        if operation == "publication":
-            output = self.publication_intent(approval, entry, details)
-        else:
+        if operation == "admission":
             output = self.root / entry["admissionJournal"]
             args.extend(("--admission-journal", str(output)))
             details["admissionJournal"] = output.name
+        else:
+            output = self.publication_intent(approval, entry, details, recovery=operation == "recover")
         if "publicationDigestFile" in entry:
             pin = private_hex_pin(self.root / entry["publicationDigestFile"], 64)
             args.extend(("--publication-digest", pin))
             details["publicationDigest"] = pin
+            if operation in ("publish", "recover") and fingerprint(private_file(output, MAX_PUBLICATION_INTENT)) != pin:
+                raise ValueError("The intent does not match the independently retained publication digest.")
         for field, option in (("sourceKey", "--source-key-file"), ("registrationKey", "--registration-key-file"),
                               ("passwordFile", "--password-file")):
             args.extend((option, str(private_file(self.root / entry[field], 256))))
-        details["approvalId"] = sha256(json.dumps([alias, args, self.identity]).encode()).hexdigest()
+        details["approvalId"] = sha256(json.dumps([alias, args, details, self.identity]).encode()).hexdigest()
         return args, output, details
 
-    def publication_intent(self, approval, entry, details):
+    def publication_intent(self, approval, entry, details, *, recovery):
         try:
             manifest = json.loads(approval.read_bytes())
             directory = Path(manifest["publicationDirectory"])
@@ -541,7 +555,16 @@ class Workspace:
                 or "publicationDigest" in manifest):
             raise ValueError("Configure a separate workspace stage and publication directory for a new intent.")
         private_directory(directory)
-        private_directory(self.root / stage)
+        staged = self.root / stage
+        published = self.root / entry["publishedExport"]
+        if recovery and os.path.lexists(published):
+            if os.path.lexists(staged):
+                raise ValueError("Both stage and destination exist. Inspect the export on the host.")
+            details["location"] = published.name
+        else:
+            private_directory(staged)
+            if "publicationDigestFile" in entry:
+                details["location"] = stage
         details.update(staging=stage, publicationIntent=f"{directory.name}/{job}")
         return directory / job
 
@@ -827,6 +850,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 releases = {}
                 if "columnReleasePreparations" in catalog:
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
+                if "columnPublications" in catalog:
+                    releases["columnPublications"] = sorted(catalog["columnPublications"])
                 if "columnPublicationPreparations" in catalog:
                     releases["columnPublicationPreparations"] = sorted(catalog["columnPublicationPreparations"])
                 if "columnAdmissionPreparations" in catalog:
@@ -875,7 +900,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         operation = OPERATIONS.get(self.path)
         if (not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES
                 and self.path != COLUMN_READ_ROUTE and self.path not in COLUMN_REGISTRATION_ROUTES
-                and self.path not in COLUMN_REVOCATION_ROUTES and self.path not in COLUMN_PREPARATION_ROUTES
+                and self.path not in COLUMN_REVOCATION_ROUTES and self.path not in COLUMN_STEP_ROUTES
                 and self.path not in COLUMN_COMPLETION_ROUTES):
             self.reply(404, error="Operation unavailable.")
             return
@@ -914,8 +939,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             elif self.path in COLUMN_COMPLETION_ROUTES:
                 kind, execute = COLUMN_COMPLETION_ROUTES[self.path]
                 self.run_column_operation(workspace, request, "complete", execute, completion=kind)
-            elif self.path in COLUMN_PREPARATION_ROUTES:
-                self.prepare_column(workspace, request, *COLUMN_PREPARATION_ROUTES[self.path])
+            elif self.path in COLUMN_STEP_ROUTES:
+                self.column_step(workspace, request, *COLUMN_STEP_ROUTES[self.path])
             else:
                 with ExitStack() as resources:
                     self.run_reprotect(workspace, request, *operation, resources)
@@ -1225,20 +1250,24 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.reply_prepared_artifact(envelope, receipt[1], REVOCATION_ENVELOPE_MAX_BYTES,
                                      details["envelope"], "revocationDigest")
 
-    def prepare_column(self, workspace, request, operation, execute):
+    def column_step(self, workspace, request, operation, execute):
+        publishing = operation in ("publish", "recover")
         fields = {"export", "approvalId", "confirmedOffline"} if execute else {"export"}
+        if execute and publishing:
+            fields.add("confirmedPublication")
         if (not isinstance(request, dict) or request.keys() != fields or not isinstance(request["export"], str)
                 or (execute and (request["confirmedOffline"] is not True
-                                 or not isinstance(request["approvalId"], str)))):
-            self.reply(400, error="Select a configured export and review it before confirming preparation.")
+                                 or not isinstance(request["approvalId"], str)
+                                 or (publishing and request["confirmedPublication"] is not True)))):
+            self.reply(400, error="Select a configured export and confirm the reviewed offline action.")
             return
         try:
             if operation == "release":
                 argv, output, details = workspace.column_release_preparation(request["export"])
             else:
-                argv, output, details = workspace.column_approval_preparation(request["export"], operation)
+                argv, output, details = workspace.column_approval_step(request["export"], operation)
         except OSError:
-            self.reply(400, error="A configured preparation input is unavailable.")
+            self.reply(400, error="A configured column operation input is unavailable.")
             return
         except ValueError as exc:
             self.reply(400, error=str(exc))
@@ -1248,6 +1277,19 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         if request["approvalId"] != details["approvalId"]:
             self.reply(409, error="The evidence or destination changed. Review it again.")
+            return
+        if publishing:
+            stdout = self.run_cli(workspace, argv, errors={
+                1: "Publication could not be confirmed. Preserve the original evidence and review recovery.",
+                2: "The retained evidence does not match the current authority.",
+                3: "Publication is unavailable in this CLI build.",
+            })
+            if stdout is None:
+                return
+            if stdout != b"publication-complete\n":
+                self.reply(502, error="Unexpected receipt. Preserve the original evidence and review recovery.")
+                return
+            self.reply(200, exitCode=0, publication="complete", publishedExport=details["publishedExport"])
             return
         if os.path.lexists(output):
             self.reply(409, error="The output already exists. Preserve it and inspect it on the host.")
