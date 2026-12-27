@@ -44,6 +44,7 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COPY_ROUTES = {
+    "/api/copy-plan/check-registration": "registration",
     "/api/copy-plan/check-candidate": "candidate",
     "/api/copy-plan/status": "status",
     "/api/copy-plan/preparation-target": "review",
@@ -54,9 +55,11 @@ COPY_ROUTES = {
     "/api/copy-plan/commit": "commit",
 }
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
-CANDIDATE_RECEIPT = re.compile(
-    rb"state=verified-legacy-candidate\npublication=disabled\ninventory=complete-columnfile-cells\n"
+COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3}
+COPY_CHECK_RECEIPT = re.compile(
+    rb"state=verified-legacy-(candidate|registration)\npublication=disabled\ninventory=complete-columnfile-cells\n"
     rb"context-authentication=absent\nplan-digest=([0-9a-f]{64})\n"
+    rb"(?:registration=selected-source-columnfile\nresources-digest=([0-9a-f]{64})\n)?"
 )
 COPY_RECEIPT = re.compile(
     rb"state=(prepared|ready|committed|witness-advanced)\nplan-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
@@ -276,7 +279,7 @@ class Workspace:
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
                                           "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
-                                          "copyCandidates"}):
+                                          "copyCandidates", "copyRegistrations"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -286,7 +289,7 @@ class Workspace:
                     raise ValueError("invalid catalog alias")
                 if section == "copyPlanPreparations":
                     self.validate_column_step(filename, COPY_PLAN_FIELDS - {"planDigestFile"})
-                elif section == "copyCandidates":
+                elif section in ("copyCandidates", "copyRegistrations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey"})
                 elif section == "copyPlanAdvances":
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"approvedRegistryFile"})
@@ -321,6 +324,7 @@ class Workspace:
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
                        *self.catalog.get("columnAdmissionCompletions", {}).values()]
         plans = [*self.catalog.get("copyPlans", {}).values(),
+                 *self.catalog.get("copyRegistrations", {}).values(),
                  *self.catalog.get("copyCandidates", {}).values(),
                  *self.catalog.get("copyPlanAdvances", {}).values(),
                  *self.catalog.get("copyPlanCommits", {}).values(),
@@ -393,7 +397,7 @@ class Workspace:
         fields = {"copyPlan"}
         confirmation = {"prepare": "confirmedPreparation", "commit": "confirmedCommit",
                         "advance": "confirmedAdvance"}.get(action)
-        if action in ("status", "candidate") or confirmation:
+        if action in ("status", "candidate", "registration") or confirmation:
             fields.add("confirmedOffline")
         if confirmation:
             fields.update({"approvalId", confirmation})
@@ -403,7 +407,7 @@ class Workspace:
                 or (confirmation and (request[confirmation] is not True
                                       or not isinstance(request["approvalId"], str)))):
             raise ValueError("Select a copy plan and confirm the requested offline action.")
-        sections = {"candidate": "copyCandidates", "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
+        sections = {"registration": "copyRegistrations", "candidate": "copyCandidates", "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
                     "advance": "copyPlanAdvances", "advance-review": "copyPlanAdvances"}
         section = sections[action]
@@ -424,7 +428,7 @@ class Workspace:
             raise ValueError("Invalid copy approval.") from None
         paths = {"manager": self.root / entry["registryDirectory"], "witness": self.root / entry["witnessDirectory"],
                  "export": self.root / entry["exportDirectory"], "plan": plan}
-        schema = 2 if action == "candidate" else 1
+        schema = COPY_CHECK_SCHEMAS.get(action, 1)
         if (not isinstance(manifest, dict) or manifest.get("schema") != schema
                 or any(manifest.get(field) != entry[field] for field in ("deployment", "organization"))
                 or any(manifest.get(field) != str(path) for field, path in paths.items())):
@@ -441,20 +445,25 @@ class Workspace:
             if fingerprint(private_file(plan, MAX_COPY_PLAN)) != digest:
                 raise ValueError("The plan does not match its retained digest.")
             args.extend(("--plan-digest", digest, "--status"))
-        if action == "candidate":
+        if action in COPY_CHECK_SCHEMAS:
             directory = self.root / entry["candidateDirectory"]
             private_directory(directory)
-            for field, parent in (("source", paths["export"]), ("candidate", directory)):
+            files = {"source": paths["export"], "candidate": directory}
+            if action == "registration":
+                files["resources"] = paths["export"]
+            for field, parent in files.items():
                 value = manifest.get(field)
                 if not isinstance(value, str) or Path(value).parent != parent or value != str(Path(value)):
                     raise ValueError("The approved file must be a direct child of its configured directory.")
                 validate_catalog_name(Path(value).name)
             key = private_file(self.root / entry["organizationKey"], 257)
-            args[-1] = "--check-candidate"
+            args[-1] = f"--check-{action}"
             args.extend(("--org-key-file", str(key)))
         details = dict(approvalFile=approval.name, approvalDigest=approval_digest,
                        witnessTokenFile=entry["witnessTokenFile"], planFile=str(plan.relative_to(self.root)),
                        deployment=entry["deployment"], organization=entry["organization"])
+        if action == "registration":
+            details["resourcesDigest"] = manifest.get("resourcesDigest")
         if section == "copyPlanPreparations":
             args.append("--prepare")
         if section == "copyPlanAdvances":
@@ -968,6 +977,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyPlanPreparations" in catalog:
                     releases["copyPlanPreparations"] = sorted(catalog["copyPlanPreparations"])
+                if "copyRegistrations" in catalog:
+                    releases["copyRegistrations"] = sorted(catalog["copyRegistrations"])
                 if "copyCandidates" in catalog:
                     releases["copyCandidates"] = sorted(catalog["copyCandidates"])
                 if "copyPlanAdvances" in catalog:
@@ -1210,7 +1221,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="Advance requires a committed plan and the independently approved registry token.")
                 return
             details.update(current)
-        if action not in ("status", "candidate"):
+        if action not in ("status", "candidate", "registration"):
             review = [operation, request["copyPlan"], argv, details, workspace.identity]
             details["approvalId"] = sha256(json.dumps(review).encode()).hexdigest()
             if action == operation and request["approvalId"] != details["approvalId"]:
@@ -1233,6 +1244,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if action in ("commit", "advance") and any(result[key] != details[key] for key in ("registry", "catalog")):
             self.reply(502, error="The allocation receipt differs from the review. Check status before retrying.")
             return
+        if action == "registration" and result["resourcesDigest"] != details["resourcesDigest"]:
+            self.reply(502, error="The ResourcesDB digest differs from the approved digest.")
+            return
         if action == "prepare":
             try:
                 saved = fingerprint(private_file(plan, MAX_COPY_PLAN))
@@ -1250,14 +1264,19 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
-        if action == "candidate":
-            receipt = CANDIDATE_RECEIPT.fullmatch(stdout)
-            if not receipt or receipt[1].decode("ascii") != argv[argv.index("--plan-digest") + 1]:
-                self.reply(502, error="Unexpected candidate verification receipt.")
+        if action in COPY_CHECK_SCHEMAS:
+            receipt = COPY_CHECK_RECEIPT.fullmatch(stdout)
+            if (not receipt or receipt[1].decode("ascii") != action
+                    or receipt[2].decode("ascii") != argv[argv.index("--plan-digest") + 1]
+                    or bool(receipt[3]) != (action == "registration")):
+                self.reply(502, error="Unexpected copy verification receipt.")
                 return None
-            return dict(state="verified-legacy-candidate", publication="disabled",
-                        inventory="complete-columnfile-cells", contextAuthentication="absent",
-                        planDigest=receipt[1].decode("ascii"))
+            result = dict(state=f"verified-legacy-{action}", publication="disabled",
+                          inventory="complete-columnfile-cells", contextAuthentication="absent",
+                          planDigest=receipt[2].decode("ascii"))
+            if action == "registration":
+                result.update(registration="selected-source-columnfile", resourcesDigest=receipt[3].decode("ascii"))
+            return result
         receipt = COPY_RECEIPT.fullmatch(stdout)
         states = {"status": (b"ready", b"committed"), "prepare": (b"prepared",), "commit": (b"committed",)}
         states["advance"] = (b"witness-advanced",)

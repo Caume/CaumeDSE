@@ -1984,15 +1984,45 @@ class CopyRegistrationTests(CopyCandidateTests):
         self.assertEqual(data['context-authentication'], 'absent')
         return data
 
+    def check_web_registration(self):
+        entry, pins = self.copy_web_entry()
+        entry.update(candidateDirectory=self.candidate_directory.name, organizationKey=self.org_key.name)
+        route = '/api/copy-plan/check-registration'
+        query = dict(copyPlan='registered', confirmedOffline=True)
+        with serve_web_admin(self, self.root, ADMIN, {'copyRegistrations': {'registered': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyRegistrations'], ['registered'])
+            post(route, query, 401, Authorization='Bearer invalid')
+            post(route, query, 403, Origin='http://other-host.example')
+            post(route, query | {'confirmedOffline': False}, 400)
+            post(route, query | {'resources': 'other'}, 400)
+            post('/api/copy-plan/check-candidate', query, 400)
+            cli = self.verified_registration()
+            self.assertEqual(post(route, query), dict(state=cli['state'], publication=cli['publication'],
+                             inventory=cli['inventory'], contextAuthentication=cli['context-authentication'],
+                             planDigest=cli['plan-digest'], registration=cli['registration'],
+                             resourcesDigest=cli['resources-digest']))
+            self.approval['resources'] = str(self.root.parent / 'ResourcesDB')
+            self.write_copy_approval()
+            pin = self.root / 'approval.digest'
+            post(route, query, 400)
+            pin.write_text(hashlib.sha256(self.approval_file.read_bytes()).hexdigest())
+            post(route, query, 400)
+            self.approval['resources'] = str(self.resources)
+            self.write_copy_approval()
+            pin.write_text(pins['approval.digest'])
+
     def test_registration_ready_preflight_is_read_only(self):
         paths = (self.resources, self.source_file, self.candidate_file, self.plan,
                  self.authority / 'registry.sqlite', self.witness / 'witness.sqlite')
         before = [path.read_bytes() for path in paths]
-        self.verified_registration()
+        self.check_web_registration()
         self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_registration_preflight_cbc(self):
-        self.verified_registration()
+        self.check_web_registration()
 
     def test_registration_committed_preflight_does_not_advance_witness(self):
         self.commit_allocation()
