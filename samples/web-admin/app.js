@@ -94,6 +94,7 @@ function busy(value) {
   get("witness-fields").disabled = value;
   get("copy-prep-fields").disabled = value;
   get("copy-commit-fields").disabled = value;
+  get("copy-advance-fields").disabled = value;
   get("copy-plan-fields").disabled = value;
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
@@ -176,6 +177,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const witnesses = catalog.witnessCheckpoints ?? [];
     const copyPreparations = catalog.copyPlanPreparations ?? [];
     const copyCommits = catalog.copyPlanCommits ?? [];
+    const copyAdvances = catalog.copyPlanAdvances ?? [];
     const copyPlans = catalog.copyPlans ?? [];
     const publicationPreparations = catalog.columnPublicationPreparations ?? [];
     const publications = catalog.columnPublications ?? [];
@@ -200,8 +202,10 @@ unlockForm.addEventListener("submit", async (event) => {
     get("storage-panel").hidden = exports.length === 0;
     populate("copy-prep", copyPreparations, "Select a copy plan");
     populate("copy-commit", copyCommits, "Select a copy plan");
+    populate("copy-advance", copyAdvances, "Select a copy plan");
     get("copy-prep-panel").hidden = copyPreparations.length === 0;
     get("copy-commit-panel").hidden = copyCommits.length === 0;
+    get("copy-advance-panel").hidden = copyAdvances.length === 0;
     populate("copy-plan", copyPlans, "Select a copy plan");
     get("copy-plan-panel").hidden = copyPlans.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
@@ -230,6 +234,7 @@ unlockForm.addEventListener("submit", async (event) => {
         witnesses.length ? "witness-checkpoint" :
         copyPreparations.length ? "copy-prep" :
         copyCommits.length ? "copy-commit" :
+        copyAdvances.length ? "copy-advance" :
         copyPlans.length ? "copy-plan" :
         publicationPreparations.length ? "publication-prep-export" :
         publications.length ? "publication-finish-export" :
@@ -272,8 +277,10 @@ lock.addEventListener("click", () => {
   for (const reset of copyReviews) reset();
   get("copy-prep").replaceChildren();
   get("copy-commit").replaceChildren();
+  get("copy-advance").replaceChildren();
   get("copy-prep-panel").hidden = true;
   get("copy-commit-panel").hidden = true;
+  get("copy-advance-panel").hidden = true;
   clearCopyStatus();
   get("copy-plan").replaceChildren();
   get("copy-plan-panel").hidden = true;
@@ -777,12 +784,13 @@ columnRevokeForm.addEventListener("submit", async (event) => {
 });
 
 function showCopyReceipt(prefix, result) {
-  const states = { prepared: "Prepared", ready: "Ready to commit", committed: "Committed" };
+  const states = { prepared: "Prepared", ready: "Ready to commit", committed: "Committed", "witness-advanced": "Committed" };
   get(`${prefix}-state`).textContent = states[result.state];
   get(`${prefix}-witness`).textContent = result.witnessState.replaceAll("-", " ");
   get(`${prefix}-digest`).textContent = result.planDigest;
   get(`${prefix}-registry`).textContent = result.registry;
   get(`${prefix}-catalog`).textContent = result.catalog;
+  if (result.witnessToken) get(`${prefix}-token`).textContent = result.witnessToken;
 }
 
 function bindCopyReview(prefix, action, route, confirmation) {
@@ -809,7 +817,8 @@ function bindCopyReview(prefix, action, route, confirmation) {
       for (const name of ["deployment", "organization", "approvalFile", "approvalDigest", "witnessTokenFile", "planFile"]) {
         field(name).textContent = target[name];
       }
-      if (action === "commit") showCopyReceipt("copy-commit-review", target);
+      if (action !== "prepare") showCopyReceipt(`${prefix}-review`, target);
+      if (action === "advance") field("approvedRegistryFile").textContent = target.approvedRegistryFile;
       field("details").hidden = false;
     } catch (error) {
       report(error.message, true, `${prefix}-status`);
@@ -831,6 +840,7 @@ function bindCopyReview(prefix, action, route, confirmation) {
 const copyReviews = [
   bindCopyReview("copy-prep", "prepare", "preparation-target", "confirmedPreparation"),
   bindCopyReview("copy-commit", "commit", "commit-target", "confirmedCommit"),
+  bindCopyReview("copy-advance", "advance", "advance-target", "confirmedAdvance"),
 ];
 
 function clearCopyStatus() {
@@ -844,13 +854,13 @@ async function runCopyPlan(prefix, action, request) {
   busy(true);
   const status = `${prefix}-status`;
   const progress = { prepare: "Preparing the signed plan…", commit: "Committing the allocation…",
-    status: "Checking the retained plan…" };
+    advance: "Advancing the witness…", status: "Checking the retained plan…" };
   report(progress[action], false, status);
   try {
     const result = await api(`/api/copy-plan/${action}`, request);
     showCopyReceipt(prefix, result);
     get(`${prefix}-result`).hidden = false;
-    report("Copy plan verified.", false, status);
+    report(action === "advance" ? "Witness advance verified." : "Copy plan verified.", false, status);
   } catch (error) {
     report(error.message, true, status);
   } finally {
