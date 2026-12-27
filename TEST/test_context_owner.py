@@ -1747,17 +1747,49 @@ class CopyCandidateTests(CopyOwnerTests):
         self.write_copy_approval()
         return result
 
+    def check_web_candidate(self):
+        entry, pins = self.copy_web_entry()
+        entry.update(candidateDirectory=self.candidate_directory.name, organizationKey=self.org_key.name)
+        route = '/api/copy-plan/check-candidate'
+        query = dict(copyPlan='candidate', confirmedOffline=True)
+        with serve_web_admin(self, self.root, ADMIN, {'copyCandidates': {'candidate': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyCandidates'], ['candidate'])
+            post(route, query, 401, Authorization='Bearer invalid')
+            post(route, query, 403, Origin='http://other-host.example')
+            post(route, query | {'confirmedOffline': False}, 400)
+            post(route, query | {'candidate': 'other'}, 400)
+            post(route, query | {'copyPlan': 'unknown'}, 400)
+            (self.root / 'plan.digest').write_text('0'*64)
+            post(route, query, 400)
+            (self.root / 'plan.digest').write_text(pins['plan.digest'])
+            self.org_key.chmod(0o644)
+            post(route, query, 400)
+            self.org_key.chmod(0o600)
+            cli = self.verified_candidate()
+            self.assertEqual(post(route, query), dict(state=cli['state'], publication=cli['publication'],
+                             inventory=cli['inventory'], contextAuthentication=cli['context-authentication'],
+                             planDigest=cli['plan-digest']))
+            self.approval['candidate'] = str(self.root.parent / 'outside.sqlite')
+            self.write_copy_approval()
+            (self.root / 'approval.digest').write_text(hashlib.sha256(self.approval_file.read_bytes()).hexdigest())
+            post(route, query, 400)
+            self.approval['candidate'] = str(self.candidate_file)
+            self.write_copy_approval()
+
     def test_candidate_complete_ready_preflight_is_read_only(self):
         paths = (self.source_file, self.candidate_file, self.plan,
                  self.authority / 'registry.sqlite', self.witness / 'witness.sqlite')
         before = [path.read_bytes() for path in paths]
-        self.verified_candidate()
+        self.check_web_candidate()
         self.assertEqual([path.read_bytes() for path in paths], before)
         self.assertEqual(self.current(), self.approval['registry'])
         self.assertEqual(self.map_current(), self.approval['catalog'])
 
     def test_candidate_complete_preflight_cbc(self):
-        self.verified_candidate()
+        self.check_web_candidate()
 
     def test_candidate_committed_allocation_still_requires_witness_and_plan(self):
         self.commit_allocation()

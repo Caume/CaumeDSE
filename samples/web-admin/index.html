@@ -280,6 +280,26 @@
         <div><dt>Catalog token</dt><dd id="copy-advance-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-candidate-panel" aria-labelledby="copy-candidate-title" hidden>
+      <h2 id="copy-candidate-title">Check a legacy ColumnFile candidate</h2>
+      <form id="copy-candidate-form">
+        <fieldset id="copy-candidate-fields">
+          <label for="copy-candidate">Approved candidate</label>
+          <select id="copy-candidate" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-candidate-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Verify candidate</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-candidate-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-candidate-result" hidden>
+        <div><dt>Inventory</dt><dd>All ColumnFile cells verified</dd></div>
+        <div><dt>Publication</dt><dd>Disabled</dd></div>
+        <div><dt>Context authentication</dt><dd>Absent</dd></div>
+        <div><dt>Plan digest</dt><dd id="copy-candidate-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
       <h2 id="copy-plan-title">Check copy plan status</h2>
       <form id="copy-plan-form">

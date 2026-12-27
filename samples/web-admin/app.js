@@ -96,6 +96,7 @@ function busy(value) {
   get("copy-commit-fields").disabled = value;
   get("copy-advance-fields").disabled = value;
   get("copy-plan-fields").disabled = value;
+  get("copy-candidate-fields").disabled = value;
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
@@ -179,6 +180,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const copyCommits = catalog.copyPlanCommits ?? [];
     const copyAdvances = catalog.copyPlanAdvances ?? [];
     const copyPlans = catalog.copyPlans ?? [];
+    const copyCandidates = catalog.copyCandidates ?? [];
     const publicationPreparations = catalog.columnPublicationPreparations ?? [];
     const publications = catalog.columnPublications ?? [];
     const admissionPreparations = catalog.columnAdmissionPreparations ?? [];
@@ -207,7 +209,9 @@ unlockForm.addEventListener("submit", async (event) => {
     get("copy-commit-panel").hidden = copyCommits.length === 0;
     get("copy-advance-panel").hidden = copyAdvances.length === 0;
     populate("copy-plan", copyPlans, "Select a copy plan");
+    populate("copy-candidate", copyCandidates, "Select a candidate");
     get("copy-plan-panel").hidden = copyPlans.length === 0;
+    get("copy-candidate-panel").hidden = copyCandidates.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
     populate("publication-prep-export", publicationPreparations, "Select a publication destination");
@@ -236,6 +240,7 @@ unlockForm.addEventListener("submit", async (event) => {
         copyCommits.length ? "copy-commit" :
         copyAdvances.length ? "copy-advance" :
         copyPlans.length ? "copy-plan" :
+        copyCandidates.length ? "copy-candidate" :
         publicationPreparations.length ? "publication-prep-export" :
         publications.length ? "publication-finish-export" :
         admissionPreparations.length ? "admission-prep-export" :
@@ -282,8 +287,11 @@ lock.addEventListener("click", () => {
   get("copy-commit-panel").hidden = true;
   get("copy-advance-panel").hidden = true;
   clearCopyStatus();
+  clearCandidate();
   get("copy-plan").replaceChildren();
+  get("copy-candidate").replaceChildren();
   get("copy-plan-panel").hidden = true;
+  get("copy-candidate-panel").hidden = true;
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
@@ -842,6 +850,32 @@ const copyReviews = [
   bindCopyReview("copy-commit", "commit", "commit-target", "confirmedCommit"),
   bindCopyReview("copy-advance", "advance", "advance-target", "confirmedAdvance"),
 ];
+
+function clearCandidate() {
+  get("copy-candidate-confirmed").checked = false;
+  get("copy-candidate-result").hidden = true;
+  get("copy-candidate-digest").textContent = "";
+  report("", false, "copy-candidate-status");
+}
+
+get("copy-candidate").addEventListener("input", clearCandidate);
+get("copy-candidate-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const request = { copyPlan: get("copy-candidate").value, confirmedOffline: get("copy-candidate-confirmed").checked };
+  clearCandidate();
+  busy(true);
+  report("Checking candidate cells…", false, "copy-candidate-status");
+  try {
+    const result = await api("/api/copy-plan/check-candidate", request);
+    get("copy-candidate-digest").textContent = result.planDigest;
+    get("copy-candidate-result").hidden = false;
+    report("Legacy candidate verified.", false, "copy-candidate-status");
+  } catch (error) {
+    report(error.message, true, "copy-candidate-status");
+  } finally {
+    busy(false);
+  }
+});
 
 function clearCopyStatus() {
   get("copy-plan-confirmed").checked = false;
