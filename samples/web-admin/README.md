@@ -332,6 +332,22 @@ state and choose **Verify candidate**. The worker runs `context-copy-plan
 The result covers the complete legacy cell inventory at the time of review.
 Publication remains disabled and context authentication is absent.
 
+## Check a source ColumnFile registration
+
+Use the [schema 3 approval](../../HERRADURAKEX_AT_REST_PLAN.md#source-registration-preflight-147-phase-20)
+with the original plan and witness evidence. Copy the candidate entry into
+`copyRegistrations` and point `approvalFile` and `approvalDigestFile` to the
+schema 3 approval and its independently retained digest. Keep ResourcesDB
+directly inside the configured export. Restart the server after changing
+the catalog.
+
+Stop readers and writers, select the registration, confirm the offline
+state and choose **Verify registration**. The worker runs
+`context-copy-plan --check-registration` and verifies the returned plan
+and ResourcesDB digests. The result covers the selected source registration
+and legacy candidate cells. Publication remains disabled and context
+authentication is absent.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

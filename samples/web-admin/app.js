@@ -97,6 +97,7 @@ function busy(value) {
   get("copy-advance-fields").disabled = value;
   get("copy-plan-fields").disabled = value;
   get("copy-candidate-fields").disabled = value;
+  get("copy-registration-fields").disabled = value;
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
@@ -181,6 +182,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const copyAdvances = catalog.copyPlanAdvances ?? [];
     const copyPlans = catalog.copyPlans ?? [];
     const copyCandidates = catalog.copyCandidates ?? [];
+    const copyRegistrations = catalog.copyRegistrations ?? [];
     const publicationPreparations = catalog.columnPublicationPreparations ?? [];
     const publications = catalog.columnPublications ?? [];
     const admissionPreparations = catalog.columnAdmissionPreparations ?? [];
@@ -210,8 +212,10 @@ unlockForm.addEventListener("submit", async (event) => {
     get("copy-advance-panel").hidden = copyAdvances.length === 0;
     populate("copy-plan", copyPlans, "Select a copy plan");
     populate("copy-candidate", copyCandidates, "Select a candidate");
+    populate("copy-registration", copyRegistrations, "Select a registration");
     get("copy-plan-panel").hidden = copyPlans.length === 0;
     get("copy-candidate-panel").hidden = copyCandidates.length === 0;
+    get("copy-registration-panel").hidden = copyRegistrations.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
     populate("publication-prep-export", publicationPreparations, "Select a publication destination");
@@ -241,6 +245,7 @@ unlockForm.addEventListener("submit", async (event) => {
         copyAdvances.length ? "copy-advance" :
         copyPlans.length ? "copy-plan" :
         copyCandidates.length ? "copy-candidate" :
+        copyRegistrations.length ? "copy-registration" :
         publicationPreparations.length ? "publication-prep-export" :
         publications.length ? "publication-finish-export" :
         admissionPreparations.length ? "admission-prep-export" :
@@ -287,11 +292,13 @@ lock.addEventListener("click", () => {
   get("copy-commit-panel").hidden = true;
   get("copy-advance-panel").hidden = true;
   clearCopyStatus();
-  clearCandidate();
+  for (const reset of copyChecks) reset();
   get("copy-plan").replaceChildren();
   get("copy-candidate").replaceChildren();
+  get("copy-registration").replaceChildren();
   get("copy-plan-panel").hidden = true;
   get("copy-candidate-panel").hidden = true;
+  get("copy-registration-panel").hidden = true;
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
@@ -851,31 +858,44 @@ const copyReviews = [
   bindCopyReview("copy-advance", "advance", "advance-target", "confirmedAdvance"),
 ];
 
-function clearCandidate() {
-  get("copy-candidate-confirmed").checked = false;
-  get("copy-candidate-result").hidden = true;
-  get("copy-candidate-digest").textContent = "";
-  report("", false, "copy-candidate-status");
+function bindCopyCheck(action, progress, success) {
+  const prefix = `copy-${action}`;
+  const field = name => get(`${prefix}-${name}`);
+  const status = `${prefix}-status`;
+  function clear() {
+    field("confirmed").checked = false;
+    field("result").hidden = true;
+    field("digest").textContent = "";
+    if (action === "registration") field("resources").textContent = "";
+    report("", false, status);
+  }
+
+  get(prefix).addEventListener("input", clear);
+  field("form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const request = { copyPlan: get(prefix).value, confirmedOffline: field("confirmed").checked };
+    clear();
+    busy(true);
+    report(progress, false, status);
+    try {
+      const result = await api(`/api/copy-plan/check-${action}`, request);
+      field("digest").textContent = result.planDigest;
+      if (action === "registration") field("resources").textContent = result.resourcesDigest;
+      field("result").hidden = false;
+      report(success, false, status);
+    } catch (error) {
+      report(error.message, true, status);
+    } finally {
+      busy(false);
+    }
+  });
+  return clear;
 }
 
-get("copy-candidate").addEventListener("input", clearCandidate);
-get("copy-candidate-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  const request = { copyPlan: get("copy-candidate").value, confirmedOffline: get("copy-candidate-confirmed").checked };
-  clearCandidate();
-  busy(true);
-  report("Checking candidate cells…", false, "copy-candidate-status");
-  try {
-    const result = await api("/api/copy-plan/check-candidate", request);
-    get("copy-candidate-digest").textContent = result.planDigest;
-    get("copy-candidate-result").hidden = false;
-    report("Legacy candidate verified.", false, "copy-candidate-status");
-  } catch (error) {
-    report(error.message, true, "copy-candidate-status");
-  } finally {
-    busy(false);
-  }
-});
+const copyChecks = [
+  bindCopyCheck("candidate", "Checking candidate cells…", "Legacy candidate verified."),
+  bindCopyCheck("registration", "Checking source registration…", "Source registration verified."),
+];
 
 function clearCopyStatus() {
   get("copy-plan-confirmed").checked = false;

@@ -300,6 +300,28 @@
         <div><dt>Plan digest</dt><dd id="copy-candidate-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-registration-panel" aria-labelledby="copy-registration-title" hidden>
+      <h2 id="copy-registration-title">Check a source ColumnFile registration</h2>
+      <form id="copy-registration-form">
+        <fieldset id="copy-registration-fields">
+          <label for="copy-registration">Approved registration</label>
+          <select id="copy-registration" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-registration-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Verify registration</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-registration-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-registration-result" hidden>
+        <div><dt>Registration</dt><dd>Source ColumnFile verified</dd></div>
+        <div><dt>ResourcesDB digest</dt><dd id="copy-registration-resources"></dd></div>
+        <div><dt>Inventory</dt><dd>All ColumnFile cells verified</dd></div>
+        <div><dt>Publication</dt><dd>Disabled</dd></div>
+        <div><dt>Context authentication</dt><dd>Absent</dd></div>
+        <div><dt>Plan digest</dt><dd id="copy-registration-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
       <h2 id="copy-plan-title">Check copy plan status</h2>
       <form id="copy-plan-form">
