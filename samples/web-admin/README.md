@@ -297,7 +297,24 @@ The worker checks status again before running `context-copy-plan --commit`.
 If the evidence or allocation state changes, review it again. After an
 interruption, check status with the original evidence. An exact retry
 requires a fresh review. Keep the reported registry token for the separate
-CLI witness advance when the witness shows **advance required**.
+witness advance when the witness shows **advance required**.
+
+## Advance the copy plan witness
+
+For a committed schema 1 plan, copy the retained plan entry into
+`copyPlanAdvances` and add `"approvedRegistryFile": "registry.token"`.
+After independent approval, store the exact next registry token in that
+private file as 146 lowercase hexadecimal characters with an optional
+newline. Preserve the original witness file and restart the server.
+
+Stop authority and storage readers and writers. Choose **Review copy plan**
+and compare the committed state, plan digest, approved registry token,
+catalog and witness state with your records. Confirm the advance and offline
+state, then choose **Advance witness**. The worker rechecks status and
+runs `context-copy-plan --advance-witness` with the approved token.
+Retain the returned witness token independently. After a lost response,
+review the same evidence again and repeat the advance to recover the
+same token. The CLI reports **already advanced** on an exact retry.
 
 ## Prepare a column publication
 

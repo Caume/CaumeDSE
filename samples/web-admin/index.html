@@ -238,6 +238,48 @@
         <div><dt>Catalog token</dt><dd id="copy-commit-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-advance-panel" aria-labelledby="copy-advance-title" hidden>
+      <h2 id="copy-advance-title">Advance the copy plan witness</h2>
+      <form id="copy-advance-form">
+        <fieldset id="copy-advance-fields">
+          <label for="copy-advance">Approved copy plan</label>
+          <select id="copy-advance" required></select>
+          <button type="button" id="copy-advance-review">Review copy plan</button>
+          <div id="copy-advance-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-advance-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-advance-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-advance-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-advance-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-advance-witnessTokenFile"></dd></div>
+              <div><dt>Signed plan</dt><dd id="copy-advance-planFile"></dd></div>
+              <div><dt>Allocation</dt><dd id="copy-advance-review-state"></dd></div>
+              <div><dt>Witness</dt><dd id="copy-advance-review-witness"></dd></div>
+              <div><dt>Retained plan digest</dt><dd id="copy-advance-review-digest"></dd></div>
+              <div><dt>Registry approval file</dt><dd id="copy-advance-approvedRegistryFile"></dd></div>
+              <div><dt>Approved registry token</dt><dd id="copy-advance-review-registry"></dd></div>
+              <div><dt>Catalog token</dt><dd id="copy-advance-review-catalog"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-advance-approved" required>
+              <span>I approve advancing the witness to this registry token.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-advance-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Advance witness</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-advance-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-advance-result" hidden>
+        <div><dt>Allocation</dt><dd id="copy-advance-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-advance-witness"></dd></div>
+        <div><dt>Witness token to retain independently</dt><dd id="copy-advance-token"></dd></div>
+        <div><dt>Plan digest</dt><dd id="copy-advance-digest"></dd></div>
+        <div><dt>Approved registry token</dt><dd id="copy-advance-registry"></dd></div>
+        <div><dt>Catalog token</dt><dd id="copy-advance-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
       <h2 id="copy-plan-title">Check copy plan status</h2>
       <form id="copy-plan-form">

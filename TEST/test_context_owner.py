@@ -1278,6 +1278,59 @@ class CopyOwnerTests(manager_tests.CopyProvisionTests):
             self.assertEqual((self.copy_snapshot(), self.map_current(),
                               (self.witness / 'witness.sqlite').read_bytes()), before)
 
+    def test_web_admin_copy_advance(self):
+        prepared = self.prepare_copy()
+        entry, _ = self.copy_web_entry()
+        approved = self.root / 'registry.token'
+        approved.write_text(prepared['registry'] + '\n')
+        approved.chmod(0o600)
+        entry['approvedRegistryFile'] = approved.name
+        selection = dict(copyPlan='allocation')
+        target = '/api/copy-plan/advance-target'
+        advance = '/api/copy-plan/advance'
+        witness = self.witness / 'witness.sqlite'
+        before = witness.read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, {'copyPlanAdvances': {'allocation': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyPlanAdvances'], ['allocation'])
+            post(target, selection, 409)
+            self.copy_accepted('--commit')
+            approved.write_text(self.approval['registry'])
+            post(target, selection, 409)
+            approved.write_text(prepared['registry'])
+            review = post(target, selection)
+            self.assertEqual(review['approvedRegistry'], prepared['registry'])
+            self.assertEqual(review['witnessState'], 'advance-required')
+            approval = dict(selection, confirmedOffline=True, confirmedAdvance=True, approvalId=review['approvalId'])
+            post(advance, approval, 401, Authorization='Bearer invalid')
+            post(advance, approval, 403, Origin='http://other-host.example')
+            post(advance, approval | {'confirmedOffline': False}, 400)
+            post(advance, approval | {'confirmedAdvance': False}, 400)
+            post(advance, approval | {'approvedRegistry': prepared['registry']}, 400)
+            approved.write_text('0'*146)
+            post(advance, approval, 409)
+            approved.write_text(prepared['registry'])
+            self.assertEqual(witness.read_bytes(), before)
+            result = post(advance, approval)
+            self.assertEqual(result['state'], 'witness-advanced')
+            self.assertEqual(result['witnessState'], 'current')
+            self.assertEqual(result['registry'], prepared['registry'])
+            self.assertEqual(result['planDigest'], self.digest)
+            self.assertEqual(result['catalog'], prepared['catalog'])
+            after = witness.read_bytes()
+            self.assertNotEqual(after, before)
+            post(advance, approval, 409)
+            retry = post(target, selection)
+            self.assertEqual(retry['witnessState'], 'already-advanced')
+            repeated = post(advance, approval | {'approvalId': retry['approvalId']})
+            self.assertEqual(repeated, result | {'witnessState': 'already-advanced'})
+            cli = self.copy_accepted('--advance-witness', extra=('--approved-registry', prepared['registry']))
+            self.assertEqual(result['witnessToken'], cli['witness-token'])
+            self.assertEqual(witness.read_bytes(), after)
+            self.assertEqual(self.current(), prepared['registry'])
+
     def test_web_admin_copy_commit(self):
         prepared = self.prepare_copy()
         entry, pins = self.copy_web_entry()
