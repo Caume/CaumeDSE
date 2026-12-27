@@ -316,6 +316,22 @@ Retain the returned witness token independently. After a lost response,
 review the same evidence again and repeat the advance to recover the
 same token. The CLI reports **already advanced** on an exact retry.
 
+## Check a legacy ColumnFile candidate
+
+Use the [schema 2 approval](../../HERRADURAKEX_AT_REST_PLAN.md#legacy-copy-candidate-preflight-147-phase-19)
+and retain its digest separately from the original allocation plan digest.
+Copy the retained plan entry into `copyCandidates`, point the approval
+fields to the schema 2 evidence and add `"candidateDirectory": "candidates"`
+and `"organizationKey": "org.key"`. Keep the source directly inside the
+configured export and the candidate in its own private directory. Restart
+the server after changing the catalog.
+
+Stop all readers and writers, select the approved alias, confirm the offline
+state and choose **Verify candidate**. The worker runs `context-copy-plan
+--check-candidate` and checks the receipt against the retained plan digest.
+The result covers the complete legacy cell inventory at the time of review.
+Publication remains disabled and context authentication is absent.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
