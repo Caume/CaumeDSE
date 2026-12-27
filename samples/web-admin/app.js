@@ -92,6 +92,7 @@ function busy(value) {
   get("run-fields").disabled = value;
   get("storage-fields").disabled = value;
   get("witness-fields").disabled = value;
+  get("copy-plan-fields").disabled = value;
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
   get("checkpoint-advance-fields").disabled = value;
@@ -171,6 +172,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("config-panel").hidden = catalog.databases.length === 0;
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
+    const copyPlans = catalog.copyPlans ?? [];
     const publicationPreparations = catalog.columnPublicationPreparations ?? [];
     const publications = catalog.columnPublications ?? [];
     const admissionPreparations = catalog.columnAdmissionPreparations ?? [];
@@ -192,6 +194,8 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("storageSourceProfile", catalog.profiles, "Select the current profile");
     populate("storageTargetProfile", catalog.profiles, "Select the intended profile");
     get("storage-panel").hidden = exports.length === 0;
+    populate("copy-plan", copyPlans, "Select a copy plan");
+    get("copy-plan-panel").hidden = copyPlans.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
     populate("publication-prep-export", publicationPreparations, "Select a publication destination");
@@ -216,6 +220,7 @@ unlockForm.addEventListener("submit", async (event) => {
     lock.hidden = false;
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
         witnesses.length ? "witness-checkpoint" :
+        copyPlans.length ? "copy-plan" :
         publicationPreparations.length ? "publication-prep-export" :
         publications.length ? "publication-finish-export" :
         admissionPreparations.length ? "admission-prep-export" :
@@ -254,6 +259,9 @@ lock.addEventListener("click", () => {
   witnessRetainForm.hidden = true;
   witnessRetainForm.reset();
   clearWitnessPreview();
+  clearCopyStatus();
+  get("copy-plan").replaceChildren();
+  get("copy-plan-panel").hidden = true;
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
   get("witness-panel").hidden = true;
@@ -748,6 +756,36 @@ columnRevokeForm.addEventListener("submit", async (event) => {
     }
   } catch (error) {
     report(error.message, true, "revocation-status");
+  } finally {
+    busy(false);
+  }
+});
+
+function clearCopyStatus() {
+  get("copy-plan-confirmed").checked = false;
+  get("copy-plan-result").hidden = true;
+  for (const value of get("copy-plan-result").querySelectorAll("dd")) value.textContent = "";
+  report("", false, "copy-plan-status");
+}
+
+get("copy-plan").addEventListener("input", clearCopyStatus);
+get("copy-plan-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const request = { copyPlan: get("copy-plan").value, confirmedOffline: get("copy-plan-confirmed").checked };
+  clearCopyStatus();
+  busy(true);
+  report("Checking the retained plan…", false, "copy-plan-status");
+  try {
+    const result = await api("/api/copy-plan/status", request);
+    get("copy-plan-state").textContent = result.state === "ready" ? "Ready to commit" : "Committed";
+    get("copy-plan-witness").textContent = result.witnessState.replaceAll("-", " ");
+    get("copy-plan-digest").textContent = result.planDigest;
+    get("copy-plan-registry").textContent = result.registry;
+    get("copy-plan-catalog").textContent = result.catalog;
+    get("copy-plan-result").hidden = false;
+    report("Copy plan verified.", false, "copy-plan-status");
+  } catch (error) {
+    report(error.message, true, "copy-plan-status");
   } finally {
     busy(false);
   }

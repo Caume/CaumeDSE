@@ -43,6 +43,11 @@ OPERATIONS = {
 CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]{32})")
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
+COPY_STATUS_ROUTE = "/api/copy-plan/status"
+COPY_STATUS_RECEIPT = re.compile(
+    rb"state=(ready|committed)\nplan-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
+    rb"catalog=([0-9a-f]{80})\nwitness-state=(current|advance-required|already-advanced)\n"
+)
 COLUMN_READ_ROUTE = "/api/columnfile/read"
 COLUMN_COMPLETION_ROUTES = {
     "/api/columnfile/release-completion-target": ("release", False),
@@ -92,6 +97,10 @@ WITNESS_PATHS = {
     "witnessDirectory": "--witness-directory",
     "registryKey": "--registry-key-file",
     "witnessKey": "--witness-key-file",
+}
+COPY_PLAN_FIELDS = WITNESS_PATHS.keys() | {
+    "deployment", "organization", "exportDirectory", "custodyDirectory", "planFile", "approvalFile", "approvalDigestFile",
+    "planDigestFile", "witnessTokenFile",
 }
 WITNESS_FIELDS = WITNESS_PATHS.keys() | {"deployment", "organization", "custodyDirectory", "custodyFile"}
 COLUMN_EXPORT_PATHS = WITNESS_PATHS | {
@@ -250,7 +259,7 @@ class Workspace:
                 or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints",
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
-                                          "columnPublicationPreparations", "columnPublications"}):
+                                          "columnPublicationPreparations", "columnPublications", "copyPlans"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -258,7 +267,9 @@ class Workspace:
             for alias, filename in entries.items():
                 if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", alias):
                     raise ValueError("invalid catalog alias")
-                if section == "witnessCheckpoints":
+                if section == "copyPlans":
+                    self.validate_column_step(filename, COPY_PLAN_FIELDS)
+                elif section == "witnessCheckpoints":
                     self.validate_witness_entry(filename)
                 elif section == "columnReleases":
                     self.validate_column_release(filename)
@@ -286,7 +297,8 @@ class Workspace:
         preparations = self.catalog.get("columnReleasePreparations", {}).values()
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
                        *self.catalog.get("columnAdmissionCompletions", {}).values()]
-        if not (databases or exports or self.catalog.get("witnessCheckpoints") or releases
+        plans = self.catalog.get("copyPlans", {}).values()
+        if not (databases or exports or plans or self.catalog.get("witnessCheckpoints") or releases
                 or publications or admissions or preparations or completions):
             raise ValueError("configure an export, witness checkpoint, column release, or column operation")
         if (databases or exports) and (not keys or databases & exports or keys & (databases | exports)):
@@ -301,6 +313,8 @@ class Workspace:
             for field in WITNESS_PATHS.keys() | {"custodyDirectory", "newWitnessKey", "checkpointApproval"}
             if field in entry
         }
+        for entry in plans:
+            inputs.update(entry[field] for field in COPY_PLAN_FIELDS - {"planFile", "deployment", "organization"})
         for entry in releases:
             inputs.update(entry[field] for field in
                           entry.keys() - {"deployment", "organization", "registration", "revocationDirectory"})
@@ -316,6 +330,8 @@ class Workspace:
                                      for field in COLUMN_RELEASE_DIRECTORIES}
         authority_roots.update(entry[field] for entry in entries
                                for field in ("registryDirectory", "witnessDirectory", "custodyDirectory"))
+        authority_roots.update(entry[field] for entry in plans
+                               for field in ("registryDirectory", "witnessDirectory", "custodyDirectory", "exportDirectory"))
         if any(entry["registration"]["catalogDirectory"] in authority_roots
                for entry in releases if "registration" in entry):
             raise ValueError("registration catalogs must be separate from configured authorities and exports")
@@ -345,6 +361,41 @@ class Workspace:
         retention = entry.get("allowKeyRetention", False)
         if not isinstance(retention, bool) or (retention and "stagingDirectory" not in entry):
             raise ValueError("witness key retention requires explicit opt-in and a staging destination")
+
+    def copy_status_arguments(self, request):
+        if (not isinstance(request, dict) or request.keys() != {"copyPlan", "confirmedOffline"}
+                or request["confirmedOffline"] is not True or not isinstance(request["copyPlan"], str)):
+            raise ValueError("Select a copy plan and confirm that readers and writers are stopped.")
+        entry = self.catalog.get("copyPlans", {}).get(request["copyPlan"])
+        if entry is None:
+            raise ValueError("Select a configured copy plan.")
+        self.check_root()
+        for field in ("registryDirectory", "witnessDirectory", "exportDirectory", "custodyDirectory"):
+            private_directory(self.root / entry[field])
+        approval = private_file(self.root / entry["approvalFile"], 1024 * 1024)
+        if fingerprint(approval) != private_hex_pin(self.root / entry["approvalDigestFile"], 64):
+            raise ValueError("The approval does not match its retained digest.")
+        plan = self.root / entry["custodyDirectory"] / entry["planFile"]
+        digest = private_hex_pin(self.root / entry["planDigestFile"], 64)
+        if fingerprint(private_file(plan, 2 * 1024 * 1024 + 32)) != digest:
+            raise ValueError("The plan does not match its retained digest.")
+        try:
+            manifest = json.loads(approval.read_bytes())
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid copy approval.") from None
+        paths = {"manager": self.root / entry["registryDirectory"], "witness": self.root / entry["witnessDirectory"],
+                 "export": self.root / entry["exportDirectory"], "plan": plan}
+        if (not isinstance(manifest, dict) or manifest.get("schema") != 1
+                or any(manifest.get(field) != entry[field] for field in ("deployment", "organization"))
+                or any(manifest.get(field) != str(path) for field, path in paths.items())):
+            raise ValueError("The approval must describe the configured schema 1 copy plan.")
+        registry_key = private_file(self.root / entry["registryKey"], 65)
+        witness_key = private_file(self.root / entry["witnessKey"], 65)
+        token = private_hex_pin(self.root / entry["witnessTokenFile"], 80)
+        return [str(self.admin), "context-copy-plan", "--approval", str(approval),
+                "--confirmed-offline", str(approval), "--registry-key-file", str(registry_key),
+                "--witness-directory", str(paths["witness"]), "--witness-key-file", str(witness_key),
+                "--retained-witness-token", token, "--status", "--plan-digest", digest]
 
     def witness_arguments(self, request, command):
         approval = {"context-witness-key-stage": "confirmedStage",
@@ -850,6 +901,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 releases = {}
                 if "columnReleasePreparations" in catalog:
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
+                if "copyPlans" in catalog:
+                    releases["copyPlans"] = sorted(catalog["copyPlans"])
                 if "columnPublications" in catalog:
                     releases["columnPublications"] = sorted(catalog["columnPublications"])
                 if "columnPublicationPreparations" in catalog:
@@ -899,7 +952,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         operation = OPERATIONS.get(self.path)
         if (not operation and self.path not in WITNESS_ROUTES and self.path not in CHECKPOINT_ADVANCE_ROUTES
-                and self.path != COLUMN_READ_ROUTE and self.path not in COLUMN_REGISTRATION_ROUTES
+                and self.path not in (COLUMN_READ_ROUTE, COPY_STATUS_ROUTE)
+                and self.path not in COLUMN_REGISTRATION_ROUTES
                 and self.path not in COLUMN_REVOCATION_ROUTES and self.path not in COLUMN_STEP_ROUTES
                 and self.path not in COLUMN_COMPLETION_ROUTES):
             self.reply(404, error="Operation unavailable.")
@@ -930,6 +984,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.run_witness_operation(workspace, request, WITNESS_ROUTES[self.path])
             elif self.path in CHECKPOINT_ADVANCE_ROUTES:
                 self.run_checkpoint_advance(workspace, request, retain=self.path.endswith("-retain"))
+            elif self.path == COPY_STATUS_ROUTE:
+                self.run_copy_status(workspace, request)
             elif self.path == COLUMN_READ_ROUTE:
                 self.read_released_cell(workspace, request)
             elif self.path in COLUMN_REGISTRATION_ROUTES:
@@ -1061,6 +1117,28 @@ class AdminHandler(BaseHTTPRequestHandler):
             return None
         data, metadata, protected = map(int, match.groups()[1:])
         return dict(dataRows=data, metaRows=metadata, protectedValueRows=protected)
+
+    def run_copy_status(self, workspace, request):
+        try:
+            argv = workspace.copy_status_arguments(request)
+        except OSError:
+            self.reply(400, error="A configured copy plan input is unavailable.")
+            return
+        except ValueError as exc:
+            self.reply(400, error=str(exc))
+            return
+        stdout = self.run_cli(workspace, argv, errors={
+            1: "The CLI could not verify the copy plan and its original approval.",
+            2: "The retained evidence conflicts with the current authority.",
+        })
+        if stdout is None:
+            return
+        receipt = COPY_STATUS_RECEIPT.fullmatch(stdout)
+        if not receipt or receipt[2].decode("ascii") != argv[-1]:
+            self.reply(502, error="The CLI returned an unexpected copy plan status.")
+            return
+        state, digest, registry, catalog, witness = (value.decode("ascii") for value in receipt.groups())
+        self.reply(200, state=state, planDigest=digest, registry=registry, catalog=catalog, witnessState=witness)
 
     def run_witness_operation(self, workspace, request, command):
         try:

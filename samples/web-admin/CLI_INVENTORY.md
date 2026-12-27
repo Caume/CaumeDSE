@@ -17,6 +17,7 @@ It also downloads verified cell bytes from configured completed releases.
 It installs and removes a released column registration in a reviewed host catalog.
 It prepares a released column revocation and reports the digest of the saved envelope.
 It completes or recovers the approved revocation and reports the successor pins.
+It checks retained schema 1 copy plan status and reports the allocation and witness states.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
@@ -148,7 +149,7 @@ give command examples. The first table covers schemas 1–6.
 
 | Command | Action | Inputs and approval | Output and recovery |
 | --- | --- | --- | --- |
-| `context-copy-plan` | `--prepare`, `--status`, `--commit`, `--advance-witness` | Schema 1. Advance additionally requires the approved next registry token. | Prepare saves the signed plan. Status reports whether committed. Commit allocates under the exact plan. Advance records the approved witness acknowledgment. |
+| `context-copy-plan` | `--prepare`, `--status`, `--commit`, `--advance-witness` | Schema 1. Advance additionally requires the approved next registry token. | Prepare saves the signed plan. The web app supports status and displays the planned registry token, catalog and witness state. Commit allocates under the exact plan. Advance records the approved witness acknowledgment. |
 | `context-copy-plan` | `--check-candidate`, `--check-registration`, `--check-export`, `--check-destination` | Use approval schema 2, 3, 4, or 5 respectively and an organization key file. | Report verified cells, registration, export inventory, or add-only destination, respectively. No authority changes. |
 | `context-copy-plan` | `--prepare-publication`, `--publication-status` | Schema 6 and organization key. Status additionally takes publication digest. | Prepare saves signed intent and prints pins. Status verifies the retained intent. |
 | `context-copy-plan` | `--init-install` | Schema 1, catalog v3, before preparing installation plans. | Initializes install tracking and reports its catalog pin. Retain it before the next authority change. |

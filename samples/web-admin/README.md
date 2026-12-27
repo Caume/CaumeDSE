@@ -227,6 +227,46 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Check a retained copy plan
+
+Use the original schema 1 approval and signed allocation plan from the
+[copy-plan handoff](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-plan-handoff-147-phase-18).
+Keep the original witness token and independently retained SHA-256 digests
+of the approval and plan in private files. Use lowercase hexadecimal and
+an optional final newline. The approval must identify the same deployment,
+organization and absolute paths as the configured workspace. Only the plan
+file goes inside the private custody directory in this example.
+
+```json
+{
+  "copyPlans": {
+    "allocation": {
+      "deployment": "<deployment-hex>",
+      "organization": "<organization-hex>",
+      "registryDirectory": "authority",
+      "registryKey": "registry.key",
+      "witnessDirectory": "witness",
+      "witnessKey": "witness.key",
+      "exportDirectory": "export",
+      "custodyDirectory": "custody",
+      "planFile": "allocation.plan",
+      "approvalFile": "copy-approval.json",
+      "approvalDigestFile": "approval.digest",
+      "planDigestFile": "plan.digest",
+      "witnessTokenFile": "w0.token"
+    }
+  }
+}
+```
+
+Stop authority and storage readers and writers, select the alias, confirm
+the offline state and choose **Check status**. The worker checks the pins
+and runs `context-copy-plan --status`. **Ready to commit** means allocation
+is pending. **Committed** means the registry change occurred. The witness
+can still require a separate advance. The registry token shown is the
+planned successor even when the allocation is pending. Use the original
+evidence for any subsequent CLI action.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

@@ -1221,6 +1221,63 @@ class CopyOwnerTests(manager_tests.CopyProvisionTests):
         self.assertEqual(self.plan.stat().st_mode & 0o7777, 0o600)
         return data
 
+    def test_web_admin_copy_status(self):
+        self.prepare_copy()
+        pins = {'approval.digest': hashlib.sha256(self.approval_file.read_bytes()).hexdigest(),
+                'plan.digest': self.digest, 'w0.token': self.retained}
+        for name, value in pins.items():
+            path = self.root / name
+            path.write_text(value + '\n')
+            path.chmod(0o600)
+        entry = dict(deployment=self.anchor.deployment, organization=self.anchor.organization,
+                     registryDirectory=self.authority.name, registryKey=self.key.name,
+                     witnessDirectory=self.witness.name, witnessKey=self.witness_key.name,
+                     exportDirectory=self.export.name, custodyDirectory=self.custody.name,
+                     planFile=self.plan.name, approvalFile=self.approval_file.name,
+                     approvalDigestFile='approval.digest', planDigestFile='plan.digest', witnessTokenFile='w0.token')
+        route = '/api/copy-plan/status'
+        query = dict(copyPlan='allocation', confirmedOffline=True)
+        with serve_web_admin(self, self.root, ADMIN, {'copyPlans': {'allocation': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyPlans'], ['allocation'])
+            post(route, query, 401, Authorization='Bearer invalid')
+            post(route, query, 403, Origin='http://other-host.example')
+            post(route, query | {'confirmedOffline': False}, 400)
+            post(route, query | {'copyPlan': 'unknown'}, 400)
+            post(route, query | {'action': '--commit'}, 400)
+            post(route, query | {'planFile': 'other'}, 400)
+            for name in ('approval.digest', 'plan.digest'):
+                (self.root / name).write_text('0' * 64)
+                post(route, query, 400)
+                (self.root / name).write_text(pins[name])
+            self.plan.chmod(0o644)
+            post(route, query, 400)
+            self.plan.chmod(0o600)
+            self.approval['plan'] = str(self.root.parent / 'outside.plan')
+            self.write_copy_approval()
+            (self.root / 'approval.digest').write_text(hashlib.sha256(self.approval_file.read_bytes()).hexdigest())
+            post(route, query, 400)
+            self.approval['plan'] = str(self.plan)
+            self.write_copy_approval()
+            (self.root / 'approval.digest').write_text(pins['approval.digest'])
+            for state, witness in [('ready', 'current'), ('committed', 'advance-required'),
+                                   ('committed', 'already-advanced')]:
+                if witness == 'advance-required':
+                    committed = self.copy_accepted('--commit')
+                elif witness == 'already-advanced':
+                    self.copy_accepted('--advance-witness', extra=('--approved-registry', committed['registry']))
+                before = self.copy_snapshot(), self.map_current(), (self.witness / 'witness.sqlite').read_bytes()
+                plan = self.plan.read_bytes()
+                cli = self.copy_accepted('--status')
+                result = post(route, query)
+                self.assertEqual(result, dict(state=state, witnessState=witness, planDigest=cli['plan-digest'],
+                                              registry=cli['registry'], catalog=cli['catalog']))
+                self.assertEqual(self.plan.read_bytes(), plan)
+                self.assertEqual((self.copy_snapshot(), self.map_current(),
+                                  (self.witness / 'witness.sqlite').read_bytes()), before)
+
     def test_copy_command_prepare_status_commit_and_explicit_witness_advance(self):
         prepared = self.prepare_copy()
         witness_bytes = (self.witness / 'witness.sqlite').read_bytes()
