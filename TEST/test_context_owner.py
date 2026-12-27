@@ -2212,15 +2212,41 @@ class CopyExportTests(CopyRegistrationTests):
         for secret in ('raw-document', 'fixtureStorage', 'fixtureOrg', 'fixture-source-key', '/offline-original/'):
             self.assertNotIn(secret.encode(), result.stdout + result.stderr)
 
+    def check_web_export(self):
+        entry, _ = self.copy_web_entry()
+        entry.update(candidateDirectory=self.candidate_directory.name, organizationKey=self.org_key.name)
+        route = '/api/copy-plan/check-export'
+        query = dict(copyPlan='source', confirmedOffline=True)
+        with serve_web_admin(self, self.root, ADMIN, {'copyExports': {'source': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyExports'], ['source'])
+            post(route, query, 401, Authorization='Bearer invalid')
+            post(route, query, 403, Origin='http://other-host.example')
+            post(route, query | {'confirmedOffline': False}, 400)
+            post(route, query | {'exportDirectory': 'other'}, 400)
+            post('/api/copy-plan/check-registration', query, 400)
+            self.verified_export()
+            self.assertEqual(post(route, query), dict(state='verified-legacy-export', publication='disabled',
+                             inventory='complete-columnfile-cells', contextAuthentication='absent',
+                             planDigest=self.digest, registration='selected-source-columnfile',
+                             resourcesDigest=self.approval['resourcesDigest'],
+                             exportInventory='complete-registered-payloads', payloadAuthentication='registered-file-macs'))
+            extra = self.export / 'unregistered.sqlite'
+            extra.touch(mode=0o600)
+            post(route, query, 422)
+            extra.unlink()
+
     def test_export_complete_inventory_is_read_only(self):
         paths = [*self.export.iterdir(), self.candidate_file, self.plan,
                  self.authority / 'registry.sqlite', self.witness / 'witness.sqlite']
         before = [path.read_bytes() for path in paths]
-        self.verified_export()
+        self.check_web_export()
         self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_export_complete_inventory_cbc(self):
-        self.verified_export()
+        self.check_web_export()
 
     def test_export_committed_inventory_does_not_advance_witness(self):
         self.commit_allocation()
