@@ -163,6 +163,41 @@
         </dl>
       </section>
     </section>
+    <section class="panel" id="copy-prep-panel" aria-labelledby="copy-prep-title" hidden>
+      <h2 id="copy-prep-title">Prepare a copy plan</h2>
+      <form id="copy-prep-form">
+        <fieldset id="copy-prep-fields">
+          <label for="copy-prep">Approved copy plan</label>
+          <select id="copy-prep" required></select>
+          <button type="button" id="copy-prep-review">Review copy plan</button>
+          <div id="copy-prep-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-prep-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-prep-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-prep-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-prep-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-prep-witnessTokenFile"></dd></div>
+              <div><dt>Plan destination</dt><dd id="copy-prep-planFile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-prep-approved" required>
+              <span>I approve preparing this signed plan.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-prep-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Prepare plan</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-prep-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-prep-result" hidden>
+        <div><dt>Allocation</dt><dd id="copy-prep-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-prep-witness"></dd></div>
+        <div><dt>Plan digest to retain independently</dt><dd id="copy-prep-digest"></dd></div>
+        <div><dt>Planned registry token</dt><dd id="copy-prep-registry"></dd></div>
+        <div><dt>Catalog token</dt><dd id="copy-prep-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
       <h2 id="copy-plan-title">Check copy plan status</h2>
       <form id="copy-plan-form">

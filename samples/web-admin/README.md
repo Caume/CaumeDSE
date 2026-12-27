@@ -227,6 +227,23 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Prepare a copy plan
+
+Follow the [copy-plan handoff](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-plan-handoff-147-phase-18)
+to create a schema 1 approval. Use the catalog example below under
+`copyPlanPreparations` instead of `copyPlans` and omit `planDigestFile`.
+Use a new plan filename in the private custody directory. Keep the original
+approval, its independently retained SHA-256 and the original witness token.
+
+Select the alias and choose **Review copy plan**. Compare the deployment,
+organization, approval digest, witness file and destination with your records.
+Stop all authority and storage readers and writers, confirm both checkboxes
+and choose **Prepare plan**. The worker runs `context-copy-plan --prepare`
+and checks the saved plan against the CLI receipt. Retain the displayed
+digest independently. To check status, configure the entry below with that
+digest and restart the server. If the response is lost, preserve the file
+and follow the handoff procedure to review it before retaining a digest.
+
 ## Check a retained copy plan
 
 Use the original schema 1 approval and signed allocation plan from the

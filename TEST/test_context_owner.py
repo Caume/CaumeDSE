@@ -1221,10 +1221,11 @@ class CopyOwnerTests(manager_tests.CopyProvisionTests):
         self.assertEqual(self.plan.stat().st_mode & 0o7777, 0o600)
         return data
 
-    def test_web_admin_copy_status(self):
-        self.prepare_copy()
+    def copy_web_entry(self):
         pins = {'approval.digest': hashlib.sha256(self.approval_file.read_bytes()).hexdigest(),
-                'plan.digest': self.digest, 'w0.token': self.retained}
+                'w0.token': self.retained}
+        if self.digest:
+            pins['plan.digest'] = self.digest
         for name, value in pins.items():
             path = self.root / name
             path.write_text(value + '\n')
@@ -1235,6 +1236,51 @@ class CopyOwnerTests(manager_tests.CopyProvisionTests):
                      exportDirectory=self.export.name, custodyDirectory=self.custody.name,
                      planFile=self.plan.name, approvalFile=self.approval_file.name,
                      approvalDigestFile='approval.digest', planDigestFile='plan.digest', witnessTokenFile='w0.token')
+        return entry, pins
+
+    def test_web_admin_copy_preparation(self):
+        entry, pins = self.copy_web_entry()
+        del entry['planDigestFile']
+        selection = dict(copyPlan='allocation')
+        target = '/api/copy-plan/preparation-target'
+        prepare = '/api/copy-plan/prepare'
+        before = self.copy_snapshot(), self.map_current(), (self.witness / 'witness.sqlite').read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, {'copyPlanPreparations': {'allocation': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyPlanPreparations'], ['allocation'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['planFile'], 'custody/allocation.plan')
+            self.assertEqual(review['approvalDigest'], pins['approval.digest'])
+            approval = dict(selection, confirmedOffline=True, confirmedPreparation=True,
+                            approvalId=review['approvalId'])
+            post(prepare, approval, 403, Origin='http://other-host.example')
+            post(prepare, approval | {'confirmedPreparation': False}, 400)
+            post(prepare, approval | {'confirmedOffline': False}, 400)
+            post(prepare, approval | {'planFile': 'other'}, 400)
+            (self.root / 'w0.token').write_text('0'*80)
+            post(prepare, approval, 409)
+            (self.root / 'w0.token').write_text(self.retained)
+            self.plan.symlink_to('missing')
+            post(prepare, approval, 409)
+            self.plan.unlink()
+            self.assertFalse(self.plan.exists())
+            result = post(prepare, approval)
+            post(prepare, approval, 409)
+            self.assertEqual(self.plan.stat().st_mode & 0o7777, 0o600)
+            self.digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
+            cli = self.copy_accepted('--status')
+            self.assertEqual(result, dict(state='prepared', witnessState='current', planDigest=self.digest,
+                                          registry=cli['registry'], catalog=cli['catalog']))
+            self.assertEqual(cli['state'], 'ready')
+            self.assertEqual((self.copy_snapshot(), self.map_current(),
+                              (self.witness / 'witness.sqlite').read_bytes()), before)
+
+    def test_web_admin_copy_status(self):
+        self.prepare_copy()
+        entry, pins = self.copy_web_entry()
         route = '/api/copy-plan/status'
         query = dict(copyPlan='allocation', confirmedOffline=True)
         with serve_web_admin(self, self.root, ADMIN, {'copyPlans': {'allocation': entry}}) as (
