@@ -47,6 +47,8 @@ COPY_ROUTES = {
     "/api/copy-plan/status": "status",
     "/api/copy-plan/preparation-target": "review",
     "/api/copy-plan/prepare": "prepare",
+    "/api/copy-plan/commit-target": "commit-review",
+    "/api/copy-plan/commit": "commit",
 }
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_RECEIPT = re.compile(
@@ -264,7 +266,8 @@ class Workspace:
                 or self.catalog.keys() - {"databases", "keys", "storageExports", "witnessCheckpoints",
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
-                                          "columnPublicationPreparations", "columnPublications", "copyPlans", "copyPlanPreparations"}):
+                                          "columnPublicationPreparations", "columnPublications", "copyPlans",
+                                          "copyPlanPreparations", "copyPlanCommits"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -274,7 +277,7 @@ class Workspace:
                     raise ValueError("invalid catalog alias")
                 if section == "copyPlanPreparations":
                     self.validate_column_step(filename, COPY_PLAN_FIELDS - {"planDigestFile"})
-                elif section == "copyPlans":
+                elif section in ("copyPlans", "copyPlanCommits"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS)
                 elif section == "witnessCheckpoints":
                     self.validate_witness_entry(filename)
@@ -305,6 +308,7 @@ class Workspace:
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
                        *self.catalog.get("columnAdmissionCompletions", {}).values()]
         plans = [*self.catalog.get("copyPlans", {}).values(),
+                 *self.catalog.get("copyPlanCommits", {}).values(),
                  *self.catalog.get("copyPlanPreparations", {}).values()]
         if not (databases or exports or plans or self.catalog.get("witnessCheckpoints") or releases
                 or publications or admissions or preparations or completions):
@@ -372,17 +376,20 @@ class Workspace:
 
     def copy_arguments(self, request, action):
         fields = {"copyPlan"}
-        if action != "review":
+        confirmation = {"prepare": "confirmedPreparation", "commit": "confirmedCommit"}.get(action)
+        if action in ("status", "prepare", "commit"):
             fields.add("confirmedOffline")
-        if action == "prepare":
-            fields.update({"approvalId", "confirmedPreparation"})
+        if confirmation:
+            fields.update({"approvalId", confirmation})
         if (not isinstance(request, dict) or request.keys() != fields
                 or not isinstance(request["copyPlan"], str)
-                or (action != "review" and request["confirmedOffline"] is not True)
-                or (action == "prepare" and (request["confirmedPreparation"] is not True
-                                             or not isinstance(request["approvalId"], str)))):
+                or ("confirmedOffline" in fields and request["confirmedOffline"] is not True)
+                or (confirmation and (request[confirmation] is not True
+                                      or not isinstance(request["approvalId"], str)))):
             raise ValueError("Select a copy plan and confirm the requested offline action.")
-        section = "copyPlans" if action == "status" else "copyPlanPreparations"
+        sections = {"status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
+                    "commit": "copyPlanCommits", "commit-review": "copyPlanCommits"}
+        section = sections[action]
         entry = self.catalog.get(section, {}).get(request["copyPlan"])
         if entry is None:
             raise ValueError("Select a configured copy plan.")
@@ -411,16 +418,17 @@ class Workspace:
                 "--confirmed-offline", str(approval), "--registry-key-file", str(registry_key),
                 "--witness-directory", str(paths["witness"]), "--witness-key-file", str(witness_key),
                 "--retained-witness-token", token]
-        if action == "status":
+        if section != "copyPlanPreparations":
             digest = private_hex_pin(self.root / entry["planDigestFile"], 64)
             if fingerprint(private_file(plan, MAX_COPY_PLAN)) != digest:
                 raise ValueError("The plan does not match its retained digest.")
-            return [*args, "--status", "--plan-digest", digest], plan, {}
+            args.extend(("--plan-digest", digest, "--status"))
         details = dict(approvalFile=approval.name, approvalDigest=approval_digest,
                        witnessTokenFile=entry["witnessTokenFile"], planFile=str(plan.relative_to(self.root)),
                        deployment=entry["deployment"], organization=entry["organization"])
-        details["approvalId"] = sha256(json.dumps([request["copyPlan"], args, details, self.identity]).encode()).hexdigest()
-        return [*args, "--prepare"], plan, details
+        if section == "copyPlanPreparations":
+            args.append("--prepare")
+        return args, plan, details
 
     def witness_arguments(self, request, command):
         approval = {"context-witness-key-stage": "confirmedStage",
@@ -928,6 +936,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyPlanPreparations" in catalog:
                     releases["copyPlanPreparations"] = sorted(catalog["copyPlanPreparations"])
+                if "copyPlanCommits" in catalog:
+                    releases["copyPlanCommits"] = sorted(catalog["copyPlanCommits"])
                 if "copyPlans" in catalog:
                     releases["copyPlans"] = sorted(catalog["copyPlans"])
                 if "columnPublications" in catalog:
@@ -1154,39 +1164,59 @@ class AdminHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.reply(400, error=str(exc))
             return
-        if action != "status":
-            if action == "prepare" and request["approvalId"] != details["approvalId"]:
-                self.reply(409, error="The evidence or destination changed. Review it again.")
+        if action in ("commit", "commit-review"):
+            current = self.copy_receipt(workspace, argv, "status")
+            if current is None:
                 return
-            if os.path.lexists(plan):
+            details.update(current)
+        if action != "status":
+            operation = "commit" if action.startswith("commit") else "prepare"
+            review = [operation, request["copyPlan"], argv, details, workspace.identity]
+            details["approvalId"] = sha256(json.dumps(review).encode()).hexdigest()
+            if action == operation and request["approvalId"] != details["approvalId"]:
+                self.reply(409, error="The evidence or allocation state changed. Review it again.")
+                return
+            if operation == "prepare" and os.path.lexists(plan):
                 self.reply(409, error="The plan already exists. Preserve it and inspect it on the host.")
                 return
-            if action == "review":
+            if action != operation:
                 self.reply(200, **details)
                 return
-        stdout = self.run_cli(workspace, argv, errors={
-            1: "The CLI could not verify the copy plan and its original approval.",
-            2: "The retained evidence conflicts with the current authority.",
-        })
-        if stdout is None:
+            if action == "commit":
+                argv[-1] = "--commit"
+        result = self.copy_receipt(workspace, argv, action)
+        if result is None:
             return
-        receipt = COPY_RECEIPT.fullmatch(stdout)
-        if not receipt or (receipt[1] == b"prepared") != (action == "prepare"):
-            self.reply(502, error="Unexpected copy plan receipt. Inspect the plan on the host.")
+        if action == "commit" and any(result[key] != details[key] for key in ("registry", "catalog")):
+            self.reply(502, error="The allocation receipt differs from the review. Check status before retrying.")
             return
-        state, digest, registry, catalog, witness = (value.decode("ascii") for value in receipt.groups())
         if action == "prepare":
             try:
                 saved = fingerprint(private_file(plan, MAX_COPY_PLAN))
             except (OSError, ValueError):
                 saved = None
-            if saved != digest or witness != "current":
+            if saved != result["planDigest"] or result["witnessState"] != "current":
                 self.reply(502, error="The saved plan or witness state did not match the expected receipt.")
                 return
-        elif digest != argv[-1]:
+        self.reply(200, **result)
+
+    def copy_receipt(self, workspace, argv, action):
+        stdout = self.run_cli(workspace, argv, errors={
+            1: "The CLI could not confirm the copy plan. Check status before retrying a commit.",
+            2: "The retained evidence conflicts with the current authority.",
+        })
+        if stdout is None:
+            return None
+        receipt = COPY_RECEIPT.fullmatch(stdout)
+        states = {"status": (b"ready", b"committed"), "prepare": (b"prepared",), "commit": (b"committed",)}
+        if not receipt or receipt[1] not in states[action]:
+            self.reply(502, error="Unexpected copy plan receipt. Inspect the plan on the host.")
+            return None
+        state, digest, registry, catalog, witness = (value.decode("ascii") for value in receipt.groups())
+        if action != "prepare" and digest != argv[-2]:
             self.reply(502, error="The CLI returned an unexpected plan digest.")
-            return
-        self.reply(200, state=state, planDigest=digest, registry=registry, catalog=catalog, witnessState=witness)
+            return None
+        return dict(state=state, planDigest=digest, registry=registry, catalog=catalog, witnessState=witness)
 
     def run_witness_operation(self, workspace, request, command):
         try:

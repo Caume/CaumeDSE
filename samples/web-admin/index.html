@@ -198,6 +198,46 @@
         <div><dt>Catalog token</dt><dd id="copy-prep-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-commit-panel" aria-labelledby="copy-commit-title" hidden>
+      <h2 id="copy-commit-title">Commit a copy plan</h2>
+      <form id="copy-commit-form">
+        <fieldset id="copy-commit-fields">
+          <label for="copy-commit">Approved copy plan</label>
+          <select id="copy-commit" required></select>
+          <button type="button" id="copy-commit-review">Review copy plan</button>
+          <div id="copy-commit-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-commit-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-commit-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-commit-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-commit-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-commit-witnessTokenFile"></dd></div>
+              <div><dt>Signed plan</dt><dd id="copy-commit-planFile"></dd></div>
+              <div><dt>Allocation</dt><dd id="copy-commit-review-state"></dd></div>
+              <div><dt>Witness</dt><dd id="copy-commit-review-witness"></dd></div>
+              <div><dt>Retained plan digest</dt><dd id="copy-commit-review-digest"></dd></div>
+              <div><dt>Planned registry token</dt><dd id="copy-commit-review-registry"></dd></div>
+              <div><dt>Catalog token</dt><dd id="copy-commit-review-catalog"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-commit-approved" required>
+              <span>I approve allocating the identifiers in this signed plan.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-commit-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Commit allocation</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-commit-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-commit-result" hidden>
+        <div><dt>Allocation</dt><dd id="copy-commit-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-commit-witness"></dd></div>
+        <div><dt>Plan digest</dt><dd id="copy-commit-digest"></dd></div>
+        <div><dt>Planned registry token</dt><dd id="copy-commit-registry"></dd></div>
+        <div><dt>Catalog token</dt><dd id="copy-commit-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
       <h2 id="copy-plan-title">Check copy plan status</h2>
       <form id="copy-plan-form">

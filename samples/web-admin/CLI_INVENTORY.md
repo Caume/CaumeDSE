@@ -19,6 +19,7 @@ It prepares a released column revocation and reports the digest of the saved env
 It completes or recovers the approved revocation and reports the successor pins.
 It prepares a signed schema 1 copy plan and verifies the saved digest.
 It checks retained schema 1 copy plan status and reports the allocation and witness states.
+It commits a reviewed schema 1 allocation and reports the resulting witness state.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
@@ -150,7 +151,7 @@ give command examples. The first table covers schemas 1–6.
 
 | Command | Action | Inputs and approval | Output and recovery |
 | --- | --- | --- | --- |
-| `context-copy-plan` | `--prepare`, `--status`, `--commit`, `--advance-witness` | Schema 1. Advance additionally requires the approved next registry token. | The web app prepares the signed plan after review and verifies its digest. It supports status and displays the planned registry token, catalog and witness state. Commit allocates under the exact plan. Advance records the approved witness acknowledgment. |
+| `context-copy-plan` | `--prepare`, `--status`, `--commit`, `--advance-witness` | Schema 1. Advance additionally requires the approved next registry token. | The web app prepares the signed plan after review and verifies its digest. It supports status and displays the planned registry token, catalog and witness state. The web app commits the exact plan after a separate review and status recheck. Advance records the approved witness acknowledgment. |
 | `context-copy-plan` | `--check-candidate`, `--check-registration`, `--check-export`, `--check-destination` | Use approval schema 2, 3, 4, or 5 respectively and an organization key file. | Report verified cells, registration, export inventory, or add-only destination, respectively. No authority changes. |
 | `context-copy-plan` | `--prepare-publication`, `--publication-status` | Schema 6 and organization key. Status additionally takes publication digest. | Prepare saves signed intent and prints pins. Status verifies the retained intent. |
 | `context-copy-plan` | `--init-install` | Schema 1, catalog v3, before preparing installation plans. | Initializes install tracking and reports its catalog pin. Retain it before the next authority change. |
