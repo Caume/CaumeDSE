@@ -1278,6 +1278,48 @@ class CopyOwnerTests(manager_tests.CopyProvisionTests):
             self.assertEqual((self.copy_snapshot(), self.map_current(),
                               (self.witness / 'witness.sqlite').read_bytes()), before)
 
+    def test_web_admin_copy_commit(self):
+        prepared = self.prepare_copy()
+        entry, pins = self.copy_web_entry()
+        selection = dict(copyPlan='allocation')
+        target = '/api/copy-plan/commit-target'
+        commit = '/api/copy-plan/commit'
+        witness = self.witness / 'witness.sqlite'
+        before = self.copy_snapshot(), self.map_current(), witness.read_bytes(), self.plan.read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, {'copyPlanCommits': {'allocation': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyPlanCommits'], ['allocation'])
+            review = post(target, selection)
+            self.assertEqual(review['state'], 'ready')
+            self.assertEqual(review['registry'], prepared['registry'])
+            self.assertEqual(review['planDigest'], self.digest)
+            approval = dict(selection, confirmedOffline=True, confirmedCommit=True, approvalId=review['approvalId'])
+            post(commit, approval, 401, Authorization='Bearer invalid')
+            post(commit, approval, 403, Origin='http://other-host.example')
+            post(commit, approval | {'confirmedCommit': False}, 400)
+            post(commit, approval | {'confirmedOffline': False}, 400)
+            post(commit, approval | {'registry': prepared['registry']}, 400)
+            post(commit, approval | {'approvalId': 'stale'}, 409)
+            (self.root / 'plan.digest').write_text('0'*64)
+            post(commit, approval, 400)
+            (self.root / 'plan.digest').write_text(pins['plan.digest'])
+            self.assertEqual((self.copy_snapshot(), self.map_current(), witness.read_bytes(),
+                              self.plan.read_bytes()), before)
+            result = post(commit, approval)
+            self.assertEqual(result, dict(state='committed', witnessState='advance-required',
+                                          registry=prepared['registry'], catalog=prepared['catalog'],
+                                          planDigest=self.digest))
+            self.assertEqual(self.current(), prepared['registry'])
+            self.assertEqual((self.map_current(), witness.read_bytes(), self.plan.read_bytes()), before[1:])
+            post(commit, approval, 409)
+            retry = post(target, selection)
+            self.assertEqual(retry['state'], 'committed')
+            self.assertEqual(post(commit, approval | {'approvalId': retry['approvalId']}), result)
+            self.assertEqual(self.current(), prepared['registry'])
+            self.assertEqual(witness.read_bytes(), before[2])
+
     def test_web_admin_copy_status(self):
         self.prepare_copy()
         entry, pins = self.copy_web_entry()

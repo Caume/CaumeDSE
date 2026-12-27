@@ -284,6 +284,21 @@ can still require a separate advance. The registry token shown is the
 planned successor even when the allocation is pending. Use the original
 evidence for any subsequent CLI action.
 
+## Commit a copy plan
+
+To authorize allocation, add the same retained plan entry shown above under
+`copyPlanCommits` and restart the server. Stop authority and storage readers
+and writers. Select the alias and choose **Review copy plan**. Compare the
+original approval, witness file, retained plan digest, planned registry
+token and catalog token with your records. Confirm the allocation and offline
+state, then choose **Commit allocation**.
+
+The worker checks status again before running `context-copy-plan --commit`.
+If the evidence or allocation state changes, review it again. After an
+interruption, check status with the original evidence. An exact retry
+requires a fresh review. Keep the reported registry token for the separate
+CLI witness advance when the witness shows **advance required**.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
