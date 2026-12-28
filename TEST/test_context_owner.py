@@ -2683,11 +2683,56 @@ class CopyPublicationTests(CopyDestinationTests):
         self.assertEqual(self.publication_plan.stat().st_mode & 0o7777, 0o600)
         return data
 
+    def prepare_web_publication(self):
+        entry, _ = self.copy_web_entry()
+        entry.update(candidateDirectory=self.candidate_directory.name, organizationKey=self.org_key.name,
+                     publicationFile=self.publication_plan.name)
+        target = '/api/copy-plan/publication-target'
+        prepare = '/api/copy-plan/prepare-publication'
+        selection = dict(copyPlan='publication')
+        catalog = {'copyPublicationPreparations': {'publication': entry}}
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyPublicationPreparations'], ['publication'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['destinationMap'], self.approval['destinationMap'])
+            self.assertEqual(review['publicationFile'], 'custody/publication.plan')
+            self.assertEqual(review['planDigest'], self.digest)
+            approval = dict(selection, approvalId=review['approvalId'], confirmedOffline=True,
+                            confirmedPublication=True)
+            post(prepare, approval, 403, Origin='http://other-host.example')
+            post(prepare, approval | {'confirmedPublication': False}, 400)
+            post(prepare, approval | {'confirmedOffline': False}, 400)
+            post(prepare, approval | {'publicationFile': 'other'}, 400)
+            witness = self.root / 'w0.token'
+            witness.write_text(self.previous_retained)
+            post(prepare, approval, 409)
+            stale = post(target, selection)
+            post(prepare, approval | {'approvalId': stale['approvalId']}, 422)
+            witness.write_text(self.retained)
+            self.publication_plan.symlink_to('missing')
+            post(prepare, approval, 409)
+            self.publication_plan.unlink()
+            result = post(prepare, approval)
+            post(prepare, approval, 409)
+            self.publication_digest = hashlib.sha256(self.publication_plan.read_bytes()).hexdigest()
+            self.assertEqual(self.publication_plan.stat().st_mode & 0o7777, 0o600)
+            self.assertEqual(result['publicationPlanDigest'], self.publication_digest)
+            self.assertEqual(result['planDigest'], self.digest)
+            self.assertEqual(result['state'], 'publication-prepared')
+            self.assertEqual(result['publication'], 'disabled')
+            self.assertEqual(result['contextAuthentication'], 'absent')
+            status = self.publication()
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertIn(f"request-digest={result['requestDigest']}\n".encode(), status.stdout)
+
     def test_publication_durable_handoff_and_read_only_status(self):
         paths = [*self.export.iterdir(), self.destination_resources, self.candidate_file, self.plan,
                  self.authority / 'registry.sqlite', self.witness / 'witness.sqlite']
         before = [path.read_bytes() for path in paths]
-        self.publication_prepared()
+        self.prepare_web_publication()
         result = self.publication()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'state=publication-current', result.stdout)
