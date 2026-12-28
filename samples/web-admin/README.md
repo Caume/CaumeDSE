@@ -348,6 +348,21 @@ and ResourcesDB digests. The result covers the selected source registration
 and legacy candidate cells. Publication remains disabled and context
 authentication is absent.
 
+## Check a full source export
+
+Use the [schema 4 approval](../../HERRADURAKEX_AT_REST_PLAN.md#source-export-inventory-147-phase-21).
+Copy the source registration entry into `copyExports` and point the approval
+fields to the schema 4 file and its independently retained digest. Keep the
+original allocation plan, witness evidence and organization key. Restart
+the server after changing the catalog.
+
+Stop readers and writers, select the export, confirm the offline state and
+choose **Verify export**. The worker runs `context-copy-plan --check-export`
+and verifies the plan and ResourcesDB digests. Success confirms the selected
+source registration, candidate cells, complete registered payload inventory
+and registered file MACs. Publication remains disabled and context
+authentication is absent.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

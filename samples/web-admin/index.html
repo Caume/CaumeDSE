@@ -322,6 +322,30 @@
         <div><dt>Plan digest</dt><dd id="copy-registration-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-export-panel" aria-labelledby="copy-export-title" hidden>
+      <h2 id="copy-export-title">Check a full source export</h2>
+      <form id="copy-export-form">
+        <fieldset id="copy-export-fields">
+          <label for="copy-export">Approved export</label>
+          <select id="copy-export" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-export-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Verify export</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-export-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-export-result" hidden>
+        <div><dt>Export inventory</dt><dd>All registered payloads present</dd></div>
+        <div><dt>Payload authentication</dt><dd>Registered file MACs verified</dd></div>
+        <div><dt>Registration</dt><dd>Source ColumnFile verified</dd></div>
+        <div><dt>ResourcesDB digest</dt><dd id="copy-export-resources"></dd></div>
+        <div><dt>Inventory</dt><dd>All ColumnFile cells verified</dd></div>
+        <div><dt>Publication</dt><dd>Disabled</dd></div>
+        <div><dt>Context authentication</dt><dd>Absent</dd></div>
+        <div><dt>Plan digest</dt><dd id="copy-export-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
       <h2 id="copy-plan-title">Check copy plan status</h2>
       <form id="copy-plan-form">
