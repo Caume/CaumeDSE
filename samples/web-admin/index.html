@@ -198,6 +198,44 @@
         <div><dt>Catalog token</dt><dd id="copy-prep-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-publication-panel" aria-labelledby="copy-publication-title" hidden>
+      <h2 id="copy-publication-title">Prepare a copy publication plan</h2>
+      <form id="copy-publication-form">
+        <fieldset id="copy-publication-fields">
+          <label for="copy-publication">Approved copy plan</label>
+          <select id="copy-publication" required></select>
+          <button type="button" id="copy-publication-review">Review copy plan</button>
+          <div id="copy-publication-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-publication-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-publication-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-publication-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-publication-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-publication-witnessTokenFile"></dd></div>
+              <div><dt>Allocation plan</dt><dd id="copy-publication-planFile"></dd></div>
+              <div><dt>Allocation digest</dt><dd id="copy-publication-planDigest"></dd></div>
+              <div><dt>Source ResourcesDB digest</dt><dd id="copy-publication-resourcesDigest"></dd></div>
+              <div><dt>Staged ResourcesDB digest</dt><dd id="copy-publication-destinationResourcesDigest"></dd></div>
+              <div><dt>Destination map</dt><dd id="copy-publication-destinationMap"></dd></div>
+              <div><dt>Publication plan destination</dt><dd id="copy-publication-publicationFile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-publication-approved" required>
+              <span>I approve preparing this signed publication plan.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-publication-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Prepare publication plan</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-publication-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-publication-result" hidden>
+        <div><dt>Publication plan digest to retain independently</dt><dd id="copy-publication-digest"></dd></div>
+        <div><dt>Request digest</dt><dd id="copy-publication-request"></dd></div>
+        <div><dt>Publication</dt><dd>Disabled</dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-commit-panel" aria-labelledby="copy-commit-title" hidden>
       <h2 id="copy-commit-title">Commit a copy plan</h2>
       <form id="copy-commit-form">

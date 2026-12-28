@@ -379,6 +379,25 @@ source and staged database digests. Success confirms the full source
 inventory and that the staged database adds only the approved registration.
 Publication remains disabled and context authentication is absent.
 
+## Prepare a copy publication plan
+
+Follow the [schema 6 handoff](../../HERRADURAKEX_AT_REST_PLAN.md#durable-publication-intent-147-phase-23).
+Commit the allocation and advance its witness first. Copy the destination
+entry into `copyPublicationPreparations` and point the approval fields to
+the schema 6 file and its independently retained digest. Keep the original
+allocation plan and digest. Set `witnessTokenFile` to the private file
+containing the current token returned by the advance. Add
+`"publicationFile": "publication.plan"` for the unused filename in the
+same custody directory as the allocation plan. Restart the server.
+
+Stop readers and writers and choose **Review copy plan**. Check the approval,
+allocation and database digests, destination map, witness file and output
+path. Confirm both checkboxes and choose **Prepare publication plan**.
+The worker runs `context-copy-plan --prepare-publication` and verifies the
+saved plan against its receipt. Retain the publication plan digest
+independently for CLI status checks. If the response is lost, preserve
+the file and follow the handoff procedure before retaining a digest.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
