@@ -384,6 +384,27 @@
         <div><dt>Plan digest</dt><dd id="copy-export-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-publication-check-panel" aria-labelledby="copy-publication-check-title" hidden>
+      <h2 id="copy-publication-check-title">Check copy publication status</h2>
+      <form id="copy-publication-check-form">
+        <fieldset id="copy-publication-check-fields">
+          <label for="copy-publication-check">Prepared copy plan</label>
+          <select id="copy-publication-check" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-publication-check-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Check status</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-publication-check-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-publication-check-result" hidden>
+        <div><dt>Publication</dt><dd>Disabled</dd></div>
+        <div><dt>Context authentication</dt><dd>Absent</dd></div>
+        <div><dt>Allocation plan digest</dt><dd id="copy-publication-check-digest"></dd></div>
+        <div><dt>Publication plan digest</dt><dd id="copy-publication-check-publication"></dd></div>
+        <div><dt>Request digest</dt><dd id="copy-publication-check-request"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-destination-panel" aria-labelledby="copy-destination-title" hidden>
       <h2 id="copy-destination-title">Check a staged destination registration</h2>
       <form id="copy-destination-form">

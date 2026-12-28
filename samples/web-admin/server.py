@@ -44,6 +44,7 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COPY_ROUTES = {
+    "/api/copy-plan/publication-status": "publication-status",
     "/api/copy-plan/publication-target": "publication-review",
     "/api/copy-plan/prepare-publication": "publication",
     "/api/copy-plan/check-destination": "destination",
@@ -60,8 +61,9 @@ COPY_ROUTES = {
 }
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
+COPY_READ_ONLY = ("status", "publication-status", *COPY_CHECK_SCHEMAS)
 COPY_PUBLICATION_RECEIPT = re.compile(
-    rb"state=publication-prepared\npublication=disabled\ncontext-authentication=absent\n"
+    rb"state=(publication-prepared|publication-current)\npublication=disabled\ncontext-authentication=absent\n"
     rb"plan-digest=([0-9a-f]{64})\npublication-plan-digest=([0-9a-f]{64})\nrequest-digest=([0-9a-f]{64})\n"
 )
 COPY_CHECK_RECEIPT = re.compile(
@@ -290,7 +292,7 @@ class Workspace:
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
                                           "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
                                           "copyCandidates", "copyRegistrations", "copyExports", "copyDestinations",
-                                          "copyPublicationPreparations"}):
+                                          "copyPublicationPreparations", "copyPublications"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -300,9 +302,11 @@ class Workspace:
                     raise ValueError("invalid catalog alias")
                 if section == "copyPlanPreparations":
                     self.validate_column_step(filename, COPY_PLAN_FIELDS - {"planDigestFile"})
-                elif section == "copyPublicationPreparations":
-                    self.validate_column_step(filename, COPY_PLAN_FIELDS | {
-                        "candidateDirectory", "organizationKey", "publicationFile"})
+                elif section in ("copyPublicationPreparations", "copyPublications"):
+                    fields = COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey", "publicationFile"}
+                    if section == "copyPublications":
+                        fields.add("publicationDigestFile")
+                    self.validate_column_step(filename, fields)
                 elif section in ("copyCandidates", "copyRegistrations", "copyExports", "copyDestinations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey"})
                 elif section == "copyPlanAdvances":
@@ -338,6 +342,7 @@ class Workspace:
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
                        *self.catalog.get("columnAdmissionCompletions", {}).values()]
         plans = [*self.catalog.get("copyPlans", {}).values(),
+                 *self.catalog.get("copyPublications", {}).values(),
                  *self.catalog.get("copyPublicationPreparations", {}).values(),
                  *self.catalog.get("copyDestinations", {}).values(),
                  *self.catalog.get("copyExports", {}).values(),
@@ -414,7 +419,7 @@ class Workspace:
         fields = {"copyPlan"}
         confirmation = {"prepare": "confirmedPreparation", "commit": "confirmedCommit",
                         "publication": "confirmedPublication", "advance": "confirmedAdvance"}.get(action)
-        if action in ("status", *COPY_CHECK_SCHEMAS) or confirmation:
+        if action in COPY_READ_ONLY or confirmation:
             fields.add("confirmedOffline")
         if confirmation:
             fields.update({"approvalId", confirmation})
@@ -429,9 +434,10 @@ class Workspace:
                     "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
                     "advance": "copyPlanAdvances", "advance-review": "copyPlanAdvances",
+                    "publication-status": "copyPublications",
                     "publication": "copyPublicationPreparations", "publication-review": "copyPublicationPreparations"}
         section = sections[action]
-        publishing = section == "copyPublicationPreparations"
+        publishing = section in ("copyPublicationPreparations", "copyPublications")
         entry = self.catalog.get(section, {}).get(request["copyPlan"])
         if entry is None:
             raise ValueError("Select a configured copy plan.")
@@ -480,7 +486,10 @@ class Workspace:
                     raise ValueError("The approved file must be a direct child of its configured directory.")
                 validate_catalog_name(Path(value).name)
             key = private_file(self.root / entry["organizationKey"], 257)
-            args[-1] = "--prepare-publication" if publishing else f"--check-{action}"
+            if action == "publication-status":
+                args[-1] = "--publication-status"
+            else:
+                args[-1] = "--prepare-publication" if publishing else f"--check-{action}"
             args.extend(("--org-key-file", str(key)))
         details = dict(approvalFile=approval.name, approvalDigest=approval_digest,
                        witnessTokenFile=entry["witnessTokenFile"], planFile=str(plan.relative_to(self.root)),
@@ -493,6 +502,11 @@ class Workspace:
             output = plan.parent / entry["publicationFile"]
             if manifest.get("publicationPlan") != str(output) or not isinstance(manifest.get("destinationMap"), str):
                 raise ValueError("The approval must name the configured publication plan and destination map.")
+            if action == "publication-status":
+                pin = private_hex_pin(self.root / entry["publicationDigestFile"], 64)
+                if fingerprint(private_file(output, 512)) != pin:
+                    raise ValueError("The publication plan does not match its retained digest.")
+                args.extend(("--publication-digest", pin))
             details.update(publicationFile=str(output.relative_to(self.root)), destinationMap=manifest["destinationMap"],
                            planDigest=digest, resourcesDigest=manifest.get("resourcesDigest"),
                            destinationResourcesDigest=manifest.get("destinationResourcesDigest"))
@@ -1010,6 +1024,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyPlanPreparations" in catalog:
                     releases["copyPlanPreparations"] = sorted(catalog["copyPlanPreparations"])
+                if "copyPublications" in catalog:
+                    releases["copyPublications"] = sorted(catalog["copyPublications"])
                 if "copyPublicationPreparations" in catalog:
                     releases["copyPublicationPreparations"] = sorted(catalog["copyPublicationPreparations"])
                 if "copyDestinations" in catalog:
@@ -1260,7 +1276,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="Advance requires a committed plan and the independently approved registry token.")
                 return
             details.update(current)
-        if action not in ("status", *COPY_CHECK_SCHEMAS):
+        if action not in COPY_READ_ONLY:
             review = [operation, request["copyPlan"], argv, details, workspace.identity]
             details["approvalId"] = sha256(json.dumps(review).encode()).hexdigest()
             if action == operation and request["approvalId"] != details["approvalId"]:
@@ -1310,14 +1326,18 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
-        if action == "publication":
+        if action in ("publication", "publication-status"):
             receipt = COPY_PUBLICATION_RECEIPT.fullmatch(stdout)
-            if not receipt or receipt[1].decode("ascii") != argv[argv.index("--plan-digest") + 1]:
+            state = "publication-current" if action == "publication-status" else "publication-prepared"
+            if (not receipt or receipt[1].decode("ascii") != state
+                    or receipt[2].decode("ascii") != argv[argv.index("--plan-digest") + 1]
+                    or (action == "publication-status"
+                        and receipt[3].decode("ascii") != argv[argv.index("--publication-digest") + 1])):
                 self.reply(502, error="Unexpected publication receipt. Inspect the plan on the host.")
                 return None
-            return dict(state="publication-prepared", publication="disabled", contextAuthentication="absent",
-                        planDigest=receipt[1].decode("ascii"), publicationPlanDigest=receipt[2].decode("ascii"),
-                        requestDigest=receipt[3].decode("ascii"))
+            return dict(state=state, publication="disabled", contextAuthentication="absent",
+                        planDigest=receipt[2].decode("ascii"), publicationPlanDigest=receipt[3].decode("ascii"),
+                        requestDigest=receipt[4].decode("ascii"))
         if action in COPY_CHECK_SCHEMAS:
             receipt = COPY_CHECK_RECEIPT.fullmatch(stdout)
             if (not receipt or receipt[1].decode("ascii") != action

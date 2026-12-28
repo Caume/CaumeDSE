@@ -100,6 +100,7 @@ function busy(value) {
   get("copy-candidate-fields").disabled = value;
   get("copy-registration-fields").disabled = value;
   get("copy-export-fields").disabled = value;
+  get("copy-publication-check-fields").disabled = value;
   get("copy-destination-fields").disabled = value;
   get("witness-stage-fields").disabled = value;
   get("witness-retain-fields").disabled = value;
@@ -188,6 +189,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const copyCandidates = catalog.copyCandidates ?? [];
     const copyRegistrations = catalog.copyRegistrations ?? [];
     const copyExports = catalog.copyExports ?? [];
+    const copyPublicationChecks = catalog.copyPublications ?? [];
     const copyDestinations = catalog.copyDestinations ?? [];
     const publicationPreparations = catalog.columnPublicationPreparations ?? [];
     const publications = catalog.columnPublications ?? [];
@@ -222,11 +224,13 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("copy-candidate", copyCandidates, "Select a candidate");
     populate("copy-registration", copyRegistrations, "Select a registration");
     populate("copy-export", copyExports, "Select an export");
+    populate("copy-publication-check", copyPublicationChecks, "Select a copy plan");
     populate("copy-destination", copyDestinations, "Select a destination");
     get("copy-plan-panel").hidden = copyPlans.length === 0;
     get("copy-candidate-panel").hidden = copyCandidates.length === 0;
     get("copy-registration-panel").hidden = copyRegistrations.length === 0;
     get("copy-export-panel").hidden = copyExports.length === 0;
+    get("copy-publication-check-panel").hidden = copyPublicationChecks.length === 0;
     get("copy-destination-panel").hidden = copyDestinations.length === 0;
     populate("witness-checkpoint", witnesses, "Select a checkpoint");
     get("witness-panel").hidden = witnesses.length === 0;
@@ -260,6 +264,7 @@ unlockForm.addEventListener("submit", async (event) => {
         copyCandidates.length ? "copy-candidate" :
         copyRegistrations.length ? "copy-registration" :
         copyExports.length ? "copy-export" :
+        copyPublicationChecks.length ? "copy-publication-check" :
         copyDestinations.length ? "copy-destination" :
         publicationPreparations.length ? "publication-prep-export" :
         publications.length ? "publication-finish-export" :
@@ -314,11 +319,13 @@ lock.addEventListener("click", () => {
   get("copy-candidate").replaceChildren();
   get("copy-registration").replaceChildren();
   get("copy-export").replaceChildren();
+  get("copy-publication-check").replaceChildren();
   get("copy-destination").replaceChildren();
   get("copy-plan-panel").hidden = true;
   get("copy-candidate-panel").hidden = true;
   get("copy-registration-panel").hidden = true;
   get("copy-export-panel").hidden = true;
+  get("copy-publication-check-panel").hidden = true;
   get("copy-destination-panel").hidden = true;
   get("witness-checkpoint").replaceChildren();
   report("", false, "witness-status");
@@ -886,16 +893,22 @@ const copyReviews = [
   bindCopyReview("copy-advance", "advance", "advance-target", "confirmedAdvance"),
 ];
 
-function bindCopyCheck(action, progress, success) {
+function bindCopyCheck(action, progress, success, route = `check-${action}`) {
+  const digests = { digest: "planDigest" };
+  if (action === "publication-check") {
+    digests.publication = "publicationPlanDigest";
+    digests.request = "requestDigest";
+  } else if (action !== "candidate") {
+    digests.resources = "resourcesDigest";
+    if (action === "destination") digests.staged = "destinationResourcesDigest";
+  }
   const prefix = `copy-${action}`;
   const field = name => get(`${prefix}-${name}`);
   const status = `${prefix}-status`;
   function clear() {
     field("confirmed").checked = false;
     field("result").hidden = true;
-    field("digest").textContent = "";
-    if (action !== "candidate") field("resources").textContent = "";
-    if (action === "destination") field("staged").textContent = "";
+    for (const name of Object.keys(digests)) field(name).textContent = "";
     report("", false, status);
   }
 
@@ -907,10 +920,8 @@ function bindCopyCheck(action, progress, success) {
     busy(true);
     report(progress, false, status);
     try {
-      const result = await api(`/api/copy-plan/check-${action}`, request);
-      field("digest").textContent = result.planDigest;
-      if (action !== "candidate") field("resources").textContent = result.resourcesDigest;
-      if (action === "destination") field("staged").textContent = result.destinationResourcesDigest;
+      const result = await api(`/api/copy-plan/${route}`, request);
+      for (const [name, key] of Object.entries(digests)) field(name).textContent = result[key];
       field("result").hidden = false;
       report(success, false, status);
     } catch (error) {
@@ -926,6 +937,8 @@ const copyChecks = [
   bindCopyCheck("candidate", "Checking candidate cells…", "Legacy candidate verified."),
   bindCopyCheck("registration", "Checking source registration…", "Source registration verified."),
   bindCopyCheck("export", "Checking export inventory and file MACs…", "Source export verified."),
+  bindCopyCheck("publication-check", "Checking publication plan…", "Publication plan is current.",
+                "publication-status"),
   bindCopyCheck("destination", "Checking staged registration…", "Destination registration verified."),
 ];
 

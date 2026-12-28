@@ -2728,11 +2728,51 @@ class CopyPublicationTests(CopyDestinationTests):
             self.assertEqual(status.returncode, 0, status.stderr)
             self.assertIn(f"request-digest={result['requestDigest']}\n".encode(), status.stdout)
 
+    def check_web_publication_status(self):
+        entry, _ = self.copy_web_entry()
+        pin = self.root / 'publication.digest'
+        pin.write_text(self.publication_digest)
+        pin.chmod(0o600)
+        entry.update(candidateDirectory=self.candidate_directory.name, organizationKey=self.org_key.name,
+                     publicationFile=self.publication_plan.name, publicationDigestFile=pin.name)
+        catalog = {'copyPublications': {'publication': entry}}
+        route = '/api/copy-plan/publication-status'
+        selection = dict(copyPlan='publication', confirmedOffline=True)
+        before = self.publication_plan.read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyPublications'], ['publication'])
+            post(route, selection, 401, Authorization='Bearer invalid')
+            post(route, selection, 403, Origin='http://other-host.example')
+            post(route, selection | {'confirmedOffline': False}, 400)
+            post(route, selection | {'publicationDigestFile': 'other'}, 400)
+            post(route, selection | {'copyPlan': '../other'}, 400)
+            pin.write_text('0' * 64)
+            post(route, selection, 400)
+            pin.write_text(self.publication_digest)
+            pin.chmod(0o644)
+            post(route, selection, 400)
+            pin.chmod(0o600)
+            witness = self.root / 'w0.token'
+            witness.write_text(self.previous_retained)
+            post(route, selection, 422)
+            witness.write_text(self.retained)
+            cli = self.publication()
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            receipt = dict(line.split('=', 1) for line in cli.stdout.decode().splitlines())
+            self.assertEqual(post(route, selection), dict(
+                state=receipt['state'], publication=receipt['publication'],
+                contextAuthentication=receipt['context-authentication'], planDigest=receipt['plan-digest'],
+                publicationPlanDigest=receipt['publication-plan-digest'], requestDigest=receipt['request-digest']))
+            self.assertEqual(self.publication_plan.read_bytes(), before)
+
     def test_publication_durable_handoff_and_read_only_status(self):
         paths = [*self.export.iterdir(), self.destination_resources, self.candidate_file, self.plan,
                  self.authority / 'registry.sqlite', self.witness / 'witness.sqlite']
         before = [path.read_bytes() for path in paths]
         self.prepare_web_publication()
+        self.check_web_publication_status()
         result = self.publication()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'state=publication-current', result.stdout)
@@ -2741,7 +2781,7 @@ class CopyPublicationTests(CopyDestinationTests):
 
     def test_publication_handoff_cbc(self):
         self.publication_prepared()
-        self.assertEqual(self.publication().returncode, 0)
+        self.check_web_publication_status()
 
     def test_publication_requires_uncommitted(self):
         self.assertEqual(self.publication('--prepare-publication').returncode, 2)
