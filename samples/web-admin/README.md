@@ -363,6 +363,22 @@ source registration, candidate cells, complete registered payload inventory
 and registered file MACs. Publication remains disabled and context
 authentication is absent.
 
+## Check a staged destination registration
+
+Use the [schema 5 approval](../../HERRADURAKEX_AT_REST_PLAN.md#destination-registration-preflight-147-phase-22).
+Copy the source export entry into `copyDestinations` and point the approval
+fields to the schema 5 file and its independently retained digest. Keep
+the original plan and witness evidence. Place the staged `ResourcesDB`
+beside the candidate ColumnFile in its private directory. Restart the
+server after changing the catalog.
+
+Stop readers and writers, select the destination, confirm the offline
+state and choose **Verify destination**. The worker runs
+`context-copy-plan --check-destination` and checks the returned plan,
+source and staged database digests. Success confirms the full source
+inventory and that the staged database adds only the approved registration.
+Publication remains disabled and context authentication is absent.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
