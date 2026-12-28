@@ -395,8 +395,23 @@ allocation and database digests, destination map, witness file and output
 path. Confirm both checkboxes and choose **Prepare publication plan**.
 The worker runs `context-copy-plan --prepare-publication` and verifies the
 saved plan against its receipt. Retain the publication plan digest
-independently for CLI status checks. If the response is lost, preserve
+independently for status checks. If the response is lost, preserve
 the file and follow the handoff procedure before retaining a digest.
+
+## Check copy publication status
+
+Copy the preparation entry into `copyPublications` and add
+`"publicationDigestFile": "publication.digest"`. Store the independently
+retained SHA-256 as 64 lowercase hex characters in that private workspace
+file. Restart the server. Keep the original approval, allocation digest,
+current witness token and signed plan in their configured locations.
+
+Stop readers and writers, select the prepared plan, confirm offline access
+and choose **Check status**. The worker verifies both plan digests and runs
+`context-copy-plan --publication-status`. A current receipt displays the
+allocation, publication and request digests. Publication remains disabled
+and context authentication remains absent. Preserve the original evidence
+if the check fails.
 
 ## Prepare a column publication
 
