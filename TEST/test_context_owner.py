@@ -2445,15 +2445,47 @@ class CopyDestinationTests(CopyExportTests):
         self.assertEqual(data['context-authentication'], 'absent')
         self.assertEqual(data['publication'], 'disabled')
 
+    def check_web_destination(self):
+        entry, _ = self.copy_web_entry()
+        entry.update(candidateDirectory=self.candidate_directory.name, organizationKey=self.org_key.name)
+        route = '/api/copy-plan/check-destination'
+        query = dict(copyPlan='staged', confirmedOffline=True)
+        with serve_web_admin(self, self.root, ADMIN, {'copyDestinations': {'staged': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyDestinations'], ['staged'])
+            post(route, query, 401, Authorization='Bearer invalid')
+            post(route, query, 403, Origin='http://other-host.example')
+            post(route, query | {'confirmedOffline': False}, 400)
+            post(route, query | {'destinationResources': 'other'}, 400)
+            post('/api/copy-plan/check-export', query, 400)
+            self.verified_destination()
+            self.assertEqual(post(route, query), dict(state='verified-legacy-destination', publication='disabled',
+                             inventory='complete-columnfile-cells', contextAuthentication='absent',
+                             planDigest=self.digest, registration='selected-source-columnfile',
+                             resourcesDigest=self.approval['resourcesDigest'],
+                             exportInventory='complete-registered-payloads', payloadAuthentication='registered-file-macs',
+                             destinationRegistration='verified-add-only-copy',
+                             destinationResourcesDigest=self.approval['destinationResourcesDigest']))
+            self.approval['destinationResources'] = str(self.resources)
+            self.write_copy_approval()
+            pin = self.root / 'approval.digest'
+            pin.write_text(hashlib.sha256(self.approval_file.read_bytes()).hexdigest())
+            post(route, query, 400)
+            self.approval['destinationResources'] = str(self.destination_resources)
+            self.write_copy_approval()
+            pin.write_text(hashlib.sha256(self.approval_file.read_bytes()).hexdigest())
+
     def test_destination_ready_preflight_is_read_only(self):
         paths = [*self.export.iterdir(), self.destination_resources, self.candidate_file, self.plan,
                  self.authority / 'registry.sqlite', self.witness / 'witness.sqlite']
         before = [path.read_bytes() for path in paths]
-        self.verified_destination()
+        self.check_web_destination()
         self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_destination_preflight_cbc(self):
-        self.verified_destination()
+        self.check_web_destination()
 
     def test_destination_committed_preflight_does_not_advance_witness(self):
         self.commit_allocation()

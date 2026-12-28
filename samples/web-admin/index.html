@@ -346,6 +346,32 @@
         <div><dt>Plan digest</dt><dd id="copy-export-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-destination-panel" aria-labelledby="copy-destination-title" hidden>
+      <h2 id="copy-destination-title">Check a staged destination registration</h2>
+      <form id="copy-destination-form">
+        <fieldset id="copy-destination-fields">
+          <label for="copy-destination">Approved destination</label>
+          <select id="copy-destination" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-destination-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Verify destination</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-destination-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-destination-result" hidden>
+        <div><dt>Export inventory</dt><dd>All registered payloads present</dd></div>
+        <div><dt>Payload authentication</dt><dd>Registered file MACs verified</dd></div>
+        <div><dt>Registration</dt><dd>Source ColumnFile verified</dd></div>
+        <div><dt>Destination registration</dt><dd>Only the approved registration was added</dd></div>
+        <div><dt>Staged ResourcesDB digest</dt><dd id="copy-destination-staged"></dd></div>
+        <div><dt>Source ResourcesDB digest</dt><dd id="copy-destination-resources"></dd></div>
+        <div><dt>Inventory</dt><dd>All ColumnFile cells verified</dd></div>
+        <div><dt>Publication</dt><dd>Disabled</dd></div>
+        <div><dt>Context authentication</dt><dd>Absent</dd></div>
+        <div><dt>Plan digest</dt><dd id="copy-destination-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-plan-panel" aria-labelledby="copy-plan-title" hidden>
       <h2 id="copy-plan-title">Check copy plan status</h2>
       <form id="copy-plan-form">

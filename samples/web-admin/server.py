@@ -44,6 +44,7 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COPY_ROUTES = {
+    "/api/copy-plan/check-destination": "destination",
     "/api/copy-plan/check-export": "export",
     "/api/copy-plan/check-registration": "registration",
     "/api/copy-plan/check-candidate": "candidate",
@@ -56,12 +57,13 @@ COPY_ROUTES = {
     "/api/copy-plan/commit": "commit",
 }
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
-COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4}
+COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
 COPY_CHECK_RECEIPT = re.compile(
-    rb"state=verified-legacy-(candidate|registration|export)\npublication=disabled\ninventory=complete-columnfile-cells\n"
+    rb"state=verified-legacy-(candidate|registration|export|destination)\npublication=disabled\ninventory=complete-columnfile-cells\n"
     rb"context-authentication=absent\nplan-digest=([0-9a-f]{64})\n"
     rb"(?:registration=selected-source-columnfile\nresources-digest=([0-9a-f]{64})\n)?"
     rb"(export-inventory=complete-registered-payloads\npayload-authentication=registered-file-macs\n)?"
+    rb"(?:destination-registration=verified-add-only-copy\ndestination-resources-digest=([0-9a-f]{64})\n)?"
 )
 COPY_RECEIPT = re.compile(
     rb"state=(prepared|ready|committed|witness-advanced)\nplan-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
@@ -281,7 +283,7 @@ class Workspace:
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
                                           "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
-                                          "copyCandidates", "copyRegistrations", "copyExports"}):
+                                          "copyCandidates", "copyRegistrations", "copyExports", "copyDestinations"}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -291,7 +293,7 @@ class Workspace:
                     raise ValueError("invalid catalog alias")
                 if section == "copyPlanPreparations":
                     self.validate_column_step(filename, COPY_PLAN_FIELDS - {"planDigestFile"})
-                elif section in ("copyCandidates", "copyRegistrations", "copyExports"):
+                elif section in ("copyCandidates", "copyRegistrations", "copyExports", "copyDestinations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey"})
                 elif section == "copyPlanAdvances":
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"approvedRegistryFile"})
@@ -326,6 +328,7 @@ class Workspace:
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
                        *self.catalog.get("columnAdmissionCompletions", {}).values()]
         plans = [*self.catalog.get("copyPlans", {}).values(),
+                 *self.catalog.get("copyDestinations", {}).values(),
                  *self.catalog.get("copyExports", {}).values(),
                  *self.catalog.get("copyRegistrations", {}).values(),
                  *self.catalog.get("copyCandidates", {}).values(),
@@ -410,7 +413,7 @@ class Workspace:
                 or (confirmation and (request[confirmation] is not True
                                       or not isinstance(request["approvalId"], str)))):
             raise ValueError("Select a copy plan and confirm the requested offline action.")
-        sections = {"export": "copyExports", "registration": "copyRegistrations", "candidate": "copyCandidates", "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
+        sections = {"destination": "copyDestinations", "export": "copyExports", "registration": "copyRegistrations", "candidate": "copyCandidates", "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
                     "advance": "copyPlanAdvances", "advance-review": "copyPlanAdvances"}
         section = sections[action]
@@ -452,8 +455,10 @@ class Workspace:
             directory = self.root / entry["candidateDirectory"]
             private_directory(directory)
             files = {"source": paths["export"], "candidate": directory}
-            if action in ("registration", "export"):
+            if action in ("registration", "export", "destination"):
                 files["resources"] = paths["export"]
+            if action == "destination" and manifest.get("destinationResources") != str(directory / "ResourcesDB"):
+                raise ValueError("The destination ResourcesDB must be beside the staged candidate.")
             for field, parent in files.items():
                 value = manifest.get(field)
                 if not isinstance(value, str) or Path(value).parent != parent or value != str(Path(value)):
@@ -465,8 +470,10 @@ class Workspace:
         details = dict(approvalFile=approval.name, approvalDigest=approval_digest,
                        witnessTokenFile=entry["witnessTokenFile"], planFile=str(plan.relative_to(self.root)),
                        deployment=entry["deployment"], organization=entry["organization"])
-        if action in ("registration", "export"):
+        if action in ("registration", "export", "destination"):
             details["resourcesDigest"] = manifest.get("resourcesDigest")
+        if action == "destination":
+            details["destinationResourcesDigest"] = manifest.get("destinationResourcesDigest")
         if section == "copyPlanPreparations":
             args.append("--prepare")
         if section == "copyPlanAdvances":
@@ -980,6 +987,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyPlanPreparations" in catalog:
                     releases["copyPlanPreparations"] = sorted(catalog["copyPlanPreparations"])
+                if "copyDestinations" in catalog:
+                    releases["copyDestinations"] = sorted(catalog["copyDestinations"])
                 if "copyExports" in catalog:
                     releases["copyExports"] = sorted(catalog["copyExports"])
                 if "copyRegistrations" in catalog:
@@ -1249,8 +1258,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         if action in ("commit", "advance") and any(result[key] != details[key] for key in ("registry", "catalog")):
             self.reply(502, error="The allocation receipt differs from the review. Check status before retrying.")
             return
-        if action in ("registration", "export") and result["resourcesDigest"] != details["resourcesDigest"]:
+        if action in ("registration", "export", "destination") and result["resourcesDigest"] != details["resourcesDigest"]:
             self.reply(502, error="The ResourcesDB digest differs from the approved digest.")
+            return
+        if action == "destination" and result["destinationResourcesDigest"] != details["destinationResourcesDigest"]:
+            self.reply(502, error="The staged ResourcesDB digest differs from the approved digest.")
             return
         if action == "prepare":
             try:
@@ -1273,17 +1285,21 @@ class AdminHandler(BaseHTTPRequestHandler):
             receipt = COPY_CHECK_RECEIPT.fullmatch(stdout)
             if (not receipt or receipt[1].decode("ascii") != action
                     or receipt[2].decode("ascii") != argv[argv.index("--plan-digest") + 1]
-                    or bool(receipt[3]) != (action in ("registration", "export"))
-                    or bool(receipt[4]) != (action == "export")):
+                    or bool(receipt[3]) != (action in ("registration", "export", "destination"))
+                    or bool(receipt[4]) != (action in ("export", "destination"))
+                    or bool(receipt[5]) != (action == "destination")):
                 self.reply(502, error="Unexpected copy verification receipt.")
                 return None
             result = dict(state=f"verified-legacy-{action}", publication="disabled",
                           inventory="complete-columnfile-cells", contextAuthentication="absent",
                           planDigest=receipt[2].decode("ascii"))
-            if action in ("registration", "export"):
+            if action in ("registration", "export", "destination"):
                 result.update(registration="selected-source-columnfile", resourcesDigest=receipt[3].decode("ascii"))
-            if action == "export":
+            if action in ("export", "destination"):
                 result.update(exportInventory="complete-registered-payloads", payloadAuthentication="registered-file-macs")
+            if action == "destination":
+                result.update(destinationRegistration="verified-add-only-copy",
+                              destinationResourcesDigest=receipt[5].decode("ascii"))
             return result
         receipt = COPY_RECEIPT.fullmatch(stdout)
         states = {"status": (b"ready", b"committed"), "prepare": (b"prepared",), "commit": (b"committed",)}
