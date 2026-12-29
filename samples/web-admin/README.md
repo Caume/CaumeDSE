@@ -435,6 +435,27 @@ allocation, publication and request digests. Publication remains disabled
 and context authentication remains absent. Preserve the original evidence
 if the check fails.
 
+## Prepare a copy installation
+
+Use the [installation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-publication-147-phase-25)
+after initializing tracking, committing the allocation, advancing its
+witness and retaining the signed publication plan. Copy the complete
+`copyPublications` entry into `copyInstallPreparations` and restart the
+server. Keep the original schema 6 approval and both retained plan digests.
+
+Stop readers and writers. Choose **Review installation** to run the
+read-only publication check. Compare the catalog pin, plan and request
+digests, destination map, database digests and witness file with your
+records. Confirm the block and offline scope, then choose **Prepare
+installation**. The worker runs `context-copy-plan --prepare-install`
+and verifies that the catalog revision advanced once. This blocks catalog
+access until completion or abort. The files stay in place.
+
+Retain the new catalog pin independently. Use the runbook's CLI status
+procedure with the separately approved current registry and catalog pins
+if the response is lost. Advance the witness explicitly before completing
+or aborting. Keep the original evidence for recovery.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

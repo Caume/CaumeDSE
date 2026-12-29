@@ -3419,6 +3419,57 @@ class CopyInstalledOwnerTests(CopyInstallTests):
         self.retained = data['witness-token']
         return data
 
+    def test_web_admin_prepare_install(self):
+        entry, _ = self.copy_web_entry()
+        pin = self.root / 'publication.digest'
+        pin.write_text(self.publication_digest)
+        pin.chmod(0o600)
+        entry.update(candidateDirectory=self.candidate_directory.name, organizationKey=self.org_key.name,
+                     publicationFile=self.publication_plan.name, publicationDigestFile=pin.name)
+        catalog = {'copyInstallPreparations': {'installation': entry}}
+        target = '/api/copy-plan/install-preparation-target'
+        prepare = '/api/copy-plan/prepare-install'
+        selection = dict(copyPlan='installation')
+        paths = [self.plan, self.publication_plan, self.candidate_file, self.destination_resources,
+                 self.source_file, self.resources, self.witness / 'witness.sqlite']
+        before = [path.read_bytes() for path in paths]
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyInstallPreparations'], ['installation'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['catalog'], self.initial_catalog)
+            self.assertEqual(review['publicationPlanDigest'], self.publication_digest)
+            self.assertEqual(review['requestDigest'], self.intent['request-digest'])
+            self.assertEqual(review['planDigest'], self.digest)
+            approval = dict(selection, confirmedOffline=True, confirmedInstallPreparation=True,
+                            approvalId=review['approvalId'])
+            post(prepare, approval, 403, Origin='http://other-host.example')
+            post(prepare, approval | {'confirmedOffline': False}, 400)
+            post(prepare, approval | {'confirmedInstallPreparation': False}, 400)
+            post(prepare, approval | {'publicationDigestFile': 'other'}, 400)
+            post(prepare, approval | {'approvalId': 'stale'}, 409)
+            pin.write_text('0' * 64)
+            post(prepare, approval, 400)
+            pin.write_text(self.publication_digest)
+            token = self.root / 'w0.token'
+            token.write_text(self.previous_retained)
+            post(prepare, approval, 409)
+            post(target, selection, 422)
+            token.write_text(self.retained)
+            self.assertEqual(self.map_current(), self.initial_catalog)
+            result = post(prepare, approval)
+            self.assertEqual(result, dict(state='install-prepared', catalog=self.map_current(),
+                                          witnessState='advance-required', contextAuthentication='absent'))
+            self.assertNotEqual(result['catalog'], self.initial_catalog)
+            post(prepare, approval, 422)
+            self.assertEqual(self.map_current(), result['catalog'])
+            self.assertEqual(self.owner_accepted()['witness-state'], 'advance-required')
+            self.assertEqual(self.map_bind(name='inventory').returncode, 1)
+            self.assertEqual([path.read_bytes() for path in paths], before)
+            self.assertFalse(self.installed_column.exists())
+
     def test_installed_owner_complete_and_explicit_advancement(self):
         witness = (self.witness / 'witness.sqlite').read_bytes()
         self.install_prepared()

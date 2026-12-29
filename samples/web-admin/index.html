@@ -231,6 +231,47 @@
         <div><dt>Catalog token</dt><dd id="copy-prep-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-install-panel" aria-labelledby="copy-install-title" hidden>
+      <h2 id="copy-install-title">Prepare a copy installation</h2>
+      <form id="copy-install-form">
+        <fieldset id="copy-install-fields">
+          <label for="copy-install">Approved copy plan</label>
+          <select id="copy-install" required></select>
+          <button type="button" id="copy-install-review">Review installation</button>
+          <div id="copy-install-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-install-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-install-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-install-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-install-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-install-witnessTokenFile"></dd></div>
+              <div><dt>Allocation plan</dt><dd id="copy-install-planFile"></dd></div>
+              <div><dt>Allocation digest</dt><dd id="copy-install-planDigest"></dd></div>
+              <div><dt>Source ResourcesDB digest</dt><dd id="copy-install-resourcesDigest"></dd></div>
+              <div><dt>Staged ResourcesDB digest</dt><dd id="copy-install-destinationResourcesDigest"></dd></div>
+              <div><dt>Destination map</dt><dd id="copy-install-destinationMap"></dd></div>
+              <div><dt>Signed publication plan</dt><dd id="copy-install-publicationFile"></dd></div>
+              <div><dt>Publication plan digest</dt><dd id="copy-install-review-publicationPlanDigest"></dd></div>
+              <div><dt>Request digest</dt><dd id="copy-install-review-requestDigest"></dd></div>
+              <div><dt>Current catalog pin</dt><dd id="copy-install-review-catalog"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-install-approved" required>
+              <span>I approve blocking catalog access until this installation is completed or aborted.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-install-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Prepare installation</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-install-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-install-result" hidden>
+        <div><dt>New catalog pin to retain independently</dt><dd id="copy-install-catalog"></dd></div>
+        <div><dt>Witness</dt><dd>Advance required</dd></div>
+        <div><dt>Context authentication</dt><dd>Absent</dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-publication-panel" aria-labelledby="copy-publication-title" hidden>
       <h2 id="copy-publication-title">Prepare a copy publication plan</h2>
       <form id="copy-publication-form">
