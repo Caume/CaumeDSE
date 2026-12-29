@@ -458,6 +458,26 @@
         <div><dt>Plan digest</dt><dd id="copy-export-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-install-check-panel" aria-labelledby="copy-install-check-title" hidden>
+      <h2 id="copy-install-check-title">Check copy installation status</h2>
+      <form id="copy-install-check-form">
+        <fieldset id="copy-install-check-fields">
+          <label for="copy-install-check">Installation</label>
+          <select id="copy-install-check" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-install-check-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Check status</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-install-check-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-install-check-result" hidden>
+        <div><dt>Installation</dt><dd id="copy-install-check-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-install-check-witness"></dd></div>
+        <div><dt>Current catalog pin</dt><dd id="copy-install-check-catalog"></dd></div>
+        <div><dt>Context authentication</dt><dd>Absent</dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-publication-check-panel" aria-labelledby="copy-publication-check-title" hidden>
       <h2 id="copy-publication-check-title">Check copy publication status</h2>
       <form id="copy-publication-check-form">
