@@ -227,6 +227,28 @@ If the response is lost, use the same alias and approval file to retry.
 The CLI confirms the exact retained successor. If the approval file or
 catalog entry changes, load it again and review the new fingerprint.
 
+## Initialize copy installation tracking
+
+Follow the [installation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-publication-147-phase-25)
+before preparing an allocation. Complete the shuffle and pair upgrades and
+advance the witness after each. Configure the schema 1 entry as for copy
+plan preparation below, using `copyInstallInitializations` with no
+`planDigestFile`. Use the current v3 catalog pin in the approval and the
+independently retained current witness token. Restart the server.
+
+Stop readers and writers. Choose **Review initialization** and compare the
+approved catalog pin, scope, approval digest, witness file and unused plan
+path with your records. Confirm the upgrade and offline scope, then choose
+**Initialize tracking**. The worker runs `context-copy-plan --init-install`
+once and verifies the successor revision. Retain the new v4 catalog pin
+independently. If the response is lost, inspect the manager pins and
+reconcile the witness before proceeding.
+
+Use the separate schema 2 `context-witness --advance PREVIOUS_TOKEN`
+procedure and retain the new token. Reapprove the new catalog in the
+allocation manifest and update the retained approval digest before preparing
+a plan.
+
 ## Prepare a copy plan
 
 Follow the [copy-plan handoff](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-plan-handoff-147-phase-18)

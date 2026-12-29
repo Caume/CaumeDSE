@@ -1238,6 +1238,62 @@ class CopyOwnerTests(manager_tests.CopyProvisionTests):
                      approvalDigestFile='approval.digest', planDigestFile='plan.digest', witnessTokenFile='w0.token')
         return entry, pins
 
+    def prepare_install_catalog(self):
+        for action in ('shuffle-init', 'shuffle-pair-init'):
+            self.assertEqual(self.command(action, self.current(), self.map_current()).returncode, 0)
+            result = self.command('witness-advance', self.current(), self.map_current(), self.retained,
+                                  directory=self.witness)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.retained = result.stdout.decode().strip()
+        self.approval['catalog'] = self.map_current()
+        self.write_copy_approval()
+
+    def test_web_admin_install_initialization(self):
+        self.prepare_install_catalog()
+        entry, pins = self.copy_web_entry()
+        del entry['planDigestFile']
+        catalog = {'copyInstallInitializations': {'allocation': entry}}
+        target = '/api/copy-plan/init-install-target'
+        initialize = '/api/copy-plan/init-install'
+        selection = dict(copyPlan='allocation')
+        before = self.map_current()
+        witness = self.witness / 'witness.sqlite'
+        snapshot = witness.read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyInstallInitializations'], ['allocation'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['approvalDigest'], pins['approval.digest'])
+            self.assertEqual(review['catalog'], before)
+            self.assertEqual(review['planFile'], 'custody/allocation.plan')
+            approval = dict(selection, confirmedOffline=True, confirmedInitialization=True,
+                            approvalId=review['approvalId'])
+            post(initialize, approval, 403, Origin='http://other-host.example')
+            post(initialize, approval | {'confirmedInitialization': False}, 400)
+            post(initialize, approval | {'confirmedOffline': False}, 400)
+            post(initialize, approval | {'catalog': before}, 400)
+            token = self.root / 'w0.token'
+            token.write_text('0' * 80)
+            post(initialize, approval, 409)
+            stale = post(target, selection)
+            post(initialize, approval | {'approvalId': stale['approvalId']}, 422)
+            token.write_text(self.retained)
+            self.plan.symlink_to('missing')
+            post(initialize, approval, 409)
+            self.plan.unlink()
+            self.assertEqual(self.map_current(), before)
+            result = post(initialize, approval)
+            self.assertEqual(result, dict(state='install-initialized', catalog=self.map_current(),
+                                          witnessState='advance-required'))
+            self.assertNotEqual(self.map_current(), before)
+            post(initialize, approval, 422)
+            self.assertEqual(self.map_current(), result['catalog'])
+            self.assertEqual(witness.read_bytes(), snapshot)
+            self.assertFalse(self.plan.exists())
+            self.assertEqual(self.copy_owner('--prepare').returncode, 2)
+
     def test_web_admin_copy_preparation(self):
         entry, pins = self.copy_web_entry()
         del entry['planDigestFile']
@@ -3303,14 +3359,7 @@ for _name in vars(CopyPublicationTests):
 
 class CopyInstalledOwnerTests(CopyInstallTests):
     def prepare_copy(self):
-        for action in ('shuffle-init', 'shuffle-pair-init'):
-            self.assertEqual(self.command(action, self.current(), self.map_current()).returncode, 0)
-            result = self.command('witness-advance', self.current(), self.map_current(), self.retained,
-                                  directory=self.witness)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.retained = result.stdout.decode().strip()
-        self.approval['catalog'] = self.map_current()
-        self.write_copy_approval()
+        self.prepare_install_catalog()
         before = self.map_current()
         self.plan.write_bytes(b'uncertain prior allocation')
         self.plan.chmod(0o600)

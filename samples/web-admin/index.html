@@ -163,6 +163,39 @@
         </dl>
       </section>
     </section>
+    <section class="panel" id="copy-init-panel" aria-labelledby="copy-init-title" hidden>
+      <h2 id="copy-init-title">Initialize copy installation tracking</h2>
+      <form id="copy-init-form">
+        <fieldset id="copy-init-fields">
+          <label for="copy-init">Approved copy plan</label>
+          <select id="copy-init" required></select>
+          <button type="button" id="copy-init-review">Review initialization</button>
+          <div id="copy-init-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-init-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-init-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-init-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-init-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-init-witnessTokenFile"></dd></div>
+              <div><dt>Approved catalog pin</dt><dd id="copy-init-review-catalog"></dd></div>
+              <div><dt>Unused allocation plan path</dt><dd id="copy-init-planFile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-init-approved" required>
+              <span>I approve upgrading this catalog from v3 to v4.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-init-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Initialize tracking</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-init-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-init-result" hidden>
+        <div><dt>New catalog pin to retain independently</dt><dd id="copy-init-catalog"></dd></div>
+        <div><dt>Witness</dt><dd>Advance required</dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-prep-panel" aria-labelledby="copy-prep-title" hidden>
       <h2 id="copy-prep-title">Prepare a copy plan</h2>
       <form id="copy-prep-form">
