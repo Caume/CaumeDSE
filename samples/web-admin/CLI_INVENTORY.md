@@ -28,6 +28,7 @@ It verifies the staged add-only destination registration under schema 5.
 It prepares a schema 6 copy publication plan and verifies the saved digest.
 It checks the retained schema 6 publication plan against the current witness.
 It initializes copy installation tracking and reports the new catalog pin.
+It prepares a reviewed installation and reports the blocking catalog pin.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
@@ -163,7 +164,7 @@ give command examples. The first table covers schemas 1–6.
 | `context-copy-plan` | `--check-candidate`, `--check-registration`, `--check-export`, `--check-destination` | Use approval schema 2, 3, 4, or 5 respectively and an organization key file. | The web app verifies candidate cells, source registration, full export inventory and add-only destinations. No authority changes. |
 | `context-copy-plan` | `--prepare-publication`, `--publication-status` | Schema 6 and organization key. Status additionally takes publication digest. | The web app prepares the signed intent and verifies its digest. The web status check verifies the retained intent and reports all three digests. |
 | `context-copy-plan` | `--init-install` | Schema 1, catalog v3, before preparing installation plans. | The web app initializes install tracking and reports the new catalog pin. Retain it and advance the witness separately. |
-| `context-copy-plan` | `--prepare-install` | Schema 6, organization key, and publication digest. | Persist a prepared installation and report the new catalog anchor. Advance witness separately. |
+| `context-copy-plan` | `--prepare-install` | Schema 6, organization key, and publication digest. | The web app checks publication status before review, then persists a prepared installation and reports the new catalog anchor. Advance witness separately. |
 | `context-copy-plan` | `--install-status`, `--complete-install`, `--abort-install`, `--advance-install-witness` | Schema 6, publication digest, current registry and catalog pins. | Report the exact pending state, install, abort, or acknowledge the approved catalog step. Use installed evidence and the current retained pins for recovery. |
 
 Schema 7 extends the copy plan with the following evidence shared across actions.

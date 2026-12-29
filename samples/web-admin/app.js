@@ -94,6 +94,7 @@ function busy(value) {
   get("witness-fields").disabled = value;
   get("copy-init-fields").disabled = value;
   get("copy-prep-fields").disabled = value;
+  get("copy-install-fields").disabled = value;
   get("copy-publication-fields").disabled = value;
   get("copy-commit-fields").disabled = value;
   get("copy-advance-fields").disabled = value;
@@ -184,6 +185,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const witnesses = catalog.witnessCheckpoints ?? [];
     const copyInitializations = catalog.copyInstallInitializations ?? [];
     const copyPreparations = catalog.copyPlanPreparations ?? [];
+    const copyInstallations = catalog.copyInstallPreparations ?? [];
     const copyPublications = catalog.copyPublicationPreparations ?? [];
     const copyCommits = catalog.copyPlanCommits ?? [];
     const copyAdvances = catalog.copyPlanAdvances ?? [];
@@ -216,11 +218,13 @@ unlockForm.addEventListener("submit", async (event) => {
     get("storage-panel").hidden = exports.length === 0;
     populate("copy-init", copyInitializations, "Select a copy plan");
     populate("copy-prep", copyPreparations, "Select a copy plan");
+    populate("copy-install", copyInstallations, "Select a copy plan");
     populate("copy-publication", copyPublications, "Select a copy plan");
     populate("copy-commit", copyCommits, "Select a copy plan");
     populate("copy-advance", copyAdvances, "Select a copy plan");
     get("copy-init-panel").hidden = copyInitializations.length === 0;
     get("copy-prep-panel").hidden = copyPreparations.length === 0;
+    get("copy-install-panel").hidden = copyInstallations.length === 0;
     get("copy-publication-panel").hidden = copyPublications.length === 0;
     get("copy-commit-panel").hidden = copyCommits.length === 0;
     get("copy-advance-panel").hidden = copyAdvances.length === 0;
@@ -262,6 +266,7 @@ unlockForm.addEventListener("submit", async (event) => {
         witnesses.length ? "witness-checkpoint" :
         copyInitializations.length ? "copy-init" :
         copyPreparations.length ? "copy-prep" :
+        copyInstallations.length ? "copy-install" :
         copyPublications.length ? "copy-publication" :
         copyCommits.length ? "copy-commit" :
         copyAdvances.length ? "copy-advance" :
@@ -312,11 +317,13 @@ lock.addEventListener("click", () => {
   for (const reset of copyReviews) reset();
   get("copy-init").replaceChildren();
   get("copy-prep").replaceChildren();
+  get("copy-install").replaceChildren();
   get("copy-publication").replaceChildren();
   get("copy-commit").replaceChildren();
   get("copy-advance").replaceChildren();
   get("copy-init-panel").hidden = true;
   get("copy-prep-panel").hidden = true;
+  get("copy-install-panel").hidden = true;
   get("copy-publication-panel").hidden = true;
   get("copy-commit-panel").hidden = true;
   get("copy-advance-panel").hidden = true;
@@ -867,9 +874,14 @@ function bindCopyReview(prefix, action, route, confirmation) {
       for (const name of ["deployment", "organization", "approvalFile", "approvalDigest", "witnessTokenFile", "planFile"]) {
         field(name).textContent = target[name];
       }
-      if (action === "prepare-publication") {
+      if (action === "prepare-publication" || action === "prepare-install") {
         for (const name of ["planDigest", "resourcesDigest", "destinationResourcesDigest", "destinationMap", "publicationFile"]) {
           field(name).textContent = target[name];
+        }
+        if (action === "prepare-install") {
+          for (const name of ["publicationPlanDigest", "requestDigest", "catalog"]) {
+            field(`review-${name}`).textContent = target[name];
+          }
         }
       } else if (action === "init-install") {
         field("review-catalog").textContent = target.catalog;
@@ -896,6 +908,7 @@ function bindCopyReview(prefix, action, route, confirmation) {
 }
 
 const copyReviews = [
+  bindCopyReview("copy-install", "prepare-install", "install-preparation-target", "confirmedInstallPreparation"),
   bindCopyReview("copy-publication", "prepare-publication", "publication-target", "confirmedPublication"),
   bindCopyReview("copy-init", "init-install", "init-install-target", "confirmedInitialization"),
   bindCopyReview("copy-prep", "prepare", "preparation-target", "confirmedPreparation"),
@@ -963,17 +976,18 @@ async function runCopyPlan(prefix, action, request) {
   busy(true);
   const status = `${prefix}-status`;
   const progress = { "init-install": "Initializing installation tracking…",
+    "prepare-install": "Preparing the installation…",
     "prepare-publication": "Preparing the publication plan…",
     prepare: "Preparing the signed plan…", commit: "Committing the allocation…",
     advance: "Advancing the witness…", status: "Checking the retained plan…" };
   report(progress[action], false, status);
   try {
     const result = await api(`/api/copy-plan/${action}`, request);
-    if (action === "init-install") {
-      get("copy-init-catalog").textContent = result.catalog;
-      get("copy-init-result").hidden = false;
-      report("Installation tracking initialized. Retain the new catalog pin and advance the witness separately.",
-             false, status);
+    if (action === "init-install" || action === "prepare-install") {
+      get(`${prefix}-catalog`).textContent = result.catalog;
+      get(`${prefix}-result`).hidden = false;
+      const message = action === "init-install" ? "Installation tracking initialized." : "Installation prepared.";
+      report(`${message} Retain the new catalog pin and advance the witness separately.`, false, status);
       return;
     }
     if (action === "prepare-publication") {

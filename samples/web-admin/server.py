@@ -44,6 +44,8 @@ CHECKPOINT_ROUTES = re.compile(r"/api/(columnfile|storage)/checkpoints/([0-9a-f]
 CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"}
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COPY_ROUTES = {
+    "/api/copy-plan/install-preparation-target": "prepare-install-review",
+    "/api/copy-plan/prepare-install": "prepare-install",
     "/api/copy-plan/publication-status": "publication-status",
     "/api/copy-plan/publication-target": "publication-review",
     "/api/copy-plan/prepare-publication": "publication",
@@ -64,6 +66,10 @@ COPY_ROUTES = {
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
 COPY_READ_ONLY = ("status", "publication-status", *COPY_CHECK_SCHEMAS)
+COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations")
+COPY_INSTALL_RECEIPT = re.compile(
+    rb"state=install-prepared\ncontext-authentication=absent\ncatalog=([0-9a-f]{80})\nwitness-state=advance-required\n"
+)
 COPY_INIT_RECEIPT = re.compile(
     rb"state=install-initialized\ncatalog=([0-9a-f]{80})\nwitness-state=advance-required\n"
 )
@@ -297,7 +303,7 @@ class Workspace:
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
                                           "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
                                           "copyCandidates", "copyRegistrations", "copyExports", "copyDestinations",
-                                          "copyPublicationPreparations", "copyPublications"}):
+                                          *COPY_SCHEMA_SIX}):
             raise ValueError("invalid catalog sections")
         for section, entries in self.catalog.items():
             if not isinstance(entries, dict) or len(entries) > 100 or (section == "keys" and not entries):
@@ -307,9 +313,9 @@ class Workspace:
                     raise ValueError("invalid catalog alias")
                 if section in ("copyPlanPreparations", "copyInstallInitializations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS - {"planDigestFile"})
-                elif section in ("copyPublicationPreparations", "copyPublications"):
+                elif section in COPY_SCHEMA_SIX:
                     fields = COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey", "publicationFile"}
-                    if section == "copyPublications":
+                    if section != "copyPublicationPreparations":
                         fields.add("publicationDigestFile")
                     self.validate_column_step(filename, fields)
                 elif section in ("copyCandidates", "copyRegistrations", "copyExports", "copyDestinations"):
@@ -347,8 +353,7 @@ class Workspace:
         completions = [*self.catalog.get("columnReleaseCompletions", {}).values(),
                        *self.catalog.get("columnAdmissionCompletions", {}).values()]
         plans = [*self.catalog.get("copyPlans", {}).values(),
-                 *self.catalog.get("copyPublications", {}).values(),
-                 *self.catalog.get("copyPublicationPreparations", {}).values(),
+                 *(entry for section in COPY_SCHEMA_SIX for entry in self.catalog.get(section, {}).values()),
                  *self.catalog.get("copyDestinations", {}).values(),
                  *self.catalog.get("copyExports", {}).values(),
                  *self.catalog.get("copyRegistrations", {}).values(),
@@ -423,7 +428,8 @@ class Workspace:
 
     def copy_arguments(self, request, action):
         fields = {"copyPlan"}
-        confirmation = {"init-install": "confirmedInitialization",
+        confirmation = {"prepare-install": "confirmedInstallPreparation",
+                        "init-install": "confirmedInitialization",
                         "prepare": "confirmedPreparation", "commit": "confirmedCommit",
                         "publication": "confirmedPublication", "advance": "confirmedAdvance"}.get(action)
         if action in COPY_READ_ONLY or confirmation:
@@ -442,10 +448,11 @@ class Workspace:
                     "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
                     "advance": "copyPlanAdvances", "advance-review": "copyPlanAdvances",
+                    "prepare-install": "copyInstallPreparations", "prepare-install-review": "copyInstallPreparations",
                     "publication-status": "copyPublications",
                     "publication": "copyPublicationPreparations", "publication-review": "copyPublicationPreparations"}
         section = sections[action]
-        publishing = section in ("copyPublicationPreparations", "copyPublications")
+        publishing = section in COPY_SCHEMA_SIX
         entry = self.catalog.get(section, {}).get(request["copyPlan"])
         if entry is None:
             raise ValueError("Select a configured copy plan.")
@@ -494,7 +501,9 @@ class Workspace:
                     raise ValueError("The approved file must be a direct child of its configured directory.")
                 validate_catalog_name(Path(value).name)
             key = private_file(self.root / entry["organizationKey"], 257)
-            if action == "publication-status":
+            if section == "copyInstallPreparations":
+                args[-1] = "--prepare-install"
+            elif action == "publication-status":
                 args[-1] = "--publication-status"
             else:
                 args[-1] = "--prepare-publication" if publishing else f"--check-{action}"
@@ -510,7 +519,7 @@ class Workspace:
             output = plan.parent / entry["publicationFile"]
             if manifest.get("publicationPlan") != str(output) or not isinstance(manifest.get("destinationMap"), str):
                 raise ValueError("The approval must name the configured publication plan and destination map.")
-            if action == "publication-status":
+            if section != "copyPublicationPreparations":
                 pin = private_hex_pin(self.root / entry["publicationDigestFile"], 64)
                 if fingerprint(private_file(output, 512)) != pin:
                     raise ValueError("The publication plan does not match its retained digest.")
@@ -518,13 +527,16 @@ class Workspace:
             details.update(publicationFile=str(output.relative_to(self.root)), destinationMap=manifest["destinationMap"],
                            planDigest=digest, resourcesDigest=manifest.get("resourcesDigest"),
                            destinationResourcesDigest=manifest.get("destinationResourcesDigest"))
-            return args, output, details
-        if section == "copyInstallInitializations":
+            if section != "copyInstallPreparations":
+                return args, output, details
+            details["publicationPlanDigest"] = pin
+        if section in ("copyInstallInitializations", "copyInstallPreparations"):
             catalog = manifest.get("catalog")
             if not isinstance(catalog, str) or not re.fullmatch(r"[0-9a-f]{80}", catalog):
                 raise ValueError("The approval must contain a catalog pin.")
             details["catalog"] = catalog
-            args.append("--init-install")
+            if section == "copyInstallInitializations":
+                args.append("--init-install")
         if section == "copyPlanPreparations":
             args.append("--prepare")
         if section == "copyPlanAdvances":
@@ -1040,10 +1052,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["copyInstallInitializations"] = sorted(catalog["copyInstallInitializations"])
                 if "copyPlanPreparations" in catalog:
                     releases["copyPlanPreparations"] = sorted(catalog["copyPlanPreparations"])
-                if "copyPublications" in catalog:
-                    releases["copyPublications"] = sorted(catalog["copyPublications"])
-                if "copyPublicationPreparations" in catalog:
-                    releases["copyPublicationPreparations"] = sorted(catalog["copyPublicationPreparations"])
+                for section in COPY_SCHEMA_SIX:
+                    if section in catalog:
+                        releases[section] = sorted(catalog[section])
                 if "copyDestinations" in catalog:
                     releases["copyDestinations"] = sorted(catalog["copyDestinations"])
                 if "copyExports" in catalog:
@@ -1301,6 +1312,13 @@ class AdminHandler(BaseHTTPRequestHandler):
             if operation in ("prepare", "publication", "init-install") and os.path.lexists(plan):
                 self.reply(409, error="The plan already exists. Preserve it and inspect it on the host.")
                 return
+            if action == "prepare-install-review":
+                check = argv.copy()
+                check[check.index("--prepare-install")] = "--publication-status"
+                current = self.copy_receipt(workspace, check, "publication-status")
+                if current is None:
+                    return
+                details["requestDigest"] = current["requestDigest"]
             if action != operation:
                 self.reply(200, **details)
                 return
@@ -1312,7 +1330,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         result = self.copy_receipt(workspace, argv, action)
         if result is None:
             return
-        if action == "init-install" and int(result["catalog"][:16], 16) != int(details["catalog"][:16], 16) + 1:
+        if (action in ("init-install", "prepare-install")
+                and int(result["catalog"][:16], 16) != int(details["catalog"][:16], 16) + 1):
             self.reply(502, error="Unexpected catalog revision. Inspect the authority before proceeding.")
             return
         if action in ("commit", "advance") and any(result[key] != details[key] for key in ("registry", "catalog")):
@@ -1345,6 +1364,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
+        if action == "prepare-install":
+            receipt = COPY_INSTALL_RECEIPT.fullmatch(stdout)
+            if not receipt:
+                self.reply(502, error="Unexpected installation receipt. Check installation status on the host.")
+                return None
+            return dict(state="install-prepared", catalog=receipt[1].decode("ascii"),
+                        witnessState="advance-required", contextAuthentication="absent")
         if action == "init-install":
             receipt = COPY_INIT_RECEIPT.fullmatch(stdout)
             if not receipt:
