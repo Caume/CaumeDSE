@@ -45,6 +45,7 @@ CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COPY_ROUTES = {
     "/api/copy-plan/install-preparation-target": "prepare-install-review",
+    "/api/copy-plan/install-status": "install-status",
     "/api/copy-plan/prepare-install": "prepare-install",
     "/api/copy-plan/publication-status": "publication-status",
     "/api/copy-plan/publication-target": "publication-review",
@@ -65,8 +66,12 @@ COPY_ROUTES = {
 }
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
-COPY_READ_ONLY = ("status", "publication-status", *COPY_CHECK_SCHEMAS)
-COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations")
+COPY_READ_ONLY = ("status", "install-status", "publication-status", *COPY_CHECK_SCHEMAS)
+COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations", "copyInstallStatuses")
+COPY_INSTALL_STATUS = re.compile(
+    rb"state=(install-prepared|install-completed|install-aborted)\ncontext-authentication=absent\n"
+    rb"catalog=([0-9a-f]{80})\nwitness-state=(current|advance-required|already-advanced)\n"
+)
 COPY_INSTALL_RECEIPT = re.compile(
     rb"state=install-prepared\ncontext-authentication=absent\ncatalog=([0-9a-f]{80})\nwitness-state=advance-required\n"
 )
@@ -314,7 +319,11 @@ class Workspace:
                 if section in ("copyPlanPreparations", "copyInstallInitializations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS - {"planDigestFile"})
                 elif section in COPY_SCHEMA_SIX:
-                    fields = COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey", "publicationFile"}
+                    fields = COPY_PLAN_FIELDS | {"candidateDirectory", "publicationFile"}
+                    if section == "copyInstallStatuses":
+                        fields.update({"currentRegistryFile", "currentCatalogFile"})
+                    else:
+                        fields.add("organizationKey")
                     if section != "copyPublicationPreparations":
                         fields.add("publicationDigestFile")
                     self.validate_column_step(filename, fields)
@@ -449,6 +458,7 @@ class Workspace:
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
                     "advance": "copyPlanAdvances", "advance-review": "copyPlanAdvances",
                     "prepare-install": "copyInstallPreparations", "prepare-install-review": "copyInstallPreparations",
+                    "install-status": "copyInstallStatuses",
                     "publication-status": "copyPublications",
                     "publication": "copyPublicationPreparations", "publication-review": "copyPublicationPreparations"}
         section = sections[action]
@@ -500,14 +510,20 @@ class Workspace:
                 if not isinstance(value, str) or Path(value).parent != parent or value != str(Path(value)):
                     raise ValueError("The approved file must be a direct child of its configured directory.")
                 validate_catalog_name(Path(value).name)
-            key = private_file(self.root / entry["organizationKey"], 257)
-            if section == "copyInstallPreparations":
-                args[-1] = "--prepare-install"
-            elif action == "publication-status":
-                args[-1] = "--publication-status"
+            if action == "install-status":
+                args[-1] = "--install-status"
+                registry = private_hex_pin(self.root / entry["currentRegistryFile"], 146)
+                catalog = private_hex_pin(self.root / entry["currentCatalogFile"], 80)
+                args.extend(("--current-registry", registry, "--current-catalog", catalog))
             else:
-                args[-1] = "--prepare-publication" if publishing else f"--check-{action}"
-            args.extend(("--org-key-file", str(key)))
+                key = private_file(self.root / entry["organizationKey"], 257)
+                if section == "copyInstallPreparations":
+                    args[-1] = "--prepare-install"
+                elif action == "publication-status":
+                    args[-1] = "--publication-status"
+                else:
+                    args[-1] = "--prepare-publication" if publishing else f"--check-{action}"
+                args.extend(("--org-key-file", str(key)))
         details = dict(approvalFile=approval.name, approvalDigest=approval_digest,
                        witnessTokenFile=entry["witnessTokenFile"], planFile=str(plan.relative_to(self.root)),
                        deployment=entry["deployment"], organization=entry["organization"])
@@ -1364,6 +1380,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
+        if action == "install-status":
+            receipt = COPY_INSTALL_STATUS.fullmatch(stdout)
+            if not receipt or receipt[2].decode("ascii") != argv[argv.index("--current-catalog") + 1]:
+                self.reply(502, error="Unexpected installation status. Inspect the authority on the host.")
+                return None
+            return dict(state=receipt[1].decode("ascii"), catalog=receipt[2].decode("ascii"),
+                        witnessState=receipt[3].decode("ascii"), contextAuthentication="absent")
         if action == "prepare-install":
             receipt = COPY_INSTALL_RECEIPT.fullmatch(stdout)
             if not receipt:

@@ -3419,6 +3419,55 @@ class CopyInstalledOwnerTests(CopyInstallTests):
         self.retained = data['witness-token']
         return data
 
+    def test_web_admin_install_status(self):
+        self.install_prepared()
+        entry, _ = self.copy_web_entry()
+        entry.update(candidateDirectory=self.candidate_directory.name, publicationFile=self.publication_plan.name,
+                     publicationDigestFile='publication.digest', currentRegistryFile='current.registry',
+                     currentCatalogFile='current.catalog')
+        for name, value in [('publication.digest', self.publication_digest), ('current.registry', self.current()),
+                            ('current.catalog', self.map_current())]:
+            path = self.root / name
+            path.write_text(value)
+            path.chmod(0o600)
+        catalog = {'copyInstallStatuses': {'installation': entry}}
+        route = '/api/copy-plan/install-status'
+        selection = dict(copyPlan='installation', confirmedOffline=True)
+        token = self.root / 'w0.token'
+        pin = self.root / 'current.catalog'
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyInstallStatuses'], ['installation'])
+            post(route, selection, 401, Authorization='Bearer invalid')
+            post(route, selection, 403, Origin='http://other-host.example')
+            post(route, selection | {'confirmedOffline': False}, 400)
+            post(route, selection | {'currentCatalog': self.map_current()}, 400)
+            post(route, selection | {'copyPlan': '../other'}, 400)
+            pin.write_text(self.initial_catalog)
+            post(route, selection, 422)
+            pin.write_text(self.map_current())
+            pin.chmod(0o644)
+            post(route, selection, 400)
+            pin.chmod(0o600)
+            for state, witness in [('install-prepared', 'advance-required'), ('install-prepared', 'current'),
+                                   ('install-completed', 'advance-required'), ('install-completed', 'current')]:
+                if witness == 'current':
+                    self.owner_advance()
+                    token.write_text(self.retained)
+                elif state == 'install-completed':
+                    self.owner_accepted('--complete-install')
+                    pin.write_text(self.map_current())
+                paths = [self.authority / 'registry.sqlite', self.witness / 'witness.sqlite',
+                         self.plan, self.publication_plan, self.source_file, self.resources]
+                before = [path.read_bytes() for path in paths]
+                cli = self.owner_accepted()
+                self.assertEqual(cli['state'], state)
+                self.assertEqual(cli['witness-state'], witness)
+                self.assertEqual(post(route, selection), dict(state=state, witnessState=witness,
+                                 catalog=cli['catalog'], contextAuthentication=cli['context-authentication']))
+                self.assertEqual([path.read_bytes() for path in paths], before)
+
     def test_web_admin_prepare_install(self):
         entry, _ = self.copy_web_entry()
         pin = self.root / 'publication.digest'

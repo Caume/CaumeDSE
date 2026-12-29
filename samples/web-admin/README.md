@@ -456,6 +456,26 @@ procedure with the separately approved current registry and catalog pins
 if the response is lost. Advance the witness explicitly before completing
 or aborting. Keep the original evidence for recovery.
 
+## Check copy installation status
+
+Use the [installation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-publication-147-phase-25)
+to independently review the current registry and catalog pins. Copy the
+`copyInstallPreparations` entry into `copyInstallStatuses`, remove
+`organizationKey` and add `"currentRegistryFile": "current.registry"`
+and `"currentCatalogFile": "current.catalog"`. Store the approved pins
+in separate private files as 146 and 80 lowercase hex characters,
+respectively. Keep the original schema 6 approval, both plans and their
+retained digests. Update the current pins and witness token file after
+approved transitions. Restart the server after changing the configuration.
+
+Stop readers and writers, select the installation, confirm offline access
+and choose **Check status**. The worker runs `context-copy-plan --install-status`
+and checks the returned catalog against the approved current pin. The
+view reports the authenticated journal state and witness reconciliation.
+It checks the journal even after the staged files have moved. A prepared
+state confirms the journal entry only. Use the runbook for any witness
+advance, completion or abort.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
