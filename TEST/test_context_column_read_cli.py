@@ -465,6 +465,51 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
     def test_installed_read_metadata_cbc(self):
         self.read_cell()
 
+    def web_copy_preview(self, approval, manifest, witness_token):
+        manifest.write_text(json.dumps(approval))
+        pin = self.private('preview.digest', hashlib.sha256(manifest.read_bytes()).hexdigest().encode())
+        witness = self.private('preview.token', witness_token.encode())
+        plan = Path(approval['plan'])
+        entry = dict(deployment=approval['deployment'], organization=approval['organization'],
+                     registryDirectory=self.authority.name, registryKey=self.registry_key.name,
+                     witnessDirectory=self.witness.name, witnessKey=self.witness_key.name,
+                     exportDirectory=self.published.name, custodyDirectory=plan.parent.name, planFile=plan.name,
+                     approvalFile=manifest.name, approvalDigestFile=pin.name, witnessTokenFile=witness.name,
+                     passwordFile=self.password_file.name)
+        target = '/api/copy-plan/preview-v2-target'
+        route = '/api/copy-plan/preview-v2'
+        selection = dict(copyPlan='preview')
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Previews': {'preview': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Previews'], ['preview'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['sourceDigest'], approval['sourceDigest'])
+            self.assertEqual(review['sourceMap'], approval['map'])
+            self.assertEqual(review['catalog'], approval['catalog'])
+            self.assertEqual(review['registry'], approval['registry'])
+            self.assertNotIn(PASSWORD.decode(), json.dumps(review))
+            confirm = dict(selection, confirmedOffline=True, confirmedPreview=True, approvalId=review['approvalId'])
+            post(route, confirm, 403, Origin='http://other-host.example')
+            post(route, confirm | {'confirmedOffline': False}, 400)
+            post(route, confirm | {'confirmedPreview': False}, 400)
+            post(route, confirm | {'passwordFile': 'other'}, 400)
+            witness.write_text(self.final_token)
+            post(route, confirm, 409)
+            witness.write_text(witness_token)
+            self.password_file.chmod(0o644)
+            post(route, confirm, 400)
+            self.password_file.chmod(0o600)
+            plan.symlink_to('missing')
+            post(route, confirm, 409)
+            plan.unlink()
+            self.assertFalse(plan.exists())
+            result = post(route, confirm)
+            post(route, confirm, 409)
+            return result
+
     def test_floor_two_copy_preview_and_witnessed_allocation(self):
         self.assertEqual(set(self.companion_profiles.values()), {'aes-256-gcm', 'aes-256-cbc'})
         self.assertEqual(self.companion_profiles['source.sqlite'], self.profile)
@@ -567,11 +612,15 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual((denied.returncode, denied.stdout), (code, b''), denied.stderr)
             self.assertFalse(plan.exists())
 
-        outcome = preview(witness_token)
+        web_result = self.web_copy_preview(approval, manifest, witness_token)
+        outcome = preview(witness_token, action='--status-v2', digest=web_result['planDigest'])
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         encoded = plan.read_bytes()
         digest = hashlib.sha256(encoded).hexdigest()
-        self.assertEqual(outcome.stdout, f'state=previewed-v2\npreview-digest={digest}\n'.encode())
+        self.assertEqual(web_result['planDigest'], digest)
+        self.assertEqual(web_result['state'], 'previewed-v2')
+        self.assertEqual(web_result['witnessState'], 'current')
+        self.assertEqual(web_result['catalog'], catalog)
         self.assertEqual(outcome.stderr, b'')
         self.assertEqual(plan.stat().st_mode & 0o777, 0o600)
         self.assertEqual(encoded[-32:], hmac.digest(b'k' * 32, encoded[:-32], 'sha256'))
@@ -579,6 +628,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         prefix = b'CDSE-HKX-COPY-PREVIEW-v2\0' + bytes.fromhex(registry + catalog + witness_token + image_digest)
         self.assertEqual(wire.read(len(prefix)), prefix)
         planned, tag = wire.read(73), wire.read(32)
+        self.assertEqual(web_result["registry"], planned.hex())
 
         def read_text():
             return wire.read(wire.read(1)[0]).decode('ascii')

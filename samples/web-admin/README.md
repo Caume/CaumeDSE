@@ -530,6 +530,24 @@ If interrupted, check the journal with independently approved current
 pins. Follow the [installation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-publication-147-phase-25)
 for recovery. Once files have moved, continue forward with completion.
 
+## Preview a V2 copy allocation
+
+Follow the [floor-2 preview runbook](../../HERRADURAKEX_AT_REST_PLAN.md#floor-2-v2-columnfile-copy-preview-147-phase-51).
+Use the copy plan preparation fields under `copyV2Previews` with a private
+schema 7 approval and its independently retained digest. Add
+`"passwordFile": "source.password"` for the host-side source password.
+Use the current witness token and an unused plan name in the separate
+custody directory. Restart the server.
+
+Stop readers and writers. Choose **Review copy plan** and check the scope,
+source map, image digest, current pins, witness file and output path.
+Confirm the preview and offline scope, then choose **Save preview**.
+The worker runs `--preview-v2`, verifies the saved digest and checks
+`--status-v2` for the proposed registry pin and current catalog and witness.
+Retain the digest and review the proposed allocation independently. The
+preview leaves authority and witness state unchanged. If the response is
+lost, preserve the file and follow the runbook before retaining its digest.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
