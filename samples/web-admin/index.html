@@ -196,6 +196,47 @@
         <div><dt>Witness</dt><dd>Advance required</dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-v2-preview-panel" aria-labelledby="copy-v2-preview-title" hidden>
+      <h2 id="copy-v2-preview-title">Preview a V2 copy allocation</h2>
+      <form id="copy-v2-preview-form">
+        <fieldset id="copy-v2-preview-fields">
+          <label for="copy-v2-preview">Approved copy plan</label>
+          <select id="copy-v2-preview" required></select>
+          <button type="button" id="copy-v2-preview-review">Review copy plan</button>
+          <div id="copy-v2-preview-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-v2-preview-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-v2-preview-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-v2-preview-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-v2-preview-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-v2-preview-witnessTokenFile"></dd></div>
+              <div><dt>Source map</dt><dd id="copy-v2-preview-review-sourceMap"></dd></div>
+              <div><dt>Source image</dt><dd id="copy-v2-preview-review-source"></dd></div>
+              <div><dt>Source digest</dt><dd id="copy-v2-preview-review-sourceDigest"></dd></div>
+              <div><dt>Password file</dt><dd id="copy-v2-preview-review-passwordFile"></dd></div>
+              <div><dt>Current registry pin</dt><dd id="copy-v2-preview-review-registry"></dd></div>
+              <div><dt>Current catalog pin</dt><dd id="copy-v2-preview-review-catalog"></dd></div>
+              <div><dt>Plan destination</dt><dd id="copy-v2-preview-planFile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-v2-preview-approved" required>
+              <span>I approve saving this signed allocation preview.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-v2-preview-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Save preview</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-v2-preview-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-v2-preview-result" hidden>
+        <div><dt>Allocation</dt><dd id="copy-v2-preview-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-v2-preview-witness"></dd></div>
+        <div><dt>Preview digest to retain independently</dt><dd id="copy-v2-preview-digest"></dd></div>
+        <div><dt>Proposed registry pin</dt><dd id="copy-v2-preview-registry"></dd></div>
+        <div><dt>Current catalog pin</dt><dd id="copy-v2-preview-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-prep-panel" aria-labelledby="copy-prep-title" hidden>
       <h2 id="copy-prep-title">Prepare a copy plan</h2>
       <form id="copy-prep-form">

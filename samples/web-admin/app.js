@@ -93,6 +93,7 @@ function busy(value) {
   get("storage-fields").disabled = value;
   get("witness-fields").disabled = value;
   get("copy-init-fields").disabled = value;
+  get("copy-v2-preview-fields").disabled = value;
   get("copy-prep-fields").disabled = value;
   get("copy-install-fields").disabled = value;
   get("copy-publication-fields").disabled = value;
@@ -188,6 +189,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
     const copyInitializations = catalog.copyInstallInitializations ?? [];
+    const copyV2Previews = catalog.copyV2Previews ?? [];
     const copyPreparations = catalog.copyPlanPreparations ?? [];
     const copyInstallations = catalog.copyInstallPreparations ?? [];
     const copyPublications = catalog.copyPublicationPreparations ?? [];
@@ -225,6 +227,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("storageTargetProfile", catalog.profiles, "Select the intended profile");
     get("storage-panel").hidden = exports.length === 0;
     populate("copy-init", copyInitializations, "Select a copy plan");
+    populate("copy-v2-preview", copyV2Previews, "Select a copy plan");
     populate("copy-prep", copyPreparations, "Select a copy plan");
     populate("copy-install", copyInstallations, "Select a copy plan");
     populate("copy-publication", copyPublications, "Select a copy plan");
@@ -234,6 +237,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("copy-install-advance", copyInstallAdvances, "Select a copy plan");
     populate("copy-advance", copyAdvances, "Select a copy plan");
     get("copy-init-panel").hidden = copyInitializations.length === 0;
+    get("copy-v2-preview-panel").hidden = copyV2Previews.length === 0;
     get("copy-prep-panel").hidden = copyPreparations.length === 0;
     get("copy-install-panel").hidden = copyInstallations.length === 0;
     get("copy-publication-panel").hidden = copyPublications.length === 0;
@@ -281,6 +285,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
         witnesses.length ? "witness-checkpoint" :
         copyInitializations.length ? "copy-init" :
+        copyV2Previews.length ? "copy-v2-preview" :
         copyPreparations.length ? "copy-prep" :
         copyInstallations.length ? "copy-install" :
         copyPublications.length ? "copy-publication" :
@@ -336,6 +341,7 @@ lock.addEventListener("click", () => {
   clearWitnessPreview();
   for (const reset of copyReviews) reset();
   get("copy-init").replaceChildren();
+  get("copy-v2-preview").replaceChildren();
   get("copy-prep").replaceChildren();
   get("copy-install").replaceChildren();
   get("copy-publication").replaceChildren();
@@ -345,6 +351,7 @@ lock.addEventListener("click", () => {
   get("copy-install-advance").replaceChildren();
   get("copy-advance").replaceChildren();
   get("copy-init-panel").hidden = true;
+  get("copy-v2-preview-panel").hidden = true;
   get("copy-prep-panel").hidden = true;
   get("copy-install-panel").hidden = true;
   get("copy-publication-panel").hidden = true;
@@ -869,7 +876,7 @@ columnRevokeForm.addEventListener("submit", async (event) => {
 });
 
 function showCopyReceipt(prefix, result) {
-  const states = { prepared: "Prepared", ready: "Ready to commit", committed: "Committed", "witness-advanced": "Committed" };
+  const states = { "previewed-v2": "Preview saved", prepared: "Prepared", ready: "Ready to commit", committed: "Committed", "witness-advanced": "Committed" };
   get(`${prefix}-state`).textContent = states[result.state];
   get(`${prefix}-witness`).textContent = result.witnessState.replaceAll("-", " ");
   get(`${prefix}-digest`).textContent = result.planDigest;
@@ -902,7 +909,11 @@ function bindCopyReview(prefix, action, route, confirmation) {
       for (const name of ["deployment", "organization", "approvalFile", "approvalDigest", "witnessTokenFile", "planFile"]) {
         field(name).textContent = target[name];
       }
-      if (action === "prepare-publication" || action === "prepare-install") {
+      if (action === "preview-v2") {
+        for (const name of ["source", "sourceMap", "sourceDigest", "passwordFile", "registry", "catalog"]) {
+          field(`review-${name}`).textContent = target[name];
+        }
+      } else if (action === "prepare-publication" || action === "prepare-install") {
         for (const name of ["planDigest", "resourcesDigest", "destinationResourcesDigest", "destinationMap", "publicationFile"]) {
           field(name).textContent = target[name];
         }
@@ -943,6 +954,7 @@ const copyReviews = [
   bindCopyReview("copy-install", "prepare-install", "install-preparation-target", "confirmedInstallPreparation"),
   bindCopyReview("copy-publication", "prepare-publication", "publication-target", "confirmedPublication"),
   bindCopyReview("copy-init", "init-install", "init-install-target", "confirmedInitialization"),
+  bindCopyReview("copy-v2-preview", "preview-v2", "preview-v2-target", "confirmedPreview"),
   bindCopyReview("copy-prep", "prepare", "preparation-target", "confirmedPreparation"),
   bindCopyReview("copy-commit", "commit", "commit-target", "confirmedCommit"),
   bindCopyReview("copy-install-abort", "abort-install", "install-abort-target", "confirmedInstallAbort"),
@@ -1025,6 +1037,7 @@ async function runCopyPlan(prefix, action, request) {
     "advance-install-witness": "Advancing the installation witness…",
     "prepare-install": "Preparing the installation…",
     "prepare-publication": "Preparing the publication plan…",
+    "preview-v2": "Preparing the signed V2 preview…",
     prepare: "Preparing the signed plan…", commit: "Committing the allocation…",
     advance: "Advancing the witness…", status: "Checking the retained plan…" };
   report(progress[action], false, status);
@@ -1058,7 +1071,9 @@ async function runCopyPlan(prefix, action, request) {
       showCopyReceipt(prefix, result);
     }
     get(`${prefix}-result`).hidden = false;
-    report(action === "advance" ? "Witness advance verified." : "Copy plan verified.", false, status);
+    const message = action === "preview-v2" ? "Signed preview verified. Retain the digest and review the proposed registry."
+      : action === "advance" ? "Witness advance verified." : "Copy plan verified.";
+    report(message, false, status);
   } catch (error) {
     report(error.message, true, status);
   } finally {
