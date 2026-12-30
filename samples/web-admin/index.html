@@ -350,6 +350,44 @@
         <div><dt>Catalog token</dt><dd id="copy-commit-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-install-advance-panel" aria-labelledby="copy-install-advance-title" hidden>
+      <h2 id="copy-install-advance-title">Advance the installation witness</h2>
+      <form id="copy-install-advance-form">
+        <fieldset id="copy-install-advance-fields">
+          <label for="copy-install-advance">Installation</label>
+          <select id="copy-install-advance" required></select>
+          <button type="button" id="copy-install-advance-review">Review installation</button>
+          <div id="copy-install-advance-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-install-advance-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-install-advance-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-install-advance-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-install-advance-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-install-advance-witnessTokenFile"></dd></div>
+              <div><dt>Signed plan</dt><dd id="copy-install-advance-planFile"></dd></div>
+              <div><dt>Installation</dt><dd id="copy-install-advance-review-state"></dd></div>
+              <div><dt>Witness</dt><dd id="copy-install-advance-review-witnessState"></dd></div>
+              <div><dt>Retained plan digest</dt><dd id="copy-install-advance-review-planDigest"></dd></div>
+              <div><dt>Publication plan digest</dt><dd id="copy-install-advance-review-publicationPlanDigest"></dd></div>
+              <div><dt>Approved registry token</dt><dd id="copy-install-advance-review-registry"></dd></div>
+              <div><dt>Catalog token</dt><dd id="copy-install-advance-review-catalog"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-install-advance-approved" required>
+              <span>I approve advancing the witness to these registry and catalog pins.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-install-advance-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Advance witness</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-install-advance-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-install-advance-result" hidden>
+        <div><dt>Witness token to retain independently</dt><dd id="copy-install-advance-token"></dd></div>
+        <div><dt>Catalog pin</dt><dd id="copy-install-advance-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-advance-panel" aria-labelledby="copy-advance-title" hidden>
       <h2 id="copy-advance-title">Advance the copy plan witness</h2>
       <form id="copy-advance-form">
