@@ -63,6 +63,7 @@ COPY_ROUTES = {
     "/api/copy-plan/status": "status",
     "/api/copy-plan/init-install-target": "init-install-review",
     "/api/copy-plan/init-install": "init-install",
+    "/api/copy-plan/status-v2": "status-v2",
     "/api/copy-plan/preview-v2-target": "preview-v2-review",
     "/api/copy-plan/preview-v2": "preview-v2",
     "/api/copy-plan/preparation-target": "review",
@@ -74,7 +75,7 @@ COPY_ROUTES = {
 }
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
-COPY_READ_ONLY = ("status", "install-status", "publication-status", *COPY_CHECK_SCHEMAS)
+COPY_READ_ONLY = ("status", "status-v2", "install-status", "publication-status", *COPY_CHECK_SCHEMAS)
 COPY_INSTALL_JOURNALS = ("copyInstallStatuses", "copyInstallAdvances", "copyInstallCompletions", "copyInstallAborts")
 INSTALL_OUTCOMES = {"complete-install": b"install-completed", "abort-install": b"install-aborted"}
 COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations", *COPY_INSTALL_JOURNALS)
@@ -105,8 +106,8 @@ COPY_CHECK_RECEIPT = re.compile(
 )
 COPY_V2_PREVIEW = re.compile(rb"state=previewed-v2\npreview-digest=([0-9a-f]{64})\n")
 COPY_V2_STATUS = re.compile(
-    rb"state=ready\npreview-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
-    rb"catalog=([0-9a-f]{80})\nwitness-state=current\n"
+    rb"state=(ready|committed)\npreview-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
+    rb"catalog=([0-9a-f]{80})\nwitness-state=(current|advance-required|already-advanced)\n"
 )
 COPY_RECEIPT = re.compile(
     rb"state=(prepared|ready|committed|witness-advanced)\nplan-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
@@ -325,7 +326,7 @@ class Workspace:
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
-                                          "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
+                                          "copyV2Statuses", "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
                                           "copyCandidates", "copyRegistrations", "copyExports", "copyDestinations",
                                           *COPY_SCHEMA_SIX}):
             raise ValueError("invalid catalog sections")
@@ -352,7 +353,7 @@ class Workspace:
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey"})
                 elif section == "copyPlanAdvances":
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"approvedRegistryFile"})
-                elif section in ("copyPlans", "copyPlanCommits"):
+                elif section in ("copyPlans", "copyPlanCommits", "copyV2Statuses"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS)
                 elif section == "witnessCheckpoints":
                     self.validate_witness_entry(filename)
@@ -391,6 +392,7 @@ class Workspace:
                  *self.catalog.get("copyPlanAdvances", {}).values(),
                  *self.catalog.get("copyPlanCommits", {}).values(),
                  *self.catalog.get("copyInstallInitializations", {}).values(),
+                 *self.catalog.get("copyV2Statuses", {}).values(),
                  *self.catalog.get("copyV2Previews", {}).values(),
                  *self.catalog.get("copyPlanPreparations", {}).values()]
         if not (databases or exports or plans or self.catalog.get("witnessCheckpoints") or releases
@@ -480,6 +482,7 @@ class Workspace:
         sections = {"destination": "copyDestinations", "export": "copyExports",
                     "registration": "copyRegistrations", "candidate": "copyCandidates",
                     "init-install": "copyInstallInitializations", "init-install-review": "copyInstallInitializations",
+                    "status-v2": "copyV2Statuses",
                     "preview-v2": "copyV2Previews", "preview-v2-review": "copyV2Previews",
                     "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
@@ -511,7 +514,9 @@ class Workspace:
             raise ValueError("Invalid copy approval.") from None
         paths = {"manager": self.root / entry["registryDirectory"], "witness": self.root / entry["witnessDirectory"],
                  "export": self.root / entry["exportDirectory"], "plan": plan}
-        schema = 7 if section == "copyV2Previews" else 6 if publishing else COPY_CHECK_SCHEMAS.get(action, 1)
+        schema = 6 if publishing else COPY_CHECK_SCHEMAS.get(action, 1)
+        if section in ("copyV2Previews", "copyV2Statuses"):
+            schema = 7
         if (not isinstance(manifest, dict) or manifest.get("schema") != schema
                 or any(manifest.get(field) != entry[field] for field in ("deployment", "organization"))
                 or any(manifest.get(field) != str(path) for field, path in paths.items())):
@@ -586,17 +591,21 @@ class Workspace:
             details["catalog"] = catalog
             if section == "copyInstallInitializations":
                 args.append("--init-install")
-        if section == "copyV2Previews":
+        if schema == 7:
             source = manifest.get("source")
             if not isinstance(source, str) or Path(source).parent != paths["export"] or str(Path(source)) != source:
                 raise ValueError("The source must be a direct child of the configured export.")
             validate_catalog_name(Path(source).name)
+            details["catalog"] = manifest.get("catalog")
+            if action == "status-v2":
+                args[-1] = "--status-v2"
+                return args, plan, details
             password = private_file(self.root / entry["passwordFile"], 256)
             source_digest = manifest.get("sourceDigest")
             if fingerprint(private_file(Path(source), 2**63 - 1)) != source_digest:
                 raise ValueError("The source image does not match the approved digest.")
             details.update(source=Path(source).name, sourceDigest=source_digest, passwordFile=password.name,
-                           sourceMap=manifest.get("map"), catalog=manifest.get("catalog"),
+                           sourceMap=manifest.get("map"),
                            registry=manifest.get("registry"))
             args.extend(("--preview-v2", "--password-file", str(password)))
         if section == "copyPlanPreparations":
@@ -1112,6 +1121,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyInstallInitializations" in catalog:
                     releases["copyInstallInitializations"] = sorted(catalog["copyInstallInitializations"])
+                if "copyV2Statuses" in catalog:
+                    releases["copyV2Statuses"] = sorted(catalog["copyV2Statuses"])
                 if "copyV2Previews" in catalog:
                     releases["copyV2Previews"] = sorted(catalog["copyV2Previews"])
                 if "copyPlanPreparations" in catalog:
@@ -1430,16 +1441,17 @@ class AdminHandler(BaseHTTPRequestHandler):
             elif saved != result["planDigest"] or result["witnessState"] != "current":
                 self.reply(502, error="The saved plan or witness state did not match the expected receipt.")
                 return
-        if action == "preview-v2":
-            check = argv[:argv.index("--preview-v2")] + ["--status-v2", "--plan-digest", saved]
-            stdout = self.run_cli(workspace, check)
-            if stdout is None:
-                return
-            receipt = COPY_V2_STATUS.fullmatch(stdout)
-            if not receipt or receipt[1].decode("ascii") != saved or receipt[3].decode("ascii") != details["catalog"]:
+        if action in ("preview-v2", "status-v2"):
+            if action == "preview-v2":
+                check = argv[:argv.index("--preview-v2")] + ["--status-v2", "--plan-digest", saved]
+                result = self.copy_receipt(workspace, check, "status-v2")
+                if result is None:
+                    return
+            if result["catalog"] != details["catalog"] or (action == "preview-v2" and result["state"] != "ready"):
                 self.reply(502, error="Unexpected preview status. Preserve the signed plan for inspection.")
                 return
-            result.update(registry=receipt[2].decode("ascii"), catalog=details["catalog"], witnessState="current")
+            if action == "preview-v2":
+                result["state"] = "previewed-v2"
         self.reply(200, **result)
 
     def copy_receipt(self, workspace, argv, action):
@@ -1449,6 +1461,14 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
+        if action == "status-v2":
+            receipt = COPY_V2_STATUS.fullmatch(stdout)
+            if (not receipt or receipt[2].decode("ascii") != argv[argv.index("--plan-digest") + 1]
+                    or (receipt[1] == b"ready") != (receipt[5] == b"current")):
+                self.reply(502, error="Unexpected V2 status. Inspect the signed preview on the host.")
+                return None
+            state, digest, registry, catalog, witness = (value.decode("ascii") for value in receipt.groups())
+            return dict(state=state, planDigest=digest, registry=registry, catalog=catalog, witnessState=witness)
         if action == "preview-v2":
             receipt = COPY_V2_PREVIEW.fullmatch(stdout)
             if not receipt:

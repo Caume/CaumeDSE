@@ -548,6 +548,23 @@ Retain the digest and review the proposed allocation independently. The
 preview leaves authority and witness state unchanged. If the response is
 lost, preserve the file and follow the runbook before retaining its digest.
 
+## Check V2 copy allocation status
+
+Use the [allocation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-copy-allocation-147-phase-52).
+Copy the preview entry into `copyV2Statuses`, remove `passwordFile` and
+add `"planDigestFile": "retained.preview"`. Store the independently
+retained preview digest as 64 lowercase hex characters in that private
+file. Keep the original approval and witness token used for the preview.
+Restart the server.
+
+Stop readers and writers, select the preview, confirm offline access and
+choose **Check status**. The worker verifies the saved digest and runs
+`--status-v2`. It reports the allocation and witness states, registry
+pin and catalog pin. A ready allocation has a current witness. A committed
+allocation reports whether the witness needs advancing or has already
+advanced. The check uses the signed preview even if the source image has
+moved. Keep the original evidence for recovery.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

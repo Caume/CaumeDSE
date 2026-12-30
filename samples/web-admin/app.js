@@ -102,6 +102,7 @@ function busy(value) {
   get("copy-install-complete-fields").disabled = value;
   get("copy-install-advance-fields").disabled = value;
   get("copy-advance-fields").disabled = value;
+  get("copy-v2-status-fields").disabled = value;
   get("copy-plan-fields").disabled = value;
   get("copy-candidate-fields").disabled = value;
   get("copy-registration-fields").disabled = value;
@@ -198,6 +199,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const copyInstallCompletions = catalog.copyInstallCompletions ?? [];
     const copyInstallAdvances = catalog.copyInstallAdvances ?? [];
     const copyAdvances = catalog.copyPlanAdvances ?? [];
+    const copyV2Statuses = catalog.copyV2Statuses ?? [];
     const copyPlans = catalog.copyPlans ?? [];
     const copyCandidates = catalog.copyCandidates ?? [];
     const copyRegistrations = catalog.copyRegistrations ?? [];
@@ -246,6 +248,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("copy-install-complete-panel").hidden = copyInstallCompletions.length === 0;
     get("copy-install-advance-panel").hidden = copyInstallAdvances.length === 0;
     get("copy-advance-panel").hidden = copyAdvances.length === 0;
+    populate("copy-v2-status", copyV2Statuses, "Select a copy plan");
     populate("copy-plan", copyPlans, "Select a copy plan");
     populate("copy-candidate", copyCandidates, "Select a candidate");
     populate("copy-registration", copyRegistrations, "Select a registration");
@@ -253,6 +256,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("copy-install-check", copyInstallChecks, "Select a copy plan");
     populate("copy-publication-check", copyPublicationChecks, "Select a copy plan");
     populate("copy-destination", copyDestinations, "Select a destination");
+    get("copy-v2-status-panel").hidden = copyV2Statuses.length === 0;
     get("copy-plan-panel").hidden = copyPlans.length === 0;
     get("copy-candidate-panel").hidden = copyCandidates.length === 0;
     get("copy-registration-panel").hidden = copyRegistrations.length === 0;
@@ -294,6 +298,7 @@ unlockForm.addEventListener("submit", async (event) => {
         copyInstallCompletions.length ? "copy-install-complete" :
         copyInstallAdvances.length ? "copy-install-advance" :
         copyAdvances.length ? "copy-advance" :
+        copyV2Statuses.length ? "copy-v2-status" :
         copyPlans.length ? "copy-plan" :
         copyCandidates.length ? "copy-candidate" :
         copyRegistrations.length ? "copy-registration" :
@@ -360,8 +365,10 @@ lock.addEventListener("click", () => {
   get("copy-install-complete-panel").hidden = true;
   get("copy-install-advance-panel").hidden = true;
   get("copy-advance-panel").hidden = true;
-  clearCopyStatus();
+  clearCopyStatus("copy-v2-status");
+  clearCopyStatus("copy-plan");
   for (const reset of copyChecks) reset();
+  get("copy-v2-status").replaceChildren();
   get("copy-plan").replaceChildren();
   get("copy-candidate").replaceChildren();
   get("copy-registration").replaceChildren();
@@ -369,6 +376,7 @@ lock.addEventListener("click", () => {
   get("copy-install-check").replaceChildren();
   get("copy-publication-check").replaceChildren();
   get("copy-destination").replaceChildren();
+  get("copy-v2-status-panel").hidden = true;
   get("copy-plan-panel").hidden = true;
   get("copy-candidate-panel").hidden = true;
   get("copy-registration-panel").hidden = true;
@@ -1021,11 +1029,11 @@ const copyChecks = [
   bindCopyCheck("destination", "Checking staged registration…", "Destination registration verified."),
 ];
 
-function clearCopyStatus() {
-  get("copy-plan-confirmed").checked = false;
-  get("copy-plan-result").hidden = true;
-  for (const value of get("copy-plan-result").querySelectorAll("dd")) value.textContent = "";
-  report("", false, "copy-plan-status");
+function clearCopyStatus(prefix) {
+  get(`${prefix}-confirmed`).checked = false;
+  get(`${prefix}-result`).hidden = true;
+  for (const value of get(`${prefix}-result`).querySelectorAll("dd")) value.textContent = "";
+  report("", false, `${prefix}-status`);
 }
 
 async function runCopyPlan(prefix, action, request) {
@@ -1037,6 +1045,7 @@ async function runCopyPlan(prefix, action, request) {
     "advance-install-witness": "Advancing the installation witness…",
     "prepare-install": "Preparing the installation…",
     "prepare-publication": "Preparing the publication plan…",
+    "status-v2": "Checking the retained V2 preview…",
     "preview-v2": "Preparing the signed V2 preview…",
     prepare: "Preparing the signed plan…", commit: "Committing the allocation…",
     advance: "Advancing the witness…", status: "Checking the retained plan…" };
@@ -1081,13 +1090,18 @@ async function runCopyPlan(prefix, action, request) {
   }
 }
 
-get("copy-plan").addEventListener("input", clearCopyStatus);
-get("copy-plan-form").addEventListener("submit", event => {
-  event.preventDefault();
-  const request = { copyPlan: get("copy-plan").value, confirmedOffline: get("copy-plan-confirmed").checked };
-  clearCopyStatus();
-  runCopyPlan("copy-plan", "status", request);
-});
+function bindCopyStatus(prefix, action) {
+  get(prefix).addEventListener("input", () => clearCopyStatus(prefix));
+  get(`${prefix}-form`).addEventListener("submit", event => {
+    event.preventDefault();
+    const request = { copyPlan: get(prefix).value, confirmedOffline: get(`${prefix}-confirmed`).checked };
+    clearCopyStatus(prefix);
+    runCopyPlan(prefix, action, request);
+  });
+}
+
+bindCopyStatus("copy-plan", "status");
+bindCopyStatus("copy-v2-status", "status-v2");
 
 function bindColumnStep(prefix, operation, complete) {
   const alias = prefix === "release-complete" ? "release" : "export";
