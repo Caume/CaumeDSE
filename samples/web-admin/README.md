@@ -476,6 +476,23 @@ It checks the journal even after the staged files have moved. A prepared
 state confirms the journal entry only. Use the runbook for any witness
 advance, completion or abort.
 
+## Advance the installation witness
+
+Copy the complete `copyInstallStatuses` entry into `copyInstallAdvances`
+and restart the server. Use the independently approved current registry
+and catalog pins and the retained witness token. Stop readers and writers.
+Choose **Review installation** and compare the journal and witness states,
+both plan digests, scope and pins with your records. Confirm both pins and
+the offline scope, then choose **Advance witness**.
+
+The worker rechecks installation status before running
+`context-copy-plan --advance-install-witness`. Retain the returned token
+independently and update the private witness token file before completing
+or aborting the installation. Repeat the procedure with the approved
+successor pins after completion or abort. If the response was lost, review
+again with the original evidence and previous token. An already advanced
+witness returns the same token on explicit retry.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

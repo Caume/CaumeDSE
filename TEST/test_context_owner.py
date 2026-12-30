@@ -3419,8 +3419,7 @@ class CopyInstalledOwnerTests(CopyInstallTests):
         self.retained = data['witness-token']
         return data
 
-    def test_web_admin_install_status(self):
-        self.install_prepared()
+    def install_web_entry(self):
         entry, _ = self.copy_web_entry()
         entry.update(candidateDirectory=self.candidate_directory.name, publicationFile=self.publication_plan.name,
                      publicationDigestFile='publication.digest', currentRegistryFile='current.registry',
@@ -3430,6 +3429,58 @@ class CopyInstalledOwnerTests(CopyInstallTests):
             path = self.root / name
             path.write_text(value)
             path.chmod(0o600)
+        return entry
+
+    def test_web_admin_install_witness(self):
+        self.install_prepared()
+        entry = self.install_web_entry()
+        catalog = {'copyInstallAdvances': {'installation': entry}}
+        target = '/api/copy-plan/install-witness-target'
+        advance = '/api/copy-plan/advance-install-witness'
+        selection = dict(copyPlan='installation')
+        token = self.root / 'w0.token'
+        pin = self.root / 'current.catalog'
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyInstallAdvances'], ['installation'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            for state in ('install-prepared', 'install-completed'):
+                review = post(target, selection)
+                self.assertEqual(review['state'], state)
+                self.assertEqual(review['witnessState'], 'advance-required')
+                self.assertEqual(review['registry'], self.current())
+                self.assertEqual(review['catalog'], self.map_current())
+                self.assertEqual(review['publicationPlanDigest'], self.publication_digest)
+                approval = dict(selection, confirmedOffline=True, confirmedInstallAdvance=True,
+                                approvalId=review['approvalId'])
+                post(advance, approval, 403, Origin='http://other-host.example')
+                post(advance, approval | {'confirmedOffline': False}, 400)
+                post(advance, approval | {'confirmedInstallAdvance': False}, 400)
+                post(advance, approval | {'currentRegistry': self.current()}, 400)
+                post(advance, approval | {'approvalId': 'stale'}, 409)
+                pin.write_text(self.initial_catalog)
+                post(advance, approval, 422)
+                pin.write_text(self.map_current())
+                self.assertEqual(self.owner_accepted()['witness-state'], 'advance-required')
+                result = post(advance, approval)
+                self.assertEqual(token.read_text().strip(), self.retained)
+                post(advance, approval, 409)
+                retry = post(target, selection)
+                self.assertEqual(retry['witnessState'], 'already-advanced')
+                self.assertEqual(post(advance, approval | {'approvalId': retry['approvalId']}), result)
+                cli = self.owner_advance()
+                self.assertEqual(result, dict(state='witness-advanced', catalog=cli['catalog'],
+                                              witnessState='current', contextAuthentication='absent',
+                                              witnessToken=cli['witness-token']))
+                token.write_text(self.retained)
+                if state == 'install-prepared':
+                    self.owner_accepted('--complete-install')
+                    pin.write_text(self.map_current())
+
+    def test_web_admin_install_status(self):
+        self.install_prepared()
+        entry = self.install_web_entry()
         catalog = {'copyInstallStatuses': {'installation': entry}}
         route = '/api/copy-plan/install-status'
         selection = dict(copyPlan='installation', confirmedOffline=True)

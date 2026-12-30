@@ -45,6 +45,8 @@ CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COPY_ROUTES = {
     "/api/copy-plan/install-preparation-target": "prepare-install-review",
+    "/api/copy-plan/install-witness-target": "advance-install-witness-review",
+    "/api/copy-plan/advance-install-witness": "advance-install-witness",
     "/api/copy-plan/install-status": "install-status",
     "/api/copy-plan/prepare-install": "prepare-install",
     "/api/copy-plan/publication-status": "publication-status",
@@ -67,7 +69,12 @@ COPY_ROUTES = {
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
 COPY_READ_ONLY = ("status", "install-status", "publication-status", *COPY_CHECK_SCHEMAS)
-COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations", "copyInstallStatuses")
+COPY_INSTALL_JOURNALS = ("copyInstallStatuses", "copyInstallAdvances")
+COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations", *COPY_INSTALL_JOURNALS)
+COPY_INSTALL_ADVANCE = re.compile(
+    rb"state=witness-advanced\ncontext-authentication=absent\ncatalog=([0-9a-f]{80})\n"
+    rb"witness-state=current\nwitness-token=([0-9a-f]{80})\n"
+)
 COPY_INSTALL_STATUS = re.compile(
     rb"state=(install-prepared|install-completed|install-aborted)\ncontext-authentication=absent\n"
     rb"catalog=([0-9a-f]{80})\nwitness-state=(current|advance-required|already-advanced)\n"
@@ -320,7 +327,7 @@ class Workspace:
                     self.validate_column_step(filename, COPY_PLAN_FIELDS - {"planDigestFile"})
                 elif section in COPY_SCHEMA_SIX:
                     fields = COPY_PLAN_FIELDS | {"candidateDirectory", "publicationFile"}
-                    if section == "copyInstallStatuses":
+                    if section in COPY_INSTALL_JOURNALS:
                         fields.update({"currentRegistryFile", "currentCatalogFile"})
                     else:
                         fields.add("organizationKey")
@@ -437,7 +444,8 @@ class Workspace:
 
     def copy_arguments(self, request, action):
         fields = {"copyPlan"}
-        confirmation = {"prepare-install": "confirmedInstallPreparation",
+        confirmation = {"advance-install-witness": "confirmedInstallAdvance",
+                        "prepare-install": "confirmedInstallPreparation",
                         "init-install": "confirmedInitialization",
                         "prepare": "confirmedPreparation", "commit": "confirmedCommit",
                         "publication": "confirmedPublication", "advance": "confirmedAdvance"}.get(action)
@@ -458,6 +466,8 @@ class Workspace:
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
                     "advance": "copyPlanAdvances", "advance-review": "copyPlanAdvances",
                     "prepare-install": "copyInstallPreparations", "prepare-install-review": "copyInstallPreparations",
+                    "advance-install-witness": "copyInstallAdvances",
+                    "advance-install-witness-review": "copyInstallAdvances",
                     "install-status": "copyInstallStatuses",
                     "publication-status": "copyPublications",
                     "publication": "copyPublicationPreparations", "publication-review": "copyPublicationPreparations"}
@@ -510,7 +520,7 @@ class Workspace:
                 if not isinstance(value, str) or Path(value).parent != parent or value != str(Path(value)):
                     raise ValueError("The approved file must be a direct child of its configured directory.")
                 validate_catalog_name(Path(value).name)
-            if action == "install-status":
+            if section in COPY_INSTALL_JOURNALS:
                 args[-1] = "--install-status"
                 registry = private_hex_pin(self.root / entry["currentRegistryFile"], 146)
                 catalog = private_hex_pin(self.root / entry["currentCatalogFile"], 80)
@@ -543,6 +553,8 @@ class Workspace:
             details.update(publicationFile=str(output.relative_to(self.root)), destinationMap=manifest["destinationMap"],
                            planDigest=digest, resourcesDigest=manifest.get("resourcesDigest"),
                            destinationResourcesDigest=manifest.get("destinationResourcesDigest"))
+            if section == "copyInstallAdvances":
+                details.update(registry=registry, publicationPlanDigest=pin)
             if section != "copyInstallPreparations":
                 return args, output, details
             details["publicationPlanDigest"] = pin
@@ -1310,6 +1322,11 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(400, error=str(exc))
             return
         operation = "prepare" if action == "review" else action.removesuffix("-review")
+        if operation == "advance-install-witness":
+            current = self.copy_receipt(workspace, argv, "install-status")
+            if current is None:
+                return
+            details.update(current)
         if operation in ("commit", "advance"):
             current = self.copy_receipt(workspace, argv, "status")
             if current is None:
@@ -1338,6 +1355,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             if action != operation:
                 self.reply(200, **details)
                 return
+            if action == "advance-install-witness":
+                argv[argv.index("--install-status")] = "--advance-install-witness"
             if action == "commit":
                 argv[-1] = "--commit"
             elif action == "advance":
@@ -1380,6 +1399,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
+        if action == "advance-install-witness":
+            receipt = COPY_INSTALL_ADVANCE.fullmatch(stdout)
+            if not receipt or receipt[1].decode("ascii") != argv[argv.index("--current-catalog") + 1]:
+                self.reply(502, error="Unexpected witness receipt. Check the retained evidence on the host.")
+                return None
+            return dict(state="witness-advanced", catalog=receipt[1].decode("ascii"),
+                        witnessState="current", contextAuthentication="absent", witnessToken=receipt[2].decode("ascii"))
         if action == "install-status":
             receipt = COPY_INSTALL_STATUS.fullmatch(stdout)
             if not receipt or receipt[2].decode("ascii") != argv[argv.index("--current-catalog") + 1]:
