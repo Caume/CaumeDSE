@@ -45,6 +45,8 @@ CHECKPOINT_PREFIX = {"columnfile": "checkpoint", "storage": "storage-checkpoint"
 CHECKPOINT_ADVANCE_ROUTES = {"/api/witness/checkpoint-approval", "/api/witness/checkpoint-retain"}
 COPY_ROUTES = {
     "/api/copy-plan/install-preparation-target": "prepare-install-review",
+    "/api/copy-plan/install-completion-target": "complete-install-review",
+    "/api/copy-plan/complete-install": "complete-install",
     "/api/copy-plan/install-witness-target": "advance-install-witness-review",
     "/api/copy-plan/advance-install-witness": "advance-install-witness",
     "/api/copy-plan/install-status": "install-status",
@@ -69,7 +71,7 @@ COPY_ROUTES = {
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
 COPY_READ_ONLY = ("status", "install-status", "publication-status", *COPY_CHECK_SCHEMAS)
-COPY_INSTALL_JOURNALS = ("copyInstallStatuses", "copyInstallAdvances")
+COPY_INSTALL_JOURNALS = ("copyInstallStatuses", "copyInstallAdvances", "copyInstallCompletions")
 COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations", *COPY_INSTALL_JOURNALS)
 COPY_INSTALL_ADVANCE = re.compile(
     rb"state=witness-advanced\ncontext-authentication=absent\ncatalog=([0-9a-f]{80})\n"
@@ -444,7 +446,8 @@ class Workspace:
 
     def copy_arguments(self, request, action):
         fields = {"copyPlan"}
-        confirmation = {"advance-install-witness": "confirmedInstallAdvance",
+        confirmation = {"complete-install": "confirmedInstallCompletion",
+                        "advance-install-witness": "confirmedInstallAdvance",
                         "prepare-install": "confirmedInstallPreparation",
                         "init-install": "confirmedInitialization",
                         "prepare": "confirmedPreparation", "commit": "confirmedCommit",
@@ -466,6 +469,7 @@ class Workspace:
                     "commit": "copyPlanCommits", "commit-review": "copyPlanCommits",
                     "advance": "copyPlanAdvances", "advance-review": "copyPlanAdvances",
                     "prepare-install": "copyInstallPreparations", "prepare-install-review": "copyInstallPreparations",
+                    "complete-install": "copyInstallCompletions", "complete-install-review": "copyInstallCompletions",
                     "advance-install-witness": "copyInstallAdvances",
                     "advance-install-witness-review": "copyInstallAdvances",
                     "install-status": "copyInstallStatuses",
@@ -553,7 +557,7 @@ class Workspace:
             details.update(publicationFile=str(output.relative_to(self.root)), destinationMap=manifest["destinationMap"],
                            planDigest=digest, resourcesDigest=manifest.get("resourcesDigest"),
                            destinationResourcesDigest=manifest.get("destinationResourcesDigest"))
-            if section == "copyInstallAdvances":
+            if section in ("copyInstallAdvances", "copyInstallCompletions"):
                 details.update(registry=registry, publicationPlanDigest=pin)
             if section != "copyInstallPreparations":
                 return args, output, details
@@ -1322,9 +1326,13 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.reply(400, error=str(exc))
             return
         operation = "prepare" if action == "review" else action.removesuffix("-review")
-        if operation == "advance-install-witness":
+        if operation in ("advance-install-witness", "complete-install"):
             current = self.copy_receipt(workspace, argv, "install-status")
             if current is None:
+                return
+            if operation == "complete-install" and (current["state"] != "install-prepared"
+                                                   or current["witnessState"] != "current"):
+                self.reply(409, error="Completion requires a prepared installation and a current witness.")
                 return
             details.update(current)
         if operation in ("commit", "advance"):
@@ -1355,8 +1363,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             if action != operation:
                 self.reply(200, **details)
                 return
-            if action == "advance-install-witness":
-                argv[argv.index("--install-status")] = "--advance-install-witness"
+            if action in ("advance-install-witness", "complete-install"):
+                argv[argv.index("--install-status")] = f"--{action}"
             if action == "commit":
                 argv[-1] = "--commit"
             elif action == "advance":
@@ -1406,9 +1414,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return None
             return dict(state="witness-advanced", catalog=receipt[1].decode("ascii"),
                         witnessState="current", contextAuthentication="absent", witnessToken=receipt[2].decode("ascii"))
-        if action == "install-status":
+        if action in ("install-status", "complete-install"):
             receipt = COPY_INSTALL_STATUS.fullmatch(stdout)
-            if not receipt or receipt[2].decode("ascii") != argv[argv.index("--current-catalog") + 1]:
+            catalog = argv[argv.index("--current-catalog") + 1]
+            if (not receipt or (action == "install-status" and receipt[2].decode("ascii") != catalog)
+                    or (action == "complete-install" and (
+                        receipt[1] != b"install-completed" or receipt[3] != b"advance-required"
+                        or int(receipt[2][:16], 16) != int(catalog[:16], 16) + 1))):
                 self.reply(502, error="Unexpected installation status. Inspect the authority on the host.")
                 return None
             return dict(state=receipt[1].decode("ascii"), catalog=receipt[2].decode("ascii"),
