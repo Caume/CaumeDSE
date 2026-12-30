@@ -350,6 +350,44 @@
         <div><dt>Catalog token</dt><dd id="copy-commit-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-install-complete-panel" aria-labelledby="copy-install-complete-title" hidden>
+      <h2 id="copy-install-complete-title">Complete the copy installation</h2>
+      <form id="copy-install-complete-form">
+        <fieldset id="copy-install-complete-fields">
+          <label for="copy-install-complete">Installation</label>
+          <select id="copy-install-complete" required></select>
+          <button type="button" id="copy-install-complete-review">Review installation</button>
+          <div id="copy-install-complete-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-install-complete-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-install-complete-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-install-complete-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-install-complete-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-install-complete-witnessTokenFile"></dd></div>
+              <div><dt>Signed plan</dt><dd id="copy-install-complete-planFile"></dd></div>
+              <div><dt>Installation</dt><dd id="copy-install-complete-review-state"></dd></div>
+              <div><dt>Witness</dt><dd id="copy-install-complete-review-witnessState"></dd></div>
+              <div><dt>Retained plan digest</dt><dd id="copy-install-complete-review-planDigest"></dd></div>
+              <div><dt>Publication plan digest</dt><dd id="copy-install-complete-review-publicationPlanDigest"></dd></div>
+              <div><dt>Approved registry token</dt><dd id="copy-install-complete-review-registry"></dd></div>
+              <div><dt>Catalog token</dt><dd id="copy-install-complete-review-catalog"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-install-complete-approved" required>
+              <span>I approve installing the staged column and replacing ResourcesDB for this copy.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-install-complete-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Complete installation</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-install-complete-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-install-complete-result" hidden>
+        <div><dt>New catalog pin to retain independently</dt><dd id="copy-install-complete-catalog"></dd></div>
+        <div><dt>Witness</dt><dd>Advance required</dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-install-advance-panel" aria-labelledby="copy-install-advance-title" hidden>
       <h2 id="copy-install-advance-title">Advance the installation witness</h2>
       <form id="copy-install-advance-form">

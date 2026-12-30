@@ -493,6 +493,26 @@ successor pins after completion or abort. If the response was lost, review
 again with the original evidence and previous token. An already advanced
 witness returns the same token on explicit retry.
 
+## Complete a copy installation
+
+After advancing the prepared witness, copy the `copyInstallStatuses`
+entry into `copyInstallCompletions` and restart the server. Keep the
+original plans and approval, the independently approved prepared pins
+and the current retained witness token. Keep readers and writers stopped.
+
+Choose **Review installation**. Compare the scope, plan digests and pins
+with your records. The worker requires a prepared journal and current
+witness at review and execution. Confirm the file changes and offline
+scope, then choose **Complete installation**. The CLI installs the staged
+column and replaces ResourcesDB. Retain the new catalog pin independently,
+review the successor pins and advance the witness separately.
+
+After interruption, inspect the journal with the approved current pins.
+For a prepared job, repeat the review and completion with the original
+evidence. For a completed job, verify the finished state and proceed to
+witness advancement. Follow the [installation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-publication-147-phase-25)
+for recovery.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

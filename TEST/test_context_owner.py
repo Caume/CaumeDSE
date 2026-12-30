@@ -3431,6 +3431,50 @@ class CopyInstalledOwnerTests(CopyInstallTests):
             path.chmod(0o600)
         return entry
 
+    def test_web_admin_complete_install(self):
+        self.install_prepared()
+        entry = self.install_web_entry()
+        catalog = {'copyInstallCompletions': {'installation': entry}}
+        target = '/api/copy-plan/install-completion-target'
+        complete = '/api/copy-plan/complete-install'
+        selection = dict(copyPlan='installation')
+        token = self.root / 'w0.token'
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyInstallCompletions'], ['installation'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, selection, 409)
+            self.owner_advance()
+            token.write_text(self.retained)
+            review = post(target, selection)
+            self.assertEqual(review['state'], 'install-prepared')
+            self.assertEqual(review['witnessState'], 'current')
+            self.assertEqual(review['registry'], self.current())
+            self.assertEqual(review['catalog'], self.prepared_catalog)
+            self.assertEqual(review['publicationPlanDigest'], self.publication_digest)
+            approval = dict(selection, confirmedOffline=True, confirmedInstallCompletion=True,
+                            approvalId=review['approvalId'])
+            post(complete, approval, 403, Origin='http://other-host.example')
+            post(complete, approval | {'confirmedOffline': False}, 400)
+            post(complete, approval | {'confirmedInstallCompletion': False}, 400)
+            post(complete, approval | {'approvalId': 'stale'}, 409)
+            post(complete, approval | {'currentCatalog': self.map_current()}, 400)
+            self.assertEqual(self.map_current(), self.prepared_catalog)
+            self.assertFalse(self.installed_column.exists())
+            witness = self.witness / 'witness.sqlite'
+            before = witness.read_bytes()
+            result = post(complete, approval)
+            self.assert_installed()
+            self.assertEqual(witness.read_bytes(), before)
+            self.assertEqual(result, dict(state='install-completed', catalog=self.map_current(),
+                                          witnessState='advance-required', contextAuthentication='absent'))
+            post(complete, approval, 422)
+            (self.root / 'current.catalog').write_text(self.map_current())
+            post(target, selection, 409)
+            self.assertEqual(self.owner_accepted()['state'], 'install-completed')
+            self.assertEqual(self.map_current(), result['catalog'])
+
     def test_web_admin_install_witness(self):
         self.install_prepared()
         entry = self.install_web_entry()
