@@ -3432,17 +3432,25 @@ class CopyInstalledOwnerTests(CopyInstallTests):
         return entry
 
     def test_web_admin_complete_install(self):
+        self.check_web_install_outcome('copyInstallCompletions', 'completion', 'complete',
+                                       'confirmedInstallCompletion', 'install-completed')
+
+    def test_web_admin_abort_install(self):
+        self.check_web_install_outcome('copyInstallAborts', 'abort', 'abort',
+                                       'confirmedInstallAbort', 'install-aborted')
+
+    def check_web_install_outcome(self, section, review_action, action, confirmation, outcome):
         self.install_prepared()
         entry = self.install_web_entry()
-        catalog = {'copyInstallCompletions': {'installation': entry}}
-        target = '/api/copy-plan/install-completion-target'
-        complete = '/api/copy-plan/complete-install'
+        catalog = {section: {'installation': entry}}
+        target = f'/api/copy-plan/install-{review_action}-target'
+        route = f'/api/copy-plan/{action}-install'
         selection = dict(copyPlan='installation')
         token = self.root / 'w0.token'
         with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
             status, body = request('GET', '/api/catalog', **authorization)
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(body)['copyInstallCompletions'], ['installation'])
+            self.assertEqual(json.loads(body)[section], ['installation'])
             post(target, selection, 401, Authorization='Bearer invalid')
             post(target, selection, 409)
             self.owner_advance()
@@ -3453,26 +3461,38 @@ class CopyInstalledOwnerTests(CopyInstallTests):
             self.assertEqual(review['registry'], self.current())
             self.assertEqual(review['catalog'], self.prepared_catalog)
             self.assertEqual(review['publicationPlanDigest'], self.publication_digest)
-            approval = dict(selection, confirmedOffline=True, confirmedInstallCompletion=True,
-                            approvalId=review['approvalId'])
-            post(complete, approval, 403, Origin='http://other-host.example')
-            post(complete, approval | {'confirmedOffline': False}, 400)
-            post(complete, approval | {'confirmedInstallCompletion': False}, 400)
-            post(complete, approval | {'approvalId': 'stale'}, 409)
-            post(complete, approval | {'currentCatalog': self.map_current()}, 400)
+            approval = dict(selection, confirmedOffline=True, approvalId=review['approvalId'])
+            approval[confirmation] = True
+            post(route, approval, 403, Origin='http://other-host.example')
+            post(route, approval | {'confirmedOffline': False}, 400)
+            post(route, approval | {confirmation: False}, 400)
+            post(route, approval | {'approvalId': 'stale'}, 409)
+            post(route, approval | {'currentCatalog': self.map_current()}, 400)
             self.assertEqual(self.map_current(), self.prepared_catalog)
             self.assertFalse(self.installed_column.exists())
             witness = self.witness / 'witness.sqlite'
             before = witness.read_bytes()
-            result = post(complete, approval)
-            self.assert_installed()
+            if action == 'abort':
+                paths = [self.source_file, self.resources, self.candidate_file, self.destination_resources]
+                originals = [path.read_bytes() for path in paths]
+                self.installed_column.write_bytes(self.source_column_bytes)
+                post(route, approval, 422)
+                self.assertEqual(self.map_current(), self.prepared_catalog)
+                self.installed_column.unlink()
+            result = post(route, approval)
+            if action == 'abort':
+                self.assertEqual([path.read_bytes() for path in paths], originals)
+                self.assertFalse(self.installed_column.exists())
+                self.assertEqual(self.map_bind(name='inventory').returncode, 0)
+            else:
+                self.assert_installed()
             self.assertEqual(witness.read_bytes(), before)
-            self.assertEqual(result, dict(state='install-completed', catalog=self.map_current(),
+            self.assertEqual(result, dict(state=outcome, catalog=self.map_current(),
                                           witnessState='advance-required', contextAuthentication='absent'))
-            post(complete, approval, 422)
+            post(route, approval, 422)
             (self.root / 'current.catalog').write_text(self.map_current())
             post(target, selection, 409)
-            self.assertEqual(self.owner_accepted()['state'], 'install-completed')
+            self.assertEqual(self.owner_accepted()['state'], outcome)
             self.assertEqual(self.map_current(), result['catalog'])
 
     def test_web_admin_install_witness(self):

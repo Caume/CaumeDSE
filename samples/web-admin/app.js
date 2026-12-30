@@ -97,6 +97,7 @@ function busy(value) {
   get("copy-install-fields").disabled = value;
   get("copy-publication-fields").disabled = value;
   get("copy-commit-fields").disabled = value;
+  get("copy-install-abort-fields").disabled = value;
   get("copy-install-complete-fields").disabled = value;
   get("copy-install-advance-fields").disabled = value;
   get("copy-advance-fields").disabled = value;
@@ -191,6 +192,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const copyInstallations = catalog.copyInstallPreparations ?? [];
     const copyPublications = catalog.copyPublicationPreparations ?? [];
     const copyCommits = catalog.copyPlanCommits ?? [];
+    const copyInstallAborts = catalog.copyInstallAborts ?? [];
     const copyInstallCompletions = catalog.copyInstallCompletions ?? [];
     const copyInstallAdvances = catalog.copyInstallAdvances ?? [];
     const copyAdvances = catalog.copyPlanAdvances ?? [];
@@ -227,6 +229,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("copy-install", copyInstallations, "Select a copy plan");
     populate("copy-publication", copyPublications, "Select a copy plan");
     populate("copy-commit", copyCommits, "Select a copy plan");
+    populate("copy-install-abort", copyInstallAborts, "Select a copy plan");
     populate("copy-install-complete", copyInstallCompletions, "Select a copy plan");
     populate("copy-install-advance", copyInstallAdvances, "Select a copy plan");
     populate("copy-advance", copyAdvances, "Select a copy plan");
@@ -235,6 +238,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("copy-install-panel").hidden = copyInstallations.length === 0;
     get("copy-publication-panel").hidden = copyPublications.length === 0;
     get("copy-commit-panel").hidden = copyCommits.length === 0;
+    get("copy-install-abort-panel").hidden = copyInstallAborts.length === 0;
     get("copy-install-complete-panel").hidden = copyInstallCompletions.length === 0;
     get("copy-install-advance-panel").hidden = copyInstallAdvances.length === 0;
     get("copy-advance-panel").hidden = copyAdvances.length === 0;
@@ -281,6 +285,7 @@ unlockForm.addEventListener("submit", async (event) => {
         copyInstallations.length ? "copy-install" :
         copyPublications.length ? "copy-publication" :
         copyCommits.length ? "copy-commit" :
+        copyInstallAborts.length ? "copy-install-abort" :
         copyInstallCompletions.length ? "copy-install-complete" :
         copyInstallAdvances.length ? "copy-install-advance" :
         copyAdvances.length ? "copy-advance" :
@@ -335,6 +340,7 @@ lock.addEventListener("click", () => {
   get("copy-install").replaceChildren();
   get("copy-publication").replaceChildren();
   get("copy-commit").replaceChildren();
+  get("copy-install-abort").replaceChildren();
   get("copy-install-complete").replaceChildren();
   get("copy-install-advance").replaceChildren();
   get("copy-advance").replaceChildren();
@@ -343,6 +349,7 @@ lock.addEventListener("click", () => {
   get("copy-install-panel").hidden = true;
   get("copy-publication-panel").hidden = true;
   get("copy-commit-panel").hidden = true;
+  get("copy-install-abort-panel").hidden = true;
   get("copy-install-complete-panel").hidden = true;
   get("copy-install-advance-panel").hidden = true;
   get("copy-advance-panel").hidden = true;
@@ -904,7 +911,7 @@ function bindCopyReview(prefix, action, route, confirmation) {
             field(`review-${name}`).textContent = target[name];
           }
         }
-      } else if (action === "advance-install-witness" || action === "complete-install") {
+      } else if (["advance-install-witness", "complete-install", "abort-install"].includes(action)) {
         for (const name of ["state", "witnessState", "planDigest", "publicationPlanDigest", "registry", "catalog"]) {
           field(`review-${name}`).textContent = target[name];
         }
@@ -938,6 +945,7 @@ const copyReviews = [
   bindCopyReview("copy-init", "init-install", "init-install-target", "confirmedInitialization"),
   bindCopyReview("copy-prep", "prepare", "preparation-target", "confirmedPreparation"),
   bindCopyReview("copy-commit", "commit", "commit-target", "confirmedCommit"),
+  bindCopyReview("copy-install-abort", "abort-install", "install-abort-target", "confirmedInstallAbort"),
   bindCopyReview("copy-install-complete", "complete-install", "install-completion-target",
                  "confirmedInstallCompletion"),
   bindCopyReview("copy-install-advance", "advance-install-witness", "install-witness-target",
@@ -1012,6 +1020,7 @@ async function runCopyPlan(prefix, action, request) {
   busy(true);
   const status = `${prefix}-status`;
   const progress = { "init-install": "Initializing installation tracking…",
+    "abort-install": "Aborting the installation…",
     "complete-install": "Completing the installation…",
     "advance-install-witness": "Advancing the installation witness…",
     "prepare-install": "Preparing the installation…",
@@ -1028,10 +1037,11 @@ async function runCopyPlan(prefix, action, request) {
       report(`${message} Retain the new catalog pin and advance the witness separately.`, false, status);
       return;
     }
-    if (action === "complete-install") {
-      get("copy-install-complete-catalog").textContent = result.catalog;
-      get("copy-install-complete-result").hidden = false;
-      report("Installation completed. Retain the new catalog pin and advance the witness separately.", false, status);
+    if (action === "complete-install" || action === "abort-install") {
+      get(`${prefix}-catalog`).textContent = result.catalog;
+      get(`${prefix}-result`).hidden = false;
+      const message = action === "abort-install" ? "Installation aborted." : "Installation completed.";
+      report(`${message} Retain the new catalog pin and advance the witness separately.`, false, status);
       return;
     }
     if (action === "advance-install-witness") {

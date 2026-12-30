@@ -388,6 +388,44 @@
         <div><dt>Witness</dt><dd>Advance required</dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-install-abort-panel" aria-labelledby="copy-install-abort-title" hidden>
+      <h2 id="copy-install-abort-title">Abort the copy installation</h2>
+      <form id="copy-install-abort-form">
+        <fieldset id="copy-install-abort-fields">
+          <label for="copy-install-abort">Installation</label>
+          <select id="copy-install-abort" required></select>
+          <button type="button" id="copy-install-abort-review">Review installation</button>
+          <div id="copy-install-abort-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-install-abort-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-install-abort-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-install-abort-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-install-abort-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-install-abort-witnessTokenFile"></dd></div>
+              <div><dt>Signed plan</dt><dd id="copy-install-abort-planFile"></dd></div>
+              <div><dt>Installation</dt><dd id="copy-install-abort-review-state"></dd></div>
+              <div><dt>Witness</dt><dd id="copy-install-abort-review-witnessState"></dd></div>
+              <div><dt>Retained plan digest</dt><dd id="copy-install-abort-review-planDigest"></dd></div>
+              <div><dt>Publication plan digest</dt><dd id="copy-install-abort-review-publicationPlanDigest"></dd></div>
+              <div><dt>Approved registry token</dt><dd id="copy-install-abort-review-registry"></dd></div>
+              <div><dt>Catalog token</dt><dd id="copy-install-abort-review-catalog"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-install-abort-approved" required>
+              <span>I approve aborting this installation and keeping the staged files.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-install-abort-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Abort installation</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-install-abort-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-install-abort-result" hidden>
+        <div><dt>New catalog pin to retain independently</dt><dd id="copy-install-abort-catalog"></dd></div>
+        <div><dt>Witness</dt><dd>Advance required</dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-install-advance-panel" aria-labelledby="copy-install-advance-title" hidden>
       <h2 id="copy-install-advance-title">Advance the installation witness</h2>
       <form id="copy-install-advance-form">
