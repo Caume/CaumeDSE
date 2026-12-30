@@ -701,6 +701,27 @@
         <div><dt>Catalog token</dt><dd id="copy-plan-catalog"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-v2-status-panel" aria-labelledby="copy-v2-status-title" hidden>
+      <h2 id="copy-v2-status-title">Check V2 copy allocation status</h2>
+      <form id="copy-v2-status-form">
+        <fieldset id="copy-v2-status-fields">
+          <label for="copy-v2-status">Retained V2 preview</label>
+          <select id="copy-v2-status" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-v2-status-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Check status</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-v2-status-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-v2-status-result" hidden>
+        <div><dt>Allocation</dt><dd id="copy-v2-status-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-v2-status-witness"></dd></div>
+        <div><dt>Preview digest</dt><dd id="copy-v2-status-digest"></dd></div>
+        <div><dt>Allocation registry pin</dt><dd id="copy-v2-status-registry"></dd></div>
+        <div><dt>Catalog pin</dt><dd id="copy-v2-status-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="column-publication-prep-panel" aria-labelledby="column-publication-prep-title" hidden>
       <h2 id="column-publication-prep-title">Prepare a publication intent</h2>
       <form id="column-publication-prep-form">

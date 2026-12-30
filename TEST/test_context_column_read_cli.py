@@ -510,6 +510,43 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             post(route, confirm, 409)
             return result
 
+    def check_web_v2_status(self, approval, expected):
+        plan = Path(approval['plan'])
+        pin = self.root / 'retained.preview'
+        pin.write_text(expected['preview-digest'])
+        pin.chmod(0o600)
+        entry = dict(deployment=approval['deployment'], organization=approval['organization'],
+                     registryDirectory=self.authority.name, registryKey=self.registry_key.name,
+                     witnessDirectory=self.witness.name, witnessKey=self.witness_key.name,
+                     exportDirectory=self.published.name, custodyDirectory=plan.parent.name, planFile=plan.name,
+                     approvalFile='copy-approval.json', approvalDigestFile='preview.digest',
+                     witnessTokenFile='preview.token', planDigestFile=pin.name)
+        route = '/api/copy-plan/status-v2'
+        selection = dict(copyPlan='preview', confirmedOffline=True)
+        paths = [plan, self.authority / 'registry.sqlite', self.witness / 'witness.sqlite']
+        before = [path.read_bytes() for path in paths]
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Statuses': {'preview': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Statuses'], ['preview'])
+            if expected['state'] == 'ready':
+                post(route, selection, 401, Authorization='Bearer invalid')
+                post(route, selection, 403, Origin='http://other-host.example')
+                post(route, selection | {'confirmedOffline': False}, 400)
+                post(route, selection | {'planDigest': expected['preview-digest']}, 400)
+                post(route, selection | {'copyPlan': '../preview'}, 400)
+                pin.write_text('0' * 64)
+                post(route, selection, 400)
+                pin.write_text(expected['preview-digest'])
+                pin.chmod(0o644)
+                post(route, selection, 400)
+                pin.chmod(0o600)
+            self.assertEqual(post(route, selection), dict(
+                state=expected['state'], witnessState=expected['witness-state'],
+                planDigest=expected['preview-digest'], registry=expected['registry'], catalog=expected['catalog']))
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
     def test_floor_two_copy_preview_and_witnessed_allocation(self):
         self.assertEqual(set(self.companion_profiles.values()), {'aes-256-gcm', 'aes-256-cbc'})
         self.assertEqual(self.companion_profiles['source.sqlite'], self.profile)
@@ -699,6 +736,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         ready = dict(state='ready', registry=planned, catalog=approval['catalog'],
                      **{'preview-digest': digest, 'witness-state': 'current'})
         self.assertEqual(accepted('--status-v2'), ready)
+        self.check_web_v2_status(approval, ready)
         denied = command('--bind-v2', current_token=witness_token)
         self.assertEqual((denied.returncode, denied.stdout), (2, b''))
         denied = command('--advance-v2-witness', approved_registry=planned)
@@ -735,6 +773,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(self.authority_files()[3], before[0][3])
         committed = ready | {'state': 'committed', 'witness-state': 'advance-required'}
         self.assertEqual(accepted('--status-v2'), committed)
+        self.check_web_v2_status(approval, committed)
         self.assertNotEqual(registry_file.read_bytes(), before[1])
         committed_registry = registry_file.read_bytes()
 
@@ -760,6 +799,7 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(accepted('--advance-v2-witness', approved_registry=planned),
                              advanced | {'witness-token': new_token})
             self.assertEqual(accepted('--commit-v2'), committed | {'witness-state': 'already-advanced'})
+            self.check_web_v2_status(approval, committed | {'witness-state': 'already-advanced'})
             self.assertEqual(accepted('--bind-v2', current_token=new_token), ready | {'state': 'bound-v2'})
             wrong = new_token[:-1] + ('0' if new_token[-1] != '0' else '1')
             for supplied in (witness_token, wrong):
