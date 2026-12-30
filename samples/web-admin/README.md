@@ -513,6 +513,23 @@ evidence. For a completed job, verify the finished state and proceed to
 witness advancement. Follow the [installation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-publication-147-phase-25)
 for recovery.
 
+## Abort a copy installation
+
+Use `copyInstallAborts` with the same entry as `copyInstallStatuses`.
+Restart the server, keep readers and writers stopped and retain the
+original evidence, approved prepared pins and current witness token.
+
+Choose **Review installation** and compare the scope, digests and pins.
+Confirm the abort and offline scope, then choose **Abort installation**.
+The worker requires a prepared journal and current witness. The CLI
+checks that the source files are original and the new target is absent.
+A successful abort preserves the staged files and releases the catalog
+block. Retain the successor catalog pin and advance the witness separately.
+
+If interrupted, check the journal with independently approved current
+pins. Follow the [installation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-copy-publication-147-phase-25)
+for recovery. Once files have moved, continue forward with completion.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
