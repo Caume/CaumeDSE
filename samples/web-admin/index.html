@@ -351,6 +351,49 @@
         <div><dt>Publication</dt><dd>Disabled</dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-v2-commit-panel" aria-labelledby="copy-v2-commit-title" hidden>
+      <h2 id="copy-v2-commit-title">Commit a V2 copy allocation</h2>
+      <form id="copy-v2-commit-form">
+        <fieldset id="copy-v2-commit-fields">
+          <label for="copy-v2-commit">Signed V2 preview</label>
+          <select id="copy-v2-commit" required></select>
+          <button type="button" id="copy-v2-commit-review">Review copy plan</button>
+          <div id="copy-v2-commit-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-v2-commit-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-v2-commit-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-v2-commit-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-v2-commit-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-v2-commit-witnessTokenFile"></dd></div>
+              <div><dt>Source map</dt><dd id="copy-v2-commit-review-sourceMap"></dd></div>
+              <div><dt>Source image</dt><dd id="copy-v2-commit-review-source"></dd></div>
+              <div><dt>Source digest</dt><dd id="copy-v2-commit-review-sourceDigest"></dd></div>
+              <div><dt>Signed preview</dt><dd id="copy-v2-commit-planFile"></dd></div>
+              <div><dt>Allocation</dt><dd id="copy-v2-commit-review-state"></dd></div>
+              <div><dt>Witness</dt><dd id="copy-v2-commit-review-witness"></dd></div>
+              <div><dt>Retained preview digest</dt><dd id="copy-v2-commit-review-digest"></dd></div>
+              <div><dt>Registry pin</dt><dd id="copy-v2-commit-review-registry"></dd></div>
+              <div><dt>Catalog pin</dt><dd id="copy-v2-commit-review-catalog"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-v2-commit-approved" required>
+              <span>I approve publishing the proposed registry pin and allocating the identifiers in this preview.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-v2-commit-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Commit allocation</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-v2-commit-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-v2-commit-result" hidden>
+        <div><dt>Allocation</dt><dd id="copy-v2-commit-state"></dd></div>
+        <div><dt>Witness</dt><dd id="copy-v2-commit-witness"></dd></div>
+        <div><dt>Preview digest</dt><dd id="copy-v2-commit-digest"></dd></div>
+        <div><dt>Registry pin</dt><dd id="copy-v2-commit-registry"></dd></div>
+        <div><dt>Catalog pin</dt><dd id="copy-v2-commit-catalog"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-commit-panel" aria-labelledby="copy-commit-title" hidden>
       <h2 id="copy-commit-title">Commit a copy plan</h2>
       <form id="copy-commit-form">

@@ -35,6 +35,7 @@ It completes a reviewed copy installation and reports the successor catalog pin.
 It aborts a prepared installation while preserving the staged files.
 It saves a schema 7 allocation preview and checks its status for the proposed registry pin.
 It checks retained V2 previews and reports allocation and witness states.
+It commits a reviewed V2 allocation and reports the registry pin for witness advancement.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
@@ -195,7 +196,7 @@ Schema 7 extends the copy plan with the following evidence shared across actions
 | Command | Action | Inputs and approval | Output and recovery |
 | --- | --- | --- | --- |
 | `context-copy-plan` | `--preview-v2` | Source password file and current witnessed floor-2 source. | The web app saves the signed allocation preview, verifies the digest and uses status to report the proposed registry and current catalog pins. |
-| `context-copy-plan` | `--status-v2`, `--commit-v2`, `--advance-v2-witness` | Allocation preview digest, and approved next registry token for advance. | The web status view verifies the retained preview and reports allocation and witness states. Commit allocates once. Advance reports the current witness token. |
+| `context-copy-plan` | `--status-v2`, `--commit-v2`, `--advance-v2-witness` | Allocation preview digest, and approved next registry token for advance. | The web status view verifies the retained preview and reports allocation and witness states. The web commit publishes the reviewed registry once. The CLI advance reports the current witness token. |
 | `context-copy-plan` | `--bind-v2`, `--stage-v2` | Current allocation witness. Stage also takes password files and unused output image path. | Reports binding or stages the protected image. Preserve the staged file and its digest before approval. |
 | `context-copy-plan` | `--approve-staged-v2`, `--verify-staged-v2` | Staged image and digest, both password files, receipt path, and digest for verify. | Approval writes a receipt. Verification rechecks it and the staged image. |
 | `context-copy-plan` | `--prepare-promotion-v2`, `--promote-v2` | Promotion evidence above. Promote additionally takes the retained intent digest. | Prepare writes the intent. Promote installs the exact image, and supports recovery with unchanged intent. |
