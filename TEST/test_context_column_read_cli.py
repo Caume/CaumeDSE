@@ -522,6 +522,44 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                      approvalFile='copy-approval.json', approvalDigestFile='preview.digest',
                      witnessTokenFile='preview.token', planDigestFile=pin.name)
 
+    def check_web_v2_advance(self, approval, expected):
+        entry = self.retained_v2_entry(approval, expected)
+        pin = self.private('approved.registry', approval['registry'].encode())
+        entry['approvedRegistryFile'] = pin.name
+        target = '/api/copy-plan/advance-v2-witness-target'
+        route = '/api/copy-plan/advance-v2-witness'
+        selection = dict(copyPlan='preview')
+        retained = self.root / entry['witnessTokenFile']
+        original = retained.read_bytes()
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Advances': {'preview': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Advances'], ['preview'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            post(target, selection, 409)
+            pin.write_text(expected['registry'])
+            review = post(target, selection)
+            self.assertEqual(review['registry'], expected['registry'])
+            self.assertEqual(review['catalog'], expected['catalog'])
+            self.assertEqual(review['planDigest'], expected['preview-digest'])
+            self.assertEqual(review['witnessState'], 'advance-required')
+            confirm = dict(selection, confirmedOffline=True, confirmedV2Advance=True, approvalId=review['approvalId'])
+            post(route, confirm, 403, Origin='http://other-host.example')
+            post(route, confirm | {'confirmedOffline': False}, 400)
+            post(route, confirm | {'confirmedV2Advance': False}, 400)
+            post(route, confirm | {'approvedRegistry': expected['registry']}, 400)
+            pin.write_text(approval['registry'])
+            post(route, confirm, 409)
+            pin.write_text(expected['registry'])
+            result = post(route, confirm)
+            post(route, confirm, 409)
+            retry = post(target, selection)
+            self.assertEqual(retry['witnessState'], 'already-advanced')
+            self.assertEqual(post(route, confirm | {'approvalId': retry['approvalId']}), result)
+            self.assertEqual(retained.read_bytes(), original)
+            return result
+
     def check_web_v2_commit(self, approval, expected):
         entry = self.retained_v2_entry(approval, expected)
         target = '/api/copy-plan/commit-v2-target'
@@ -835,8 +873,12 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(accepted('--status-v2'), committed)
             denied = command('--bind-v2', current_token=witness_token)
             self.assertEqual((denied.returncode, denied.stdout), (2, b''))
+            web_result = self.check_web_v2_advance(approval, committed)
             advanced = accepted('--advance-v2-witness', approved_registry=planned)
             new_token = advanced.pop('witness-token')
+            self.assertEqual(web_result, dict(state='witness-advanced', witnessState='current',
+                                              planDigest=digest, registry=planned, catalog=approval['catalog'],
+                                              witnessToken=new_token))
             self.assertEqual(int(new_token[:16], 16), int(witness_token[:16], 16) + 1)
             self.assertEqual(advanced, ready | {'state': 'witness-advanced'})
             self.assertEqual(accepted('--advance-v2-witness', approved_registry=planned),
