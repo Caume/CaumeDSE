@@ -97,6 +97,7 @@ function busy(value) {
   get("copy-prep-fields").disabled = value;
   get("copy-install-fields").disabled = value;
   get("copy-publication-fields").disabled = value;
+  get("copy-v2-commit-fields").disabled = value;
   get("copy-commit-fields").disabled = value;
   get("copy-install-abort-fields").disabled = value;
   get("copy-install-complete-fields").disabled = value;
@@ -194,6 +195,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const copyPreparations = catalog.copyPlanPreparations ?? [];
     const copyInstallations = catalog.copyInstallPreparations ?? [];
     const copyPublications = catalog.copyPublicationPreparations ?? [];
+    const copyV2Commits = catalog.copyV2Commits ?? [];
     const copyCommits = catalog.copyPlanCommits ?? [];
     const copyInstallAborts = catalog.copyInstallAborts ?? [];
     const copyInstallCompletions = catalog.copyInstallCompletions ?? [];
@@ -233,6 +235,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("copy-prep", copyPreparations, "Select a copy plan");
     populate("copy-install", copyInstallations, "Select a copy plan");
     populate("copy-publication", copyPublications, "Select a copy plan");
+    populate("copy-v2-commit", copyV2Commits, "Select a copy plan");
     populate("copy-commit", copyCommits, "Select a copy plan");
     populate("copy-install-abort", copyInstallAborts, "Select a copy plan");
     populate("copy-install-complete", copyInstallCompletions, "Select a copy plan");
@@ -243,6 +246,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("copy-prep-panel").hidden = copyPreparations.length === 0;
     get("copy-install-panel").hidden = copyInstallations.length === 0;
     get("copy-publication-panel").hidden = copyPublications.length === 0;
+    get("copy-v2-commit-panel").hidden = copyV2Commits.length === 0;
     get("copy-commit-panel").hidden = copyCommits.length === 0;
     get("copy-install-abort-panel").hidden = copyInstallAborts.length === 0;
     get("copy-install-complete-panel").hidden = copyInstallCompletions.length === 0;
@@ -293,6 +297,7 @@ unlockForm.addEventListener("submit", async (event) => {
         copyPreparations.length ? "copy-prep" :
         copyInstallations.length ? "copy-install" :
         copyPublications.length ? "copy-publication" :
+        copyV2Commits.length ? "copy-v2-commit" :
         copyCommits.length ? "copy-commit" :
         copyInstallAborts.length ? "copy-install-abort" :
         copyInstallCompletions.length ? "copy-install-complete" :
@@ -350,6 +355,7 @@ lock.addEventListener("click", () => {
   get("copy-prep").replaceChildren();
   get("copy-install").replaceChildren();
   get("copy-publication").replaceChildren();
+  get("copy-v2-commit").replaceChildren();
   get("copy-commit").replaceChildren();
   get("copy-install-abort").replaceChildren();
   get("copy-install-complete").replaceChildren();
@@ -360,6 +366,7 @@ lock.addEventListener("click", () => {
   get("copy-prep-panel").hidden = true;
   get("copy-install-panel").hidden = true;
   get("copy-publication-panel").hidden = true;
+  get("copy-v2-commit-panel").hidden = true;
   get("copy-commit-panel").hidden = true;
   get("copy-install-abort-panel").hidden = true;
   get("copy-install-complete-panel").hidden = true;
@@ -939,6 +946,11 @@ function bindCopyReview(prefix, action, route, confirmation) {
       } else if (action !== "prepare") {
         showCopyReceipt(`${prefix}-review`, target);
       }
+      if (action === "commit-v2") {
+        for (const name of ["source", "sourceMap", "sourceDigest"]) {
+          field(`review-${name}`).textContent = target[name];
+        }
+      }
       if (action === "advance") field("approvedRegistryFile").textContent = target.approvedRegistryFile;
       field("details").hidden = false;
     } catch (error) {
@@ -964,6 +976,7 @@ const copyReviews = [
   bindCopyReview("copy-init", "init-install", "init-install-target", "confirmedInitialization"),
   bindCopyReview("copy-v2-preview", "preview-v2", "preview-v2-target", "confirmedPreview"),
   bindCopyReview("copy-prep", "prepare", "preparation-target", "confirmedPreparation"),
+  bindCopyReview("copy-v2-commit", "commit-v2", "commit-v2-target", "confirmedV2Commit"),
   bindCopyReview("copy-commit", "commit", "commit-target", "confirmedCommit"),
   bindCopyReview("copy-install-abort", "abort-install", "install-abort-target", "confirmedInstallAbort"),
   bindCopyReview("copy-install-complete", "complete-install", "install-completion-target",
@@ -1045,6 +1058,7 @@ async function runCopyPlan(prefix, action, request) {
     "advance-install-witness": "Advancing the installation witness…",
     "prepare-install": "Preparing the installation…",
     "prepare-publication": "Preparing the publication plan…",
+    "commit-v2": "Committing the V2 allocation…",
     "status-v2": "Checking the retained V2 preview…",
     "preview-v2": "Preparing the signed V2 preview…",
     prepare: "Preparing the signed plan…", commit: "Committing the allocation…",
@@ -1081,6 +1095,7 @@ async function runCopyPlan(prefix, action, request) {
     }
     get(`${prefix}-result`).hidden = false;
     const message = action === "preview-v2" ? "Signed preview verified. Retain the digest and review the proposed registry."
+      : action === "commit-v2" ? "Allocation committed. Review the registry pin and advance the witness separately."
       : action === "advance" ? "Witness advance verified." : "Copy plan verified.";
     report(message, false, status);
   } catch (error) {

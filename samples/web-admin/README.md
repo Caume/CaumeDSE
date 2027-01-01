@@ -565,6 +565,24 @@ allocation reports whether the witness needs advancing or has already
 advanced. The check uses the signed preview even if the source image has
 moved. Keep the original evidence for recovery.
 
+## Commit a V2 copy allocation
+
+Use the [allocation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-copy-allocation-147-phase-52)
+and copy the complete `copyV2Statuses` entry into `copyV2Commits`.
+Restart the server and stop the engine and all readers and writers.
+Keep the original approval, signed preview, independently retained digest
+and original witness token.
+
+Choose **Review copy plan**. Compare the scope, source image and digest,
+preview digest, catalog and proposed registry pin with your records.
+Confirm the allocation and offline scope, then choose **Commit allocation**.
+The worker requires a ready allocation and current witness at review and
+execution. The CLI rechecks the source before publishing the registry.
+The worker verifies the returned pins and reports that witness advancement
+is required. Retain and independently approve the new registry pin before
+the separate witness advance. If the response is lost, check V2 status
+with the original evidence before proceeding.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

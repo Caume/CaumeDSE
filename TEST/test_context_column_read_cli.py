@@ -510,17 +510,58 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             post(route, confirm, 409)
             return result
 
-    def check_web_v2_status(self, approval, expected):
+    def retained_v2_entry(self, approval, expected):
         plan = Path(approval['plan'])
         pin = self.root / 'retained.preview'
         pin.write_text(expected['preview-digest'])
         pin.chmod(0o600)
-        entry = dict(deployment=approval['deployment'], organization=approval['organization'],
+        return dict(deployment=approval['deployment'], organization=approval['organization'],
                      registryDirectory=self.authority.name, registryKey=self.registry_key.name,
                      witnessDirectory=self.witness.name, witnessKey=self.witness_key.name,
                      exportDirectory=self.published.name, custodyDirectory=plan.parent.name, planFile=plan.name,
                      approvalFile='copy-approval.json', approvalDigestFile='preview.digest',
                      witnessTokenFile='preview.token', planDigestFile=pin.name)
+
+    def check_web_v2_commit(self, approval, expected):
+        entry = self.retained_v2_entry(approval, expected)
+        target = '/api/copy-plan/commit-v2-target'
+        route = '/api/copy-plan/commit-v2'
+        selection = dict(copyPlan='preview')
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Commits': {'preview': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Commits'], ['preview'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['registry'], expected['registry'])
+            self.assertEqual(review['catalog'], expected['catalog'])
+            self.assertEqual(review['planDigest'], expected['preview-digest'])
+            self.assertEqual(review['sourceDigest'], approval['sourceDigest'])
+            self.assertEqual(review['state'], 'ready')
+            confirm = dict(selection, confirmedOffline=True, confirmedV2Commit=True, approvalId=review['approvalId'])
+            post(route, confirm, 403, Origin='http://other-host.example')
+            post(route, confirm | {'confirmedOffline': False}, 400)
+            post(route, confirm | {'confirmedV2Commit': False}, 400)
+            post(route, confirm | {'registry': expected['registry']}, 400)
+            post(route, confirm | {'approvalId': 'stale'}, 409)
+            source = Path(approval['source'])
+            original = source.read_bytes()
+            source.write_bytes(original + b'changed')
+            post(route, confirm, 422)
+            source.write_bytes(original)
+            self.assertEqual(self.current(), approval['registry'])
+            result = post(route, confirm)
+            self.assertEqual(result, dict(state='committed', witnessState='advance-required',
+                                          planDigest=expected['preview-digest'], registry=expected['registry'],
+                                          catalog=expected['catalog']))
+            post(route, confirm, 409)
+            post(target, selection, 409)
+
+    def check_web_v2_status(self, approval, expected):
+        entry = self.retained_v2_entry(approval, expected)
+        plan = Path(approval['plan'])
+        pin = self.root / entry['planDigestFile']
         route = '/api/copy-plan/status-v2'
         selection = dict(copyPlan='preview', confirmedOffline=True)
         paths = [plan, self.authority / 'registry.sqlite', self.witness / 'witness.sqlite']
@@ -760,7 +801,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             source.write_bytes(image)
         self.assertEqual((self.authority_files(), registry_file.read_bytes()), before)
 
-        if Path('/dev/full').exists():
+        if self._testMethodName == 'test_floor_two_copy_preview_and_witnessed_allocation':
+            self.check_web_v2_commit(approval, ready)
+        elif Path('/dev/full').exists():
             with open('/dev/full', 'wb') as output:
                 lost = command('--commit-v2', output=output)
             self.assertEqual(lost.returncode, 1, lost.stderr)
