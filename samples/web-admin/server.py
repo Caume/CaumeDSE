@@ -63,6 +63,8 @@ COPY_ROUTES = {
     "/api/copy-plan/status": "status",
     "/api/copy-plan/init-install-target": "init-install-review",
     "/api/copy-plan/init-install": "init-install",
+    "/api/copy-plan/advance-v2-witness-target": "advance-v2-witness-review",
+    "/api/copy-plan/advance-v2-witness": "advance-v2-witness",
     "/api/copy-plan/commit-v2-target": "commit-v2-review",
     "/api/copy-plan/commit-v2": "commit-v2",
     "/api/copy-plan/status-v2": "status-v2",
@@ -108,8 +110,9 @@ COPY_CHECK_RECEIPT = re.compile(
 )
 COPY_V2_PREVIEW = re.compile(rb"state=previewed-v2\npreview-digest=([0-9a-f]{64})\n")
 COPY_V2_STATUS = re.compile(
-    rb"state=(ready|committed)\npreview-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
+    rb"state=(ready|committed|witness-advanced)\npreview-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
     rb"catalog=([0-9a-f]{80})\nwitness-state=(current|advance-required|already-advanced)\n"
+    rb"(?:witness-token=([0-9a-f]{80})\n)?"
 )
 COPY_RECEIPT = re.compile(
     rb"state=(prepared|ready|committed|witness-advanced)\nplan-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
@@ -328,7 +331,7 @@ class Workspace:
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
-                                          "copyV2Commits", "copyV2Statuses", "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
+                                          "copyV2Advances", "copyV2Commits", "copyV2Statuses", "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
                                           "copyCandidates", "copyRegistrations", "copyExports", "copyDestinations",
                                           *COPY_SCHEMA_SIX}):
             raise ValueError("invalid catalog sections")
@@ -353,7 +356,7 @@ class Workspace:
                     self.validate_column_step(filename, fields)
                 elif section in ("copyCandidates", "copyRegistrations", "copyExports", "copyDestinations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey"})
-                elif section == "copyPlanAdvances":
+                elif section in ("copyPlanAdvances", "copyV2Advances"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"approvedRegistryFile"})
                 elif section in ("copyPlans", "copyPlanCommits", "copyV2Statuses", "copyV2Commits"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS)
@@ -394,6 +397,7 @@ class Workspace:
                  *self.catalog.get("copyPlanAdvances", {}).values(),
                  *self.catalog.get("copyPlanCommits", {}).values(),
                  *self.catalog.get("copyInstallInitializations", {}).values(),
+                 *self.catalog.get("copyV2Advances", {}).values(),
                  *self.catalog.get("copyV2Commits", {}).values(),
                  *self.catalog.get("copyV2Statuses", {}).values(),
                  *self.catalog.get("copyV2Previews", {}).values(),
@@ -464,7 +468,8 @@ class Workspace:
 
     def copy_arguments(self, request, action):
         fields = {"copyPlan"}
-        confirmation = {"commit-v2": "confirmedV2Commit",
+        confirmation = {"advance-v2-witness": "confirmedV2Advance",
+                        "commit-v2": "confirmedV2Commit",
                         "preview-v2": "confirmedPreview",
                         "abort-install": "confirmedInstallAbort",
                         "complete-install": "confirmedInstallCompletion",
@@ -486,6 +491,7 @@ class Workspace:
         sections = {"destination": "copyDestinations", "export": "copyExports",
                     "registration": "copyRegistrations", "candidate": "copyCandidates",
                     "init-install": "copyInstallInitializations", "init-install-review": "copyInstallInitializations",
+                    "advance-v2-witness": "copyV2Advances", "advance-v2-witness-review": "copyV2Advances",
                     "commit-v2": "copyV2Commits", "commit-v2-review": "copyV2Commits",
                     "status-v2": "copyV2Statuses",
                     "preview-v2": "copyV2Previews", "preview-v2-review": "copyV2Previews",
@@ -520,7 +526,7 @@ class Workspace:
         paths = {"manager": self.root / entry["registryDirectory"], "witness": self.root / entry["witnessDirectory"],
                  "export": self.root / entry["exportDirectory"], "plan": plan}
         schema = 6 if publishing else COPY_CHECK_SCHEMAS.get(action, 1)
-        if section in ("copyV2Previews", "copyV2Statuses", "copyV2Commits"):
+        if section in ("copyV2Previews", "copyV2Statuses", "copyV2Commits", "copyV2Advances"):
             schema = 7
         if (not isinstance(manifest, dict) or manifest.get("schema") != schema
                 or any(manifest.get(field) != entry[field] for field in ("deployment", "organization"))
@@ -596,6 +602,9 @@ class Workspace:
             details["catalog"] = catalog
             if section == "copyInstallInitializations":
                 args.append("--init-install")
+        if section in ("copyPlanAdvances", "copyV2Advances"):
+            details["approvedRegistryFile"] = entry["approvedRegistryFile"]
+            details["approvedRegistry"] = private_hex_pin(self.root / entry["approvedRegistryFile"], 146)
         if schema == 7:
             source = manifest.get("source")
             if not isinstance(source, str) or Path(source).parent != paths["export"] or str(Path(source)) != source:
@@ -617,9 +626,6 @@ class Workspace:
             args.extend(("--preview-v2", "--password-file", str(password)))
         if section == "copyPlanPreparations":
             args.append("--prepare")
-        if section == "copyPlanAdvances":
-            details["approvedRegistryFile"] = entry["approvedRegistryFile"]
-            details["approvedRegistry"] = private_hex_pin(self.root / entry["approvedRegistryFile"], 146)
         return args, plan, details
 
     def witness_arguments(self, request, command):
@@ -1128,6 +1134,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyInstallInitializations" in catalog:
                     releases["copyInstallInitializations"] = sorted(catalog["copyInstallInitializations"])
+                if "copyV2Advances" in catalog:
+                    releases["copyV2Advances"] = sorted(catalog["copyV2Advances"])
                 if "copyV2Commits" in catalog:
                     releases["copyV2Commits"] = sorted(catalog["copyV2Commits"])
                 if "copyV2Statuses" in catalog:
@@ -1387,11 +1395,18 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="A prepared installation and a current witness are required.")
                 return
             details.update(current)
-        if operation == "commit-v2":
+        if operation in ("commit-v2", "advance-v2-witness"):
             current = self.copy_receipt(workspace, argv, "status-v2")
             if current is None:
                 return
-            if current["catalog"] != details["catalog"] or current["state"] != "ready":
+            if current["catalog"] != details["catalog"]:
+                self.reply(409, error="The catalog differs from the approved V2 preview.")
+                return
+            if operation == "advance-v2-witness" and (current["state"] != "committed"
+                                                      or current["registry"] != details["approvedRegistry"]):
+                self.reply(409, error="Advance requires a committed V2 allocation and its independently approved registry.")
+                return
+            if operation == "commit-v2" and current["state"] != "ready":
                 self.reply(409, error="Commit requires a ready V2 allocation. Check its retained status.")
                 return
             details.update(current)
@@ -1425,6 +1440,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             if action in ("advance-install-witness", *INSTALL_OUTCOMES):
                 argv[argv.index("--install-status")] = f"--{action}"
+            if action == "advance-v2-witness":
+                argv[-1] = "--advance-v2-witness"
+                argv.extend(("--approved-registry", details["approvedRegistry"]))
             if action == "commit-v2":
                 argv[-1] = "--commit-v2"
             if action == "commit":
@@ -1438,6 +1456,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if (action in ("init-install", "prepare-install")
                 and int(result["catalog"][:16], 16) != int(details["catalog"][:16], 16) + 1):
             self.reply(502, error="Unexpected catalog revision. Inspect the authority before proceeding.")
+            return
+        if action == "advance-v2-witness" and any(result[key] != details[key] for key in ("registry", "catalog")):
+            self.reply(502, error="The V2 witness receipt differs from the review. Check status before proceeding.")
             return
         if action == "commit-v2" and (result["state"] != "committed" or result["witnessState"] != "advance-required"
                                       or any(result[key] != details[key] for key in ("registry", "catalog"))):
@@ -1484,14 +1505,23 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
-        if action in ("status-v2", "commit-v2"):
+        if action in ("status-v2", "commit-v2", "advance-v2-witness"):
             receipt = COPY_V2_STATUS.fullmatch(stdout)
+            advancing = action == "advance-v2-witness"
             if (not receipt or receipt[2].decode("ascii") != argv[argv.index("--plan-digest") + 1]
-                    or (receipt[1] == b"ready") != (receipt[5] == b"current")):
+                    or (receipt[1] == b"witness-advanced") != advancing or bool(receipt[6]) != advancing
+                    or (receipt[1] != b"committed") != (receipt[5] == b"current")):
                 self.reply(502, error="Unexpected V2 status. Inspect the signed preview on the host.")
                 return None
-            state, digest, registry, catalog, witness = (value.decode("ascii") for value in receipt.groups())
-            return dict(state=state, planDigest=digest, registry=registry, catalog=catalog, witnessState=witness)
+            state, digest, registry, catalog, witness = (value.decode("ascii") for value in receipt.groups()[:5])
+            result = dict(state=state, planDigest=digest, registry=registry, catalog=catalog, witnessState=witness)
+            if advancing:
+                token = argv[argv.index("--retained-witness-token") + 1]
+                if int(receipt[6][:16], 16) != int(token[:16], 16) + 1:
+                    self.reply(502, error="Unexpected V2 witness revision. Inspect the authority on the host.")
+                    return None
+                result["witnessToken"] = receipt[6].decode("ascii")
+            return result
         if action == "preview-v2":
             receipt = COPY_V2_PREVIEW.fullmatch(stdout)
             if not receipt:

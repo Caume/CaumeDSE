@@ -583,6 +583,25 @@ is required. Retain and independently approve the new registry pin before
 the separate witness advance. If the response is lost, check V2 status
 with the original evidence before proceeding.
 
+## Advance the V2 allocation witness
+
+Copy the `copyV2Statuses` entry into `copyV2Advances` and add
+`"approvedRegistryFile": "approved.registry"`. Store the independently
+reviewed committed registry pin as 146 lowercase hex characters in that
+private file. Keep the original preview, approval, digest and witness token.
+Restart the server and stop the engine and all readers and writers.
+
+Choose **Review allocation** and compare the committed state, preview
+digest, registry and catalog pins with your records. Confirm the advance
+and offline scope, then choose **Advance witness**. The worker checks the
+approved pin against the committed allocation before running
+`--advance-v2-witness`. Retain the returned token independently for binding
+and staging. Keep the original token for the signed preview.
+
+If the response is lost, review again with the same evidence. An already
+advanced witness returns the same token on explicit retry. See the
+[allocation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-copy-allocation-147-phase-52).
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
