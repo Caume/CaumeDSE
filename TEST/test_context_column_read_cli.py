@@ -1004,6 +1004,44 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual(tuple(path.read_bytes() for path in files), before)
         self.check_floor_two_image_copy(approval, current_token, original_token, command, target_args)
 
+    def web_stage_v2(self, approval, output, key):
+        digest = hashlib.sha256(Path(approval['plan']).read_bytes()).hexdigest()
+        entry = self.retained_v2_entry(approval, {'preview-digest': digest})
+        entry.update(currentWitnessTokenFile='current.token', passwordFile=self.password_file.name,
+                     targetPasswordFile=key.name, outputImage=output.name)
+        target = '/api/copy-plan/stage-v2-target'
+        route = '/api/copy-plan/stage-v2'
+        selection = dict(copyPlan='stage')
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Stages': {'stage': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Stages'], ['stage'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['outputImage'], 'preview-control/staged.sqlite')
+            self.assertEqual(review['state'], 'bound-v2')
+            self.assertEqual(review['planDigest'], digest)
+            self.assertEqual(review['registry'], self.current())
+            self.assertEqual(review['sourceDigest'], approval['sourceDigest'])
+            self.assertNotIn('destination-test-password', json.dumps(review))
+            confirm = dict(selection, confirmedOffline=True, confirmedV2Stage=True, approvalId=review['approvalId'])
+            post(route, confirm, 403, Origin='http://other-host.example')
+            post(route, confirm | {'confirmedOffline': False}, 400)
+            post(route, confirm | {'confirmedV2Stage': False}, 400)
+            post(route, confirm | {'outputImage': 'other'}, 400)
+            original = key.read_bytes()
+            key.write_bytes(b'changed')
+            post(route, confirm, 409)
+            key.write_bytes(original)
+            confirm['approvalId'] = post(target, selection)['approvalId']
+            output.symlink_to('missing')
+            post(route, confirm, 409)
+            output.unlink()
+            result = post(route, confirm)
+            post(route, confirm, 409)
+            return result
+
     def check_floor_two_image_copy(self, approval, current_token, original_token, run_plan, target_args):
         source = Path(approval['source'])
         output = Path(approval['plan']).with_name('staged.sqlite')
@@ -1033,11 +1071,10 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertEqual((rejected.returncode, rejected.stdout), (1, b''))
         self.assertFalse(output.exists())
         sidecar.unlink()
-        ready = stage()
-        self.assertEqual(ready.returncode, 0, ready.stderr)
+        ready = self.web_stage_v2(approval, output, key)
         data = output.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
-        self.assertEqual((ready.stdout, ready.stderr), (f'state=staged-v2\nimage-digest={digest}\n'.encode(), b''))
+        self.assertEqual(ready, dict(state='staged-v2', imageDigest=digest))
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)
         with closing(sqlite3.connect(output.as_uri() + '?mode=ro', uri=True)) as dst, \
              closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src:
