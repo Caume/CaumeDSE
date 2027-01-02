@@ -656,6 +656,21 @@ After a lost response, review the existing receipt digest and retry with
 the original evidence. The CLI rechecks both images and preserves an
 exact receipt. Use a new path for a different approval.
 
+## Verify a staged V2 image
+
+Follow the [receipt runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-v2-image-receipts-147-phase-55).
+Copy the `copyV2Approvals` entry into `copyV2Verifications` and add
+`"receiptDigestFile": "receipt.digest"`. Store the independently
+retained receipt SHA-256 as 64 lowercase hex characters in that private
+file. Keep both password files, both witness tokens and the original
+approval, preview, staged image and receipt. Restart the server.
+
+Stop the engine and all readers and writers. Select the approved image,
+confirm offline access and choose **Verify image and receipt**. The worker
+checks the retained digests and runs `--verify-staged-v2`. The CLI
+authenticates the receipt and compares the source and staged images.
+The view reports both digests. Verification leaves the files in place.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

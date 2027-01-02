@@ -112,6 +112,7 @@ function busy(value) {
   get("copy-candidate-fields").disabled = value;
   get("copy-registration-fields").disabled = value;
   get("copy-export-fields").disabled = value;
+  get("copy-v2-verify-fields").disabled = value;
   get("copy-install-check-fields").disabled = value;
   get("copy-publication-check-fields").disabled = value;
   get("copy-destination-fields").disabled = value;
@@ -214,6 +215,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const copyCandidates = catalog.copyCandidates ?? [];
     const copyRegistrations = catalog.copyRegistrations ?? [];
     const copyExports = catalog.copyExports ?? [];
+    const copyV2Verifications = catalog.copyV2Verifications ?? [];
     const copyInstallChecks = catalog.copyInstallStatuses ?? [];
     const copyPublicationChecks = catalog.copyPublications ?? [];
     const copyDestinations = catalog.copyDestinations ?? [];
@@ -272,6 +274,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("copy-candidate", copyCandidates, "Select a candidate");
     populate("copy-registration", copyRegistrations, "Select a registration");
     populate("copy-export", copyExports, "Select an export");
+    populate("copy-v2-verify", copyV2Verifications, "Select a copy plan");
     populate("copy-install-check", copyInstallChecks, "Select a copy plan");
     populate("copy-publication-check", copyPublicationChecks, "Select a copy plan");
     populate("copy-destination", copyDestinations, "Select a destination");
@@ -281,6 +284,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get("copy-candidate-panel").hidden = copyCandidates.length === 0;
     get("copy-registration-panel").hidden = copyRegistrations.length === 0;
     get("copy-export-panel").hidden = copyExports.length === 0;
+    get("copy-v2-verify-panel").hidden = copyV2Verifications.length === 0;
     get("copy-install-check-panel").hidden = copyInstallChecks.length === 0;
     get("copy-publication-check-panel").hidden = copyPublicationChecks.length === 0;
     get("copy-destination-panel").hidden = copyDestinations.length === 0;
@@ -328,6 +332,7 @@ unlockForm.addEventListener("submit", async (event) => {
         copyCandidates.length ? "copy-candidate" :
         copyRegistrations.length ? "copy-registration" :
         copyExports.length ? "copy-export" :
+        copyV2Verifications.length ? "copy-v2-verify" :
         copyInstallChecks.length ? "copy-install-check" :
         copyPublicationChecks.length ? "copy-publication-check" :
         copyDestinations.length ? "copy-destination" :
@@ -408,6 +413,7 @@ lock.addEventListener("click", () => {
   get("copy-candidate").replaceChildren();
   get("copy-registration").replaceChildren();
   get("copy-export").replaceChildren();
+  get("copy-v2-verify").replaceChildren();
   get("copy-install-check").replaceChildren();
   get("copy-publication-check").replaceChildren();
   get("copy-destination").replaceChildren();
@@ -417,6 +423,7 @@ lock.addEventListener("click", () => {
   get("copy-candidate-panel").hidden = true;
   get("copy-registration-panel").hidden = true;
   get("copy-export-panel").hidden = true;
+  get("copy-v2-verify-panel").hidden = true;
   get("copy-install-check-panel").hidden = true;
   get("copy-publication-check-panel").hidden = true;
   get("copy-destination-panel").hidden = true;
@@ -1029,7 +1036,10 @@ const copyReviews = [
 
 function bindCopyCheck(action, progress, success, route = `check-${action}`) {
   const values = {};
-  if (action === "install-check") {
+  if (action === "v2-verify") {
+    values.image = "imageDigest";
+    values.receipt = "receiptDigest";
+  } else if (action === "install-check") {
     values.state = "state";
     values.catalog = "catalog";
     values.witness = "witnessState";
@@ -1077,6 +1087,8 @@ const copyChecks = [
   bindCopyCheck("candidate", "Checking candidate cells…", "Legacy candidate verified."),
   bindCopyCheck("registration", "Checking source registration…", "Source registration verified."),
   bindCopyCheck("export", "Checking export inventory and file MACs…", "Source export verified."),
+  bindCopyCheck("v2-verify", "Checking staged image and receipt…", "Staged image and receipt verified.",
+                "verify-staged-v2"),
   bindCopyCheck("install-check", "Checking installation…", "Installation journal verified.", "install-status"),
   bindCopyCheck("publication-check", "Checking publication plan…", "Publication plan is current.",
                 "publication-status"),

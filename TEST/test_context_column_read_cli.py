@@ -1115,13 +1115,19 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.check_floor_two_image_receipt(approval, current_token, original_token, key, target_password, output, digest,
                                           run_plan, target_args)
 
-    def web_approve_v2(self, approval, key, image, image_digest, receipt):
+    def web_image_entry(self, approval, key, image, receipt):
         digest = hashlib.sha256(Path(approval['plan']).read_bytes()).hexdigest()
         entry = self.retained_v2_entry(approval, {'preview-digest': digest})
-        pin = self.private('image.digest', image_digest.encode())
+        pin = self.root / 'image.digest'
         entry.update(currentWitnessTokenFile='current.token', passwordFile=self.password_file.name,
                      targetPasswordFile=key.name, stagedImage=image.name, imageDigestFile=pin.name,
                      imageReceipt=receipt.name)
+        return entry
+
+    def web_approve_v2(self, approval, key, image, image_digest, receipt):
+        pin = self.private('image.digest', image_digest.encode())
+        entry = self.web_image_entry(approval, key, image, receipt)
+        digest = hashlib.sha256(Path(approval['plan']).read_bytes()).hexdigest()
         target = '/api/copy-plan/approve-staged-v2-target'
         route = '/api/copy-plan/approve-staged-v2'
         selection = dict(copyPlan='approval')
@@ -1167,6 +1173,43 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             self.assertEqual(retry['existingReceiptDigest'], result['receiptDigest'])
             self.assertEqual(post(route, confirm | {'approvalId': retry['approvalId']}), result)
             self.assertEqual((receipt.stat().st_ino, receipt.read_bytes()), before)
+
+    def web_verify_v2(self, approval, key, image, image_digest, receipt, receipt_digest):
+        entry = self.web_image_entry(approval, key, image, receipt)
+        pin = self.private('receipt.digest', receipt_digest.encode())
+        entry['receiptDigestFile'] = pin.name
+        route = '/api/copy-plan/verify-staged-v2'
+        selection = dict(copyPlan='verify', confirmedOffline=True)
+        paths = [image, receipt, Path(approval['plan']), self.authority / 'registry.sqlite',
+                 self.witness / 'witness.sqlite']
+        before = [(path.stat().st_ino, path.read_bytes()) for path in paths]
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Verifications': {'verify': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Verifications'], ['verify'])
+            post(route, selection, 401, Authorization='Bearer invalid')
+            post(route, selection, 403, Origin='http://other-host.example')
+            post(route, selection | {'confirmedOffline': False}, 400)
+            post(route, selection | {'receiptDigest': receipt_digest}, 400)
+            post(route, selection | {'copyPlan': '../verify'}, 400)
+            pin.write_text('0' * 64)
+            post(route, selection, 400)
+            pin.write_text(receipt_digest)
+            pin.chmod(0o644)
+            post(route, selection, 400)
+            pin.chmod(0o600)
+            receipt.write_bytes(before[1][1] + b'changed')
+            post(route, selection, 400)
+            pin.write_text(hashlib.sha256(receipt.read_bytes()).hexdigest())
+            post(route, selection, 422)
+            receipt.write_bytes(before[1][1])
+            pin.write_text(receipt_digest)
+            result = post(route, selection)
+            self.assertEqual(result, dict(state='verified-v2-image', receiptDigest=receipt_digest,
+                                          imageDigest=image_digest))
+            self.assertEqual(post(route, selection), result)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in paths], before)
 
     def check_floor_two_image_receipt(self, approval, current_token, original_token, key, target_password, image, image_digest,
                                      run_plan, target_args):
@@ -1216,6 +1259,8 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         receipt_digest = hashlib.sha256(encoded).hexdigest()
         self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
         receipt_inode = receipt.stat().st_ino
+        if self._testMethodName == 'test_floor_two_copy_preview_and_witnessed_allocation':
+            self.web_verify_v2(approval, key, image, image_digest, receipt, receipt_digest)
         for result, state in ((check(), 'approved-v2-image'),
                               (check('--verify-staged-v2', receipt_digest=receipt_digest), 'verified-v2-image')):
             self.assertEqual((result.returncode, result.stdout, result.stderr),
