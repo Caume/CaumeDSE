@@ -41,6 +41,7 @@ It verifies the V2 target binding using the original and current witness tokens.
 It stages a protected V2 image and verifies its saved digest.
 It approves a staged V2 image and verifies the saved receipt digest.
 It verifies the staged image and receipt against independently retained digests.
+It prepares a signed V2 promotion intent and verifies its saved digest.
 Other command mappings remain open under TODO #156.
 
 Run `caumedse-admin --help` for `reprotect-columnfile` and the command list.
@@ -204,7 +205,7 @@ Schema 7 extends the copy plan with the following evidence shared across actions
 | `context-copy-plan` | `--status-v2`, `--commit-v2`, `--advance-v2-witness` | Allocation preview digest, and approved next registry token for advance. | The web status view verifies the retained preview and reports allocation and witness states. The web commit publishes the reviewed registry once. The web advance verifies the independently approved registry pin and reports the current witness token, including on retry. |
 | `context-copy-plan` | `--bind-v2`, `--stage-v2` | Current allocation witness. Stage also takes password files and unused output image path. | The web app verifies the binding and reports the registry and catalog pins. The web app stages the protected image after review and verifies its digest. Preserve the staged file and its digest before approval. |
 | `context-copy-plan` | `--approve-staged-v2`, `--verify-staged-v2` | Staged image and digest, both password files, receipt path, and digest for verify. | The web app approves the image and checks the saved receipt digest. The web verification checks both retained digests and revalidates the receipt and staged image. |
-| `context-copy-plan` | `--prepare-promotion-v2`, `--promote-v2` | Promotion evidence above. Promote additionally takes the retained intent digest. | Prepare writes the intent. Promote installs the exact image, and supports recovery with unchanged intent. |
+| `context-copy-plan` | `--prepare-promotion-v2`, `--promote-v2` | Promotion evidence above. Promote additionally takes the retained intent digest. | The web app prepares the intent and verifies its digest. The CLI promotes the exact image and supports recovery with unchanged intent. |
 | `context-copy-plan` | `--preview-v2-catalog`, `--status-v2-catalog`, `--commit-v2-catalog`, `--advance-v2-catalog-witness` | Promotion and catalog evidence above, including the original allocation acknowledgment. | Preview saves a signed catalog request. Status reports progress. Commit adds map, and advance reports witness acknowledgment. |
 | `context-copy-plan` | `--read-v2-copy` | Committed catalog pins, catalog witness token, target password, table, positive row, and field. | Verified cell bytes. |
 | `context-copy-plan` | `--preview-v2-registration`, `--apply-v2-registration`, `--prepare-v2-live-read`, `--retire-v2-registration` | Registration evidence above. After preview, use the reviewed registration digest for the intended step. Live preparation and retirement require the present-row approval. | Preview reports the digest. Apply/retire report exact registration effect. Live preparation reports an HTTPS reader digest. |
