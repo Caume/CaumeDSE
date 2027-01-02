@@ -237,6 +237,50 @@
         <div><dt>Image digest to retain independently</dt><dd id="copy-v2-stage-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-v2-approval-panel" aria-labelledby="copy-v2-approval-title" hidden>
+      <h2 id="copy-v2-approval-title">Approve a staged V2 image</h2>
+      <form id="copy-v2-approval-form">
+        <fieldset id="copy-v2-approval-fields">
+          <label for="copy-v2-approval">Staged copy</label>
+          <select id="copy-v2-approval" required></select>
+          <button type="button" id="copy-v2-approval-review">Review staged image</button>
+          <div id="copy-v2-approval-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-v2-approval-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-v2-approval-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-v2-approval-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-v2-approval-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-v2-approval-witnessTokenFile"></dd></div>
+              <div><dt>Source map</dt><dd id="copy-v2-approval-review-sourceMap"></dd></div>
+              <div><dt>Source image</dt><dd id="copy-v2-approval-review-source"></dd></div>
+              <div><dt>Source digest</dt><dd id="copy-v2-approval-review-sourceDigest"></dd></div>
+              <div><dt>Source password file</dt><dd id="copy-v2-approval-review-passwordFile"></dd></div>
+              <div><dt>Target password file</dt><dd id="copy-v2-approval-review-targetPasswordFile"></dd></div>
+              <div><dt>Current witness token file</dt><dd id="copy-v2-approval-review-currentWitnessTokenFile"></dd></div>
+              <div><dt>Preview digest</dt><dd id="copy-v2-approval-review-planDigest"></dd></div>
+              <div><dt>Staged image</dt><dd id="copy-v2-approval-review-stagedImage"></dd></div>
+              <div><dt>Retained image digest</dt><dd id="copy-v2-approval-review-imageDigest"></dd></div>
+              <div><dt>Receipt destination</dt><dd id="copy-v2-approval-review-imageReceipt"></dd></div>
+              <div><dt>Existing receipt digest</dt><dd id="copy-v2-approval-existingReceipt"></dd></div>
+              <div><dt>Current registry pin</dt><dd id="copy-v2-approval-review-registry"></dd></div>
+              <div><dt>Current catalog pin</dt><dd id="copy-v2-approval-review-catalog"></dd></div>
+              <div><dt>Signed preview</dt><dd id="copy-v2-approval-planFile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-v2-approval-approved" required>
+              <span>I approve this staged image and authorize saving its receipt.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-v2-approval-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Approve image</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-v2-approval-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-v2-approval-result" hidden>
+        <div><dt>Receipt digest to retain independently</dt><dd id="copy-v2-approval-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-v2-preview-panel" aria-labelledby="copy-v2-preview-title" hidden>
       <h2 id="copy-v2-preview-title">Preview a V2 copy allocation</h2>
       <form id="copy-v2-preview-form">
