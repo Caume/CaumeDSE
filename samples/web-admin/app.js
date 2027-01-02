@@ -93,6 +93,7 @@ function busy(value) {
   get("storage-fields").disabled = value;
   get("witness-fields").disabled = value;
   get("copy-init-fields").disabled = value;
+  get("copy-v2-promotion-prep-fields").disabled = value;
   get("copy-v2-approval-fields").disabled = value;
   get("copy-v2-stage-fields").disabled = value;
   get("copy-v2-preview-fields").disabled = value;
@@ -196,6 +197,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const exports = catalog.storageExports ?? [];
     const witnesses = catalog.witnessCheckpoints ?? [];
     const copyInitializations = catalog.copyInstallInitializations ?? [];
+    const copyV2PromotionPreparations = catalog.copyV2PromotionPreparations ?? [];
     const copyV2Approvals = catalog.copyV2Approvals ?? [];
     const copyV2Stages = catalog.copyV2Stages ?? [];
     const copyV2Previews = catalog.copyV2Previews ?? [];
@@ -241,6 +243,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("storageTargetProfile", catalog.profiles, "Select the intended profile");
     get("storage-panel").hidden = exports.length === 0;
     populate("copy-init", copyInitializations, "Select a copy plan");
+    populate("copy-v2-promotion-prep", copyV2PromotionPreparations, "Select a copy plan");
     populate("copy-v2-approval", copyV2Approvals, "Select a copy plan");
     populate("copy-v2-stage", copyV2Stages, "Select a copy plan");
     populate("copy-v2-preview", copyV2Previews, "Select a copy plan");
@@ -255,6 +258,7 @@ unlockForm.addEventListener("submit", async (event) => {
     populate("copy-v2-advance", copyV2Advances, "Select a copy plan");
     populate("copy-advance", copyAdvances, "Select a copy plan");
     get("copy-init-panel").hidden = copyInitializations.length === 0;
+    get("copy-v2-promotion-prep-panel").hidden = copyV2PromotionPreparations.length === 0;
     get("copy-v2-approval-panel").hidden = copyV2Approvals.length === 0;
     get("copy-v2-stage-panel").hidden = copyV2Stages.length === 0;
     get("copy-v2-preview-panel").hidden = copyV2Previews.length === 0;
@@ -313,6 +317,7 @@ unlockForm.addEventListener("submit", async (event) => {
     get(catalog.databases.length ? "database" : exports.length ? "storageExport" :
         witnesses.length ? "witness-checkpoint" :
         copyInitializations.length ? "copy-init" :
+        copyV2PromotionPreparations.length ? "copy-v2-promotion-prep" :
         copyV2Approvals.length ? "copy-v2-approval" :
         copyV2Stages.length ? "copy-v2-stage" :
         copyV2Previews.length ? "copy-v2-preview" :
@@ -376,6 +381,7 @@ lock.addEventListener("click", () => {
   clearWitnessPreview();
   for (const reset of copyReviews) reset();
   get("copy-init").replaceChildren();
+  get("copy-v2-promotion-prep").replaceChildren();
   get("copy-v2-approval").replaceChildren();
   get("copy-v2-stage").replaceChildren();
   get("copy-v2-preview").replaceChildren();
@@ -390,6 +396,7 @@ lock.addEventListener("click", () => {
   get("copy-v2-advance").replaceChildren();
   get("copy-advance").replaceChildren();
   get("copy-init-panel").hidden = true;
+  get("copy-v2-promotion-prep-panel").hidden = true;
   get("copy-v2-approval-panel").hidden = true;
   get("copy-v2-stage-panel").hidden = true;
   get("copy-v2-preview-panel").hidden = true;
@@ -960,7 +967,14 @@ function bindCopyReview(prefix, action, route, confirmation) {
       for (const name of ["deployment", "organization", "approvalFile", "approvalDigest", "witnessTokenFile", "planFile"]) {
         field(name).textContent = target[name];
       }
-      if (action === "stage-v2" || action === "approve-staged-v2") {
+      if (action === "prepare-promotion-v2") {
+        for (const name of ["source", "sourceMap", "sourceDigest", "currentWitnessTokenFile", "planDigest",
+                            "stagedImage", "imageDigest", "imageReceipt", "receiptDigest", "destinationImage",
+                            "promotionIntent", "registry", "catalog"]) {
+          field(`review-${name}`).textContent = target[name];
+        }
+        field("existingIntent").textContent = target.existingIntentDigest ?? "New intent";
+      } else if (action === "stage-v2" || action === "approve-staged-v2") {
         const imageFields = action === "stage-v2" ? ["outputImage"] : ["stagedImage", "imageDigest", "imageReceipt"];
         if (action === "approve-staged-v2") {
           field("existingReceipt").textContent = target.existingReceiptDigest ?? "New receipt";
@@ -1019,6 +1033,8 @@ const copyReviews = [
   bindCopyReview("copy-install", "prepare-install", "install-preparation-target", "confirmedInstallPreparation"),
   bindCopyReview("copy-publication", "prepare-publication", "publication-target", "confirmedPublication"),
   bindCopyReview("copy-init", "init-install", "init-install-target", "confirmedInitialization"),
+  bindCopyReview("copy-v2-promotion-prep", "prepare-promotion-v2", "prepare-promotion-v2-target",
+                 "confirmedV2PromotionPreparation"),
   bindCopyReview("copy-v2-approval", "approve-staged-v2", "approve-staged-v2-target", "confirmedV2Approval"),
   bindCopyReview("copy-v2-stage", "stage-v2", "stage-v2-target", "confirmedV2Stage"),
   bindCopyReview("copy-v2-preview", "preview-v2", "preview-v2-target", "confirmedPreview"),
@@ -1115,6 +1131,7 @@ async function runCopyPlan(prefix, action, request) {
     "commit-v2": "Committing the V2 allocation…",
     "bind-v2": "Checking the V2 target binding…",
     "status-v2": "Checking the retained V2 preview…",
+    "prepare-promotion-v2": "Preparing the promotion intent…",
     "approve-staged-v2": "Approving the staged image…",
     "stage-v2": "Staging the protected V2 image…",
     "preview-v2": "Preparing the signed V2 preview…",
@@ -1142,6 +1159,12 @@ async function runCopyPlan(prefix, action, request) {
       get("copy-install-advance-catalog").textContent = result.catalog;
       get("copy-install-advance-result").hidden = false;
       report("Witness current. Retain the token independently before proceeding.", false, status);
+      return;
+    }
+    if (action === "prepare-promotion-v2") {
+      get("copy-v2-promotion-prep-digest").textContent = result.intentDigest;
+      get("copy-v2-promotion-prep-result").hidden = false;
+      report("Promotion intent verified. Retain its digest independently before promotion.", false, status);
       return;
     }
     if (action === "approve-staged-v2") {

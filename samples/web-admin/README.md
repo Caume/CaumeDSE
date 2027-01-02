@@ -671,6 +671,25 @@ checks the retained digests and runs `--verify-staged-v2`. The CLI
 authenticates the receipt and compares the source and staged images.
 The view reports both digests. Verification leaves the files in place.
 
+## Prepare V2 image promotion
+
+Follow the [promotion runbook](../../HERRADURAKEX_AT_REST_PLAN.md#guarded-floor-2-v2-image-promotion-147-phase-56).
+Copy the `copyV2Verifications` entry into `copyV2PromotionPreparations`
+and remove both password fields. Add `"destinationDirectory": "promotion-custody"`,
+`"destinationImage": "copy.sqlite"` and `"promotionIntent": "promotion.intent"`.
+Create the private destination directory in the workspace root on the same
+filesystem as the preview custody directory. Keep the image, receipt and intent
+in preview custody. Leave the destination and its SQLite sidecars absent.
+Restart the server.
+
+Stop the engine and all readers and writers. Choose **Review promotion**
+and compare the retained digests, pins, staged image, destination and
+intent path. Confirm the intent and offline scope, then choose **Prepare
+intent**. The worker runs `--prepare-promotion-v2` and verifies the saved
+intent digest. The image stays staged. Retain the digest independently
+before promotion. After a lost response, review the existing intent and
+retry with the same evidence while the image is still staged.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

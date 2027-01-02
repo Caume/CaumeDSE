@@ -1281,6 +1281,58 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.check_floor_two_image_promotion(approval, current_token, original_token, image, image_digest,
                                             receipt, receipt_digest, key, run_plan)
 
+    def web_prepare_promotion(self, approval, image, receipt, destination, intent):
+        digest = hashlib.sha256(Path(approval['plan']).read_bytes()).hexdigest()
+        entry = self.retained_v2_entry(approval, {'preview-digest': digest})
+        entry.update(currentWitnessTokenFile='current.token', stagedImage=image.name, imageDigestFile='image.digest',
+                     imageReceipt=receipt.name, receiptDigestFile='receipt.digest',
+                     destinationDirectory=destination.parent.name, destinationImage=destination.name,
+                     promotionIntent=intent.name)
+        target = '/api/copy-plan/prepare-promotion-v2-target'
+        route = '/api/copy-plan/prepare-promotion-v2'
+        selection = dict(copyPlan='promotion')
+        catalog = {'copyV2PromotionPreparations': {'promotion': entry}}
+        with serve_web_admin(self, self.root, ADMIN, catalog) as (request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2PromotionPreparations'], ['promotion'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['destinationImage'], 'promotion-custody/copy.sqlite')
+            self.assertEqual(review['promotionIntent'], 'preview-control/promotion.intent')
+            self.assertEqual(review['receiptDigest'], hashlib.sha256(receipt.read_bytes()).hexdigest())
+            self.assertEqual(review['imageDigest'], hashlib.sha256(image.read_bytes()).hexdigest())
+            self.assertEqual(review['registry'], self.current())
+            confirm = dict(selection, confirmedOffline=True, confirmedV2PromotionPreparation=True,
+                           approvalId=review['approvalId'])
+            post(route, confirm, 403, Origin='http://other-host.example')
+            post(route, confirm | {'confirmedOffline': False}, 400)
+            post(route, confirm | {'confirmedV2PromotionPreparation': False}, 400)
+            post(route, confirm | {'destinationImage': 'other'}, 400)
+            post(route, confirm | {'approvalId': 'stale'}, 409)
+            destination.symlink_to('missing')
+            post(route, confirm, 400)
+            destination.unlink()
+            sidecar = self.private('promotion-custody/copy.sqlite-wal', b'occupied')
+            post(route, confirm, 400)
+            sidecar.unlink()
+            pin = self.root / 'receipt.digest'
+            original = pin.read_bytes()
+            pin.write_text('0' * 64)
+            post(route, confirm, 400)
+            pin.write_bytes(original)
+            self.assertFalse(intent.exists())
+            result = post(route, confirm)
+            self.assertEqual(result, dict(state='promotion-prepared-v2',
+                                          intentDigest=hashlib.sha256(intent.read_bytes()).hexdigest()))
+            self.assertFalse(destination.exists())
+            post(route, confirm, 409)
+            before = intent.stat().st_ino, intent.read_bytes()
+            retry = post(target, selection)
+            self.assertEqual(retry['existingIntentDigest'], result['intentDigest'])
+            self.assertEqual(post(route, confirm | {'approvalId': retry['approvalId']}), result)
+            self.assertEqual((intent.stat().st_ino, intent.read_bytes()), before)
+
     def check_floor_two_image_promotion(self, approval, current_token, original_token, image, image_digest,
                                        receipt, receipt_digest, target_password_file, run_plan):
         custody = self.root / 'promotion-custody'
@@ -1319,7 +1371,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.assertFalse(intent.exists())
         self.assertFalse(destination.exists())
 
-        if Path('/dev/full').exists():
+        if self._testMethodName == 'test_floor_two_copy_preview_and_witnessed_allocation':
+            self.web_prepare_promotion(approval, image, receipt, destination, intent)
+        elif Path('/dev/full').exists():
             with open('/dev/full', 'wb') as sink:
                 lost = command(output=sink)
             self.assertEqual(lost.returncode, 1, lost.stderr)

@@ -281,6 +281,51 @@
         <div><dt>Receipt digest to retain independently</dt><dd id="copy-v2-approval-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-v2-promotion-prep-panel" aria-labelledby="copy-v2-promotion-prep-title" hidden>
+      <h2 id="copy-v2-promotion-prep-title">Prepare V2 image promotion</h2>
+      <form id="copy-v2-promotion-prep-form">
+        <fieldset id="copy-v2-promotion-prep-fields">
+          <label for="copy-v2-promotion-prep">Staged copy</label>
+          <select id="copy-v2-promotion-prep" required></select>
+          <button type="button" id="copy-v2-promotion-prep-review">Review promotion</button>
+          <div id="copy-v2-promotion-prep-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-v2-promotion-prep-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-v2-promotion-prep-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-v2-promotion-prep-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-v2-promotion-prep-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-v2-promotion-prep-witnessTokenFile"></dd></div>
+              <div><dt>Source map</dt><dd id="copy-v2-promotion-prep-review-sourceMap"></dd></div>
+              <div><dt>Source image</dt><dd id="copy-v2-promotion-prep-review-source"></dd></div>
+              <div><dt>Source digest</dt><dd id="copy-v2-promotion-prep-review-sourceDigest"></dd></div>
+              <div><dt>Current witness token file</dt><dd id="copy-v2-promotion-prep-review-currentWitnessTokenFile"></dd></div>
+              <div><dt>Preview digest</dt><dd id="copy-v2-promotion-prep-review-planDigest"></dd></div>
+              <div><dt>Staged image</dt><dd id="copy-v2-promotion-prep-review-stagedImage"></dd></div>
+              <div><dt>Retained image digest</dt><dd id="copy-v2-promotion-prep-review-imageDigest"></dd></div>
+              <div><dt>Image receipt</dt><dd id="copy-v2-promotion-prep-review-imageReceipt"></dd></div>
+              <div><dt>Retained receipt digest</dt><dd id="copy-v2-promotion-prep-review-receiptDigest"></dd></div>
+              <div><dt>Destination image</dt><dd id="copy-v2-promotion-prep-review-destinationImage"></dd></div>
+              <div><dt>Promotion intent</dt><dd id="copy-v2-promotion-prep-review-promotionIntent"></dd></div>
+              <div><dt>Existing intent digest</dt><dd id="copy-v2-promotion-prep-existingIntent"></dd></div>
+              <div><dt>Current registry pin</dt><dd id="copy-v2-promotion-prep-review-registry"></dd></div>
+              <div><dt>Current catalog pin</dt><dd id="copy-v2-promotion-prep-review-catalog"></dd></div>
+              <div><dt>Signed preview</dt><dd id="copy-v2-promotion-prep-planFile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-v2-promotion-prep-approved" required>
+              <span>I approve saving the signed intent for this destination.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-v2-promotion-prep-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Prepare intent</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-v2-promotion-prep-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-v2-promotion-prep-result" hidden>
+        <div><dt>Intent digest to retain independently</dt><dd id="copy-v2-promotion-prep-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-v2-preview-panel" aria-labelledby="copy-v2-preview-title" hidden>
       <h2 id="copy-v2-preview-title">Preview a V2 copy allocation</h2>
       <form id="copy-v2-preview-form">

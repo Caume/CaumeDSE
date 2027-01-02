@@ -67,6 +67,8 @@ COPY_ROUTES = {
     "/api/copy-plan/advance-v2-witness": "advance-v2-witness",
     "/api/copy-plan/commit-v2-target": "commit-v2-review",
     "/api/copy-plan/commit-v2": "commit-v2",
+    "/api/copy-plan/prepare-promotion-v2-target": "prepare-promotion-v2-review",
+    "/api/copy-plan/prepare-promotion-v2": "prepare-promotion-v2",
     "/api/copy-plan/verify-staged-v2": "verify-staged-v2",
     "/api/copy-plan/approve-staged-v2-target": "approve-staged-v2-review",
     "/api/copy-plan/approve-staged-v2": "approve-staged-v2",
@@ -83,6 +85,7 @@ COPY_ROUTES = {
     "/api/copy-plan/commit-target": "commit-review",
     "/api/copy-plan/commit": "commit",
 }
+MAX_V2_INTENT = 128
 MAX_V2_RECEIPT = 384
 MAX_V2_IMAGE = 32 * 1024 * 1024
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
@@ -116,6 +119,7 @@ COPY_CHECK_RECEIPT = re.compile(
     rb"(export-inventory=complete-registered-payloads\npayload-authentication=registered-file-macs\n)?"
     rb"(?:destination-registration=verified-add-only-copy\ndestination-resources-digest=([0-9a-f]{64})\n)?"
 )
+COPY_V2_PROMOTION = re.compile(rb"state=promotion-prepared-v2\nintent-digest=([0-9a-f]{64})\n")
 COPY_V2_VERIFY = re.compile(rb"state=verified-v2-image\nreceipt-digest=([0-9a-f]{64})\n")
 COPY_V2_APPROVAL = re.compile(rb"state=approved-v2-image\nreceipt-digest=([0-9a-f]{64})\n")
 COPY_V2_STAGE = re.compile(rb"state=staged-v2\nimage-digest=([0-9a-f]{64})\n")
@@ -342,7 +346,7 @@ class Workspace:
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
-                                          "copyV2Verifications", "copyV2Approvals", "copyV2Stages", "copyV2Bindings", "copyV2Advances", "copyV2Commits", "copyV2Statuses", "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
+                                          "copyV2PromotionPreparations", "copyV2Verifications", "copyV2Approvals", "copyV2Stages", "copyV2Bindings", "copyV2Advances", "copyV2Commits", "copyV2Statuses", "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
                                           "copyCandidates", "copyRegistrations", "copyExports", "copyDestinations",
                                           *COPY_SCHEMA_SIX}):
             raise ValueError("invalid catalog sections")
@@ -367,6 +371,10 @@ class Workspace:
                     self.validate_column_step(filename, fields)
                 elif section in ("copyCandidates", "copyRegistrations", "copyExports", "copyDestinations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey"})
+                elif section == "copyV2PromotionPreparations":
+                    self.validate_column_step(filename, COPY_PLAN_FIELDS | {
+                        "currentWitnessTokenFile", "stagedImage", "imageDigestFile", "imageReceipt",
+                        "receiptDigestFile", "destinationDirectory", "destinationImage", "promotionIntent"})
                 elif section in ("copyV2Approvals", "copyV2Verifications"):
                     fields = COPY_PLAN_FIELDS | {"currentWitnessTokenFile", "passwordFile", "targetPasswordFile",
                                                  "stagedImage", "imageDigestFile", "imageReceipt"}
@@ -419,6 +427,7 @@ class Workspace:
                  *self.catalog.get("copyPlanAdvances", {}).values(),
                  *self.catalog.get("copyPlanCommits", {}).values(),
                  *self.catalog.get("copyInstallInitializations", {}).values(),
+                 *self.catalog.get("copyV2PromotionPreparations", {}).values(),
                  *self.catalog.get("copyV2Verifications", {}).values(),
                  *self.catalog.get("copyV2Approvals", {}).values(),
                  *self.catalog.get("copyV2Stages", {}).values(),
@@ -494,7 +503,8 @@ class Workspace:
 
     def copy_arguments(self, request, action):
         fields = {"copyPlan"}
-        confirmation = {"approve-staged-v2": "confirmedV2Approval",
+        confirmation = {"prepare-promotion-v2": "confirmedV2PromotionPreparation",
+                        "approve-staged-v2": "confirmedV2Approval",
                         "stage-v2": "confirmedV2Stage",
                         "advance-v2-witness": "confirmedV2Advance",
                         "commit-v2": "confirmedV2Commit",
@@ -521,6 +531,8 @@ class Workspace:
                     "init-install": "copyInstallInitializations", "init-install-review": "copyInstallInitializations",
                     "advance-v2-witness": "copyV2Advances", "advance-v2-witness-review": "copyV2Advances",
                     "commit-v2": "copyV2Commits", "commit-v2-review": "copyV2Commits",
+                    "prepare-promotion-v2": "copyV2PromotionPreparations",
+                    "prepare-promotion-v2-review": "copyV2PromotionPreparations",
                     "verify-staged-v2": "copyV2Verifications",
                     "approve-staged-v2": "copyV2Approvals", "approve-staged-v2-review": "copyV2Approvals",
                     "stage-v2": "copyV2Stages", "stage-v2-review": "copyV2Stages",
@@ -559,7 +571,8 @@ class Workspace:
                  "export": self.root / entry["exportDirectory"], "plan": plan}
         schema = 6 if publishing else COPY_CHECK_SCHEMAS.get(action, 1)
         if section in ("copyV2Previews", "copyV2Statuses", "copyV2Commits", "copyV2Advances",
-                       "copyV2Bindings", "copyV2Stages", "copyV2Approvals", "copyV2Verifications"):
+                       "copyV2Bindings", "copyV2Stages", "copyV2Approvals", "copyV2Verifications",
+                       "copyV2PromotionPreparations"):
             schema = 7
         if (not isinstance(manifest, dict) or manifest.get("schema") != schema
                 or any(manifest.get(field) != entry[field] for field in ("deployment", "organization"))
@@ -648,10 +661,36 @@ class Workspace:
                 details.update(source=Path(source).name, sourceDigest=manifest.get("sourceDigest"),
                                sourceMap=manifest.get("map"))
                 args[-1] = "--status-v2"
-                if section in ("copyV2Bindings", "copyV2Stages", "copyV2Approvals", "copyV2Verifications"):
+                if "currentWitnessTokenFile" in entry:
                     current = private_hex_pin(self.root / entry["currentWitnessTokenFile"], 80)
                     args[-1] = "--bind-v2"
                     args.extend(("--current-witness-token", current))
+                if section == "copyV2PromotionPreparations":
+                    image = plan.parent / entry["stagedImage"]
+                    receipt = plan.parent / entry["imageReceipt"]
+                    intent = plan.parent / entry["promotionIntent"]
+                    destination = self.root / entry["destinationDirectory"] / entry["destinationImage"]
+                    identity = private_directory(destination.parent)
+                    if identity[0] != plan.parent.stat().st_dev:
+                        raise ValueError("The destination must be on the staging filesystem.")
+                    for suffix in ("", "-wal", "-shm", "-journal"):
+                        if os.path.lexists(str(destination) + suffix):
+                            raise ValueError("The destination and its SQLite sidecars must be absent.")
+                    details["imageDigest"] = private_hex_pin(self.root / entry["imageDigestFile"], 64)
+                    details["receiptDigest"] = private_hex_pin(self.root / entry["receiptDigestFile"], 64)
+                    for path, field, limit in ((Path(source), "sourceDigest", MAX_V2_IMAGE),
+                                               (image, "imageDigest", MAX_V2_IMAGE),
+                                               (receipt, "receiptDigest", MAX_V2_RECEIPT)):
+                        if fingerprint(private_file(path, limit)) != details[field]:
+                            raise ValueError("The promotion evidence does not match its approved digest.")
+                    details.update(currentWitnessTokenFile=entry["currentWitnessTokenFile"],
+                                   stagedImage=str(image.relative_to(self.root)),
+                                   imageReceipt=str(receipt.relative_to(self.root)),
+                                   destinationImage=str(destination.relative_to(self.root)),
+                                   promotionIntent=str(intent.relative_to(self.root)))
+                    if os.path.lexists(intent):
+                        details["existingIntentDigest"] = fingerprint(private_file(intent, MAX_V2_INTENT))
+                    return args, intent, details
                 if section in ("copyV2Stages", "copyV2Approvals", "copyV2Verifications"):
                     password = private_file(self.root / entry["passwordFile"], 256)
                     target = private_file(self.root / entry["targetPasswordFile"], 256)
@@ -1200,6 +1239,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyInstallInitializations" in catalog:
                     releases["copyInstallInitializations"] = sorted(catalog["copyInstallInitializations"])
+                if "copyV2PromotionPreparations" in catalog:
+                    releases["copyV2PromotionPreparations"] = sorted(catalog["copyV2PromotionPreparations"])
                 if "copyV2Verifications" in catalog:
                     releases["copyV2Verifications"] = sorted(catalog["copyV2Verifications"])
                 if "copyV2Approvals" in catalog:
@@ -1469,7 +1510,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.reply(409, error="A prepared installation and a current witness are required.")
                 return
             details.update(current)
-        if operation in ("stage-v2", "approve-staged-v2"):
+        if operation in ("stage-v2", "approve-staged-v2", "prepare-promotion-v2"):
             binding = self.copy_receipt(workspace, argv, "bind-v2")
             if binding is None:
                 return
@@ -1503,6 +1544,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             details.update(current)
         if action not in COPY_READ_ONLY:
             review = [operation, request["copyPlan"], argv, details, workspace.identity]
+            if operation == "prepare-promotion-v2":
+                for field in ("stagedImage", "destinationImage"):
+                    path = workspace.root / details[field]
+                    review.append(private_directory(path.parent))
+                info = (workspace.root / details["stagedImage"]).stat()
+                review.append((info.st_dev, info.st_ino, info.st_mtime_ns))
             if operation in ("stage-v2", "approve-staged-v2"):
                 for field in ("passwordFile", "targetPasswordFile"):
                     info = (workspace.root / details[field]).stat()
@@ -1526,6 +1573,14 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             if action in ("advance-install-witness", *INSTALL_OUTCOMES):
                 argv[argv.index("--install-status")] = f"--{action}"
+            if action == "prepare-promotion-v2":
+                argv[argv.index("--bind-v2")] = "--prepare-promotion-v2"
+                argv.extend(("--staged-image", str(workspace.root / details["stagedImage"]),
+                             "--image-digest", details["imageDigest"],
+                             "--image-receipt", str(workspace.root / details["imageReceipt"]),
+                             "--receipt-digest", details["receiptDigest"],
+                             "--destination-image", str(workspace.root / details["destinationImage"]),
+                             "--promotion-intent", str(plan)))
             if action in ("stage-v2", "approve-staged-v2"):
                 argv[argv.index("--bind-v2")] = f"--{action}"
                 argv.extend(("--password-file", str(workspace.root / details["passwordFile"]),
@@ -1568,14 +1623,17 @@ class AdminHandler(BaseHTTPRequestHandler):
         if action == "destination" and result["destinationResourcesDigest"] != details["destinationResourcesDigest"]:
             self.reply(502, error="The staged ResourcesDB digest differs from the approved digest.")
             return
-        if action in ("stage-v2", "approve-staged-v2"):
-            limit = MAX_V2_IMAGE if action == "stage-v2" else MAX_V2_RECEIPT
+        if action in ("stage-v2", "approve-staged-v2", "prepare-promotion-v2"):
+            limit, field, retained = {
+                "stage-v2": (MAX_V2_IMAGE, "imageDigest", None),
+                "approve-staged-v2": (MAX_V2_RECEIPT, "receiptDigest", "existingReceiptDigest"),
+                "prepare-promotion-v2": (MAX_V2_INTENT, "intentDigest", "existingIntentDigest"),
+            }[action]
             try:
                 saved = fingerprint(private_file(plan, limit))
             except (OSError, ValueError):
                 saved = None
-            expected = result["imageDigest"] if action == "stage-v2" else result["receiptDigest"]
-            if saved != expected or saved != details.get("existingReceiptDigest", saved):
+            if saved != result[field] or saved != details.get(retained, saved):
                 self.reply(502, error="The saved file differs from the CLI receipt. Preserve it for inspection.")
                 return
         if action in ("preview-v2", "prepare", "publication"):
@@ -1628,6 +1686,12 @@ class AdminHandler(BaseHTTPRequestHandler):
                     return None
                 result["witnessToken"] = receipt[6].decode("ascii")
             return result
+        if action == "prepare-promotion-v2":
+            receipt = COPY_V2_PROMOTION.fullmatch(stdout)
+            if not receipt:
+                self.reply(502, error="Unexpected promotion intent receipt. Inspect the evidence on the host.")
+                return None
+            return dict(state="promotion-prepared-v2", intentDigest=receipt[1].decode("ascii"))
         if action == "verify-staged-v2":
             receipt = COPY_V2_VERIFY.fullmatch(stdout)
             if not receipt or receipt[1].decode("ascii") != argv[argv.index("--receipt-digest") + 1]:
