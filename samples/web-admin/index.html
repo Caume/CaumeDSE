@@ -196,6 +196,47 @@
         <div><dt>Witness</dt><dd>Advance required</dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-v2-stage-panel" aria-labelledby="copy-v2-stage-title" hidden>
+      <h2 id="copy-v2-stage-title">Stage a V2 copy image</h2>
+      <form id="copy-v2-stage-form">
+        <fieldset id="copy-v2-stage-fields">
+          <label for="copy-v2-stage">Committed V2 preview</label>
+          <select id="copy-v2-stage" required></select>
+          <button type="button" id="copy-v2-stage-review">Review copy plan</button>
+          <div id="copy-v2-stage-details" hidden>
+            <dl class="rotation-values">
+              <div><dt>Deployment</dt><dd id="copy-v2-stage-deployment"></dd></div>
+              <div><dt>Organization</dt><dd id="copy-v2-stage-organization"></dd></div>
+              <div><dt>Approval file</dt><dd id="copy-v2-stage-approvalFile"></dd></div>
+              <div><dt>Retained approval digest</dt><dd id="copy-v2-stage-approvalDigest"></dd></div>
+              <div><dt>Witness token file</dt><dd id="copy-v2-stage-witnessTokenFile"></dd></div>
+              <div><dt>Source map</dt><dd id="copy-v2-stage-review-sourceMap"></dd></div>
+              <div><dt>Source image</dt><dd id="copy-v2-stage-review-source"></dd></div>
+              <div><dt>Source digest</dt><dd id="copy-v2-stage-review-sourceDigest"></dd></div>
+              <div><dt>Source password file</dt><dd id="copy-v2-stage-review-passwordFile"></dd></div>
+              <div><dt>Target password file</dt><dd id="copy-v2-stage-review-targetPasswordFile"></dd></div>
+              <div><dt>Current witness token file</dt><dd id="copy-v2-stage-review-currentWitnessTokenFile"></dd></div>
+              <div><dt>Preview digest</dt><dd id="copy-v2-stage-review-planDigest"></dd></div>
+              <div><dt>Output image</dt><dd id="copy-v2-stage-review-outputImage"></dd></div>
+              <div><dt>Current registry pin</dt><dd id="copy-v2-stage-review-registry"></dd></div>
+              <div><dt>Current catalog pin</dt><dd id="copy-v2-stage-review-catalog"></dd></div>
+              <div><dt>Signed preview</dt><dd id="copy-v2-stage-planFile"></dd></div>
+            </dl>
+            <label class="confirm"><input type="checkbox" id="copy-v2-stage-approved" required>
+              <span>I approve staging the protected copy at this destination.</span>
+            </label>
+            <label class="confirm"><input type="checkbox" id="copy-v2-stage-confirmed" required>
+              <span>I confirm that authority and storage readers and writers are stopped.</span>
+            </label>
+            <button>Stage image</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-v2-stage-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-v2-stage-result" hidden>
+        <div><dt>Image digest to retain independently</dt><dd id="copy-v2-stage-digest"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-v2-preview-panel" aria-labelledby="copy-v2-preview-title" hidden>
       <h2 id="copy-v2-preview-title">Preview a V2 copy allocation</h2>
       <form id="copy-v2-preview-form">

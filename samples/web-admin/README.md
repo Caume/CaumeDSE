@@ -618,6 +618,23 @@ catalog and witnessed source map, then releases the in-memory binding.
 The view reports the verified pins and current witness state. Keep both
 tokens for staging.
 
+## Stage a V2 copy image
+
+Follow the [staging runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-v2-image-staging-147-phase-54).
+Copy the `copyV2Bindings` entry into `copyV2Stages` and add
+`"passwordFile": "source.password"`, `"targetPasswordFile": "target.password"`
+and `"outputImage": "staged.sqlite"`. Use separate private password files
+of 1–256 raw bytes in the workspace root. The output name must be unused
+in the preview's private custody directory. Restart the server.
+
+Stop the engine and all readers and writers. Choose **Review copy plan**.
+Check the source, preview digest, registry and catalog pins, witness files,
+password filenames and output path. Confirm staging and offline scope,
+then choose **Stage image**. The worker verifies the binding again, runs
+`--stage-v2` and compares the saved image digest with the CLI receipt.
+Retain the digest independently for approval. If the response is lost,
+preserve the image for inspection and use a new path for any restaging.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).
