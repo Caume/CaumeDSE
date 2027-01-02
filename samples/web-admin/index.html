@@ -783,6 +783,24 @@
         <div><dt>Plan digest</dt><dd id="copy-export-digest"></dd></div>
       </dl>
     </section>
+    <section class="panel" id="copy-v2-verify-panel" aria-labelledby="copy-v2-verify-title" hidden>
+      <h2 id="copy-v2-verify-title">Verify a staged V2 image</h2>
+      <form id="copy-v2-verify-form">
+        <fieldset id="copy-v2-verify-fields">
+          <label for="copy-v2-verify">Approved image</label>
+          <select id="copy-v2-verify" required></select>
+          <label class="confirm"><input type="checkbox" id="copy-v2-verify-confirmed" required>
+            <span>I confirm that authority and storage readers and writers are stopped.</span>
+          </label>
+          <button>Verify image and receipt</button>
+        </fieldset>
+      </form>
+      <p class="status" id="copy-v2-verify-status" role="status" aria-live="polite"></p>
+      <dl class="rotation-values" id="copy-v2-verify-result" hidden>
+        <div><dt>Image digest</dt><dd id="copy-v2-verify-image"></dd></div>
+        <div><dt>Receipt digest</dt><dd id="copy-v2-verify-receipt"></dd></div>
+      </dl>
+    </section>
     <section class="panel" id="copy-install-check-panel" aria-labelledby="copy-install-check-title" hidden>
       <h2 id="copy-install-check-title">Check copy installation status</h2>
       <form id="copy-install-check-form">
