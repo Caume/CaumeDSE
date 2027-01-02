@@ -635,6 +635,27 @@ then choose **Stage image**. The worker verifies the binding again, runs
 Retain the digest independently for approval. If the response is lost,
 preserve the image for inspection and use a new path for any restaging.
 
+## Approve a staged V2 image
+
+Follow the [receipt runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-v2-image-receipts-147-phase-55).
+Copy the `copyV2Stages` entry into `copyV2Approvals` and replace
+`outputImage` with `"stagedImage": "staged.sqlite"`. Add
+`"imageDigestFile": "image.digest"` and `"imageReceipt": "copy.receipt"`.
+Store the independently retained image SHA-256 as 64 lowercase hex
+characters in the private digest file. Keep the image and receipt in the
+preview's custody directory. Restart the server.
+
+Stop the engine and all readers and writers. Choose **Review staged image**.
+Compare the source, staged image and preview digests, pins, witness and
+password files, and receipt path with your records. Confirm approval and
+offline scope, then choose **Approve image**. The worker runs
+`--approve-staged-v2` and checks the saved receipt against the CLI digest.
+Retain the receipt digest independently for verification.
+
+After a lost response, review the existing receipt digest and retry with
+the original evidence. The CLI rechecks both images and preserves an
+exact receipt. Use a new path for a different approval.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

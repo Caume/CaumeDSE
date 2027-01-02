@@ -1115,6 +1115,59 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         self.check_floor_two_image_receipt(approval, current_token, original_token, key, target_password, output, digest,
                                           run_plan, target_args)
 
+    def web_approve_v2(self, approval, key, image, image_digest, receipt):
+        digest = hashlib.sha256(Path(approval['plan']).read_bytes()).hexdigest()
+        entry = self.retained_v2_entry(approval, {'preview-digest': digest})
+        pin = self.private('image.digest', image_digest.encode())
+        entry.update(currentWitnessTokenFile='current.token', passwordFile=self.password_file.name,
+                     targetPasswordFile=key.name, stagedImage=image.name, imageDigestFile=pin.name,
+                     imageReceipt=receipt.name)
+        target = '/api/copy-plan/approve-staged-v2-target'
+        route = '/api/copy-plan/approve-staged-v2'
+        selection = dict(copyPlan='approval')
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Approvals': {'approval': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Approvals'], ['approval'])
+            post(target, selection, 401, Authorization='Bearer invalid')
+            review = post(target, selection)
+            self.assertEqual(review['imageDigest'], image_digest)
+            self.assertEqual(review['imageReceipt'], 'preview-control/copy.receipt')
+            self.assertEqual(review['planDigest'], digest)
+            self.assertEqual(review['registry'], self.current())
+            self.assertNotIn('destination-test-password', json.dumps(review))
+            confirm = dict(selection, confirmedOffline=True, confirmedV2Approval=True, approvalId=review['approvalId'])
+            post(route, confirm, 403, Origin='http://other-host.example')
+            post(route, confirm | {'confirmedOffline': False}, 400)
+            post(route, confirm | {'confirmedV2Approval': False}, 400)
+            post(route, confirm | {'imageReceipt': 'other'}, 400)
+            pin.write_text('0' * 64)
+            post(route, confirm, 400)
+            pin.write_text(image_digest)
+            image.chmod(0o644)
+            post(route, confirm, 400)
+            image.chmod(0o600)
+            receipt.symlink_to('missing')
+            post(route, confirm, 400)
+            receipt.unlink()
+            receipt.write_bytes(b'unrelated receipt')
+            receipt.chmod(0o600)
+            post(route, confirm, 409)
+            retry = post(target, selection)
+            post(route, confirm | {'approvalId': retry['approvalId']}, 422)
+            self.assertEqual(receipt.read_bytes(), b'unrelated receipt')
+            receipt.unlink()
+            result = post(route, confirm)
+            post(route, confirm, 409)
+            self.assertEqual(result, dict(state='approved-v2-image',
+                                          receiptDigest=hashlib.sha256(receipt.read_bytes()).hexdigest()))
+            before = receipt.stat().st_ino, receipt.read_bytes()
+            retry = post(target, selection)
+            self.assertEqual(retry['existingReceiptDigest'], result['receiptDigest'])
+            self.assertEqual(post(route, confirm | {'approvalId': retry['approvalId']}), result)
+            self.assertEqual((receipt.stat().st_ino, receipt.read_bytes()), before)
+
     def check_floor_two_image_receipt(self, approval, current_token, original_token, key, target_password, image, image_digest,
                                      run_plan, target_args):
         receipt = image.with_name('copy.receipt')
@@ -1147,7 +1200,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
         missing = check('--verify-staged-v2', receipt_digest='00' * 32)
         self.assertEqual((missing.returncode, missing.stdout), (1, b''))
 
-        if Path('/dev/full').exists():
+        if self._testMethodName == 'test_floor_two_copy_preview_and_witnessed_allocation':
+            self.web_approve_v2(approval, key, image, image_digest, receipt)
+        elif Path('/dev/full').exists():
             with open('/dev/full', 'wb') as sink:
                 lost = check(output=sink)
             self.assertEqual(lost.returncode, 1, lost.stderr)
