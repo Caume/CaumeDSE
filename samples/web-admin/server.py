@@ -67,6 +67,7 @@ COPY_ROUTES = {
     "/api/copy-plan/advance-v2-witness": "advance-v2-witness",
     "/api/copy-plan/commit-v2-target": "commit-v2-review",
     "/api/copy-plan/commit-v2": "commit-v2",
+    "/api/copy-plan/bind-v2": "bind-v2",
     "/api/copy-plan/status-v2": "status-v2",
     "/api/copy-plan/preview-v2-target": "preview-v2-review",
     "/api/copy-plan/preview-v2": "preview-v2",
@@ -79,7 +80,7 @@ COPY_ROUTES = {
 }
 MAX_COPY_PLAN = 2 * 1024 * 1024 + 32
 COPY_CHECK_SCHEMAS = {"candidate": 2, "registration": 3, "export": 4, "destination": 5}
-COPY_READ_ONLY = ("status", "status-v2", "install-status", "publication-status", *COPY_CHECK_SCHEMAS)
+COPY_READ_ONLY = ("bind-v2", "status", "status-v2", "install-status", "publication-status", *COPY_CHECK_SCHEMAS)
 COPY_INSTALL_JOURNALS = ("copyInstallStatuses", "copyInstallAdvances", "copyInstallCompletions", "copyInstallAborts")
 INSTALL_OUTCOMES = {"complete-install": b"install-completed", "abort-install": b"install-aborted"}
 COPY_SCHEMA_SIX = ("copyPublicationPreparations", "copyPublications", "copyInstallPreparations", *COPY_INSTALL_JOURNALS)
@@ -110,7 +111,7 @@ COPY_CHECK_RECEIPT = re.compile(
 )
 COPY_V2_PREVIEW = re.compile(rb"state=previewed-v2\npreview-digest=([0-9a-f]{64})\n")
 COPY_V2_STATUS = re.compile(
-    rb"state=(ready|committed|witness-advanced)\npreview-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
+    rb"state=(ready|committed|witness-advanced|bound-v2)\npreview-digest=([0-9a-f]{64})\nregistry=([0-9a-f]{146})\n"
     rb"catalog=([0-9a-f]{80})\nwitness-state=(current|advance-required|already-advanced)\n"
     rb"(?:witness-token=([0-9a-f]{80})\n)?"
 )
@@ -331,7 +332,7 @@ class Workspace:
                                           "columnReleases", "columnReleasePreparations", "columnReleaseCompletions",
                                           "columnAdmissionCompletions", "columnAdmissionPreparations",
                                           "columnPublicationPreparations", "columnPublications", "copyPlans",
-                                          "copyV2Advances", "copyV2Commits", "copyV2Statuses", "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
+                                          "copyV2Bindings", "copyV2Advances", "copyV2Commits", "copyV2Statuses", "copyV2Previews", "copyInstallInitializations", "copyPlanPreparations", "copyPlanCommits", "copyPlanAdvances",
                                           "copyCandidates", "copyRegistrations", "copyExports", "copyDestinations",
                                           *COPY_SCHEMA_SIX}):
             raise ValueError("invalid catalog sections")
@@ -356,6 +357,8 @@ class Workspace:
                     self.validate_column_step(filename, fields)
                 elif section in ("copyCandidates", "copyRegistrations", "copyExports", "copyDestinations"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"candidateDirectory", "organizationKey"})
+                elif section == "copyV2Bindings":
+                    self.validate_column_step(filename, COPY_PLAN_FIELDS | {"currentWitnessTokenFile"})
                 elif section in ("copyPlanAdvances", "copyV2Advances"):
                     self.validate_column_step(filename, COPY_PLAN_FIELDS | {"approvedRegistryFile"})
                 elif section in ("copyPlans", "copyPlanCommits", "copyV2Statuses", "copyV2Commits"):
@@ -397,6 +400,7 @@ class Workspace:
                  *self.catalog.get("copyPlanAdvances", {}).values(),
                  *self.catalog.get("copyPlanCommits", {}).values(),
                  *self.catalog.get("copyInstallInitializations", {}).values(),
+                 *self.catalog.get("copyV2Bindings", {}).values(),
                  *self.catalog.get("copyV2Advances", {}).values(),
                  *self.catalog.get("copyV2Commits", {}).values(),
                  *self.catalog.get("copyV2Statuses", {}).values(),
@@ -493,6 +497,7 @@ class Workspace:
                     "init-install": "copyInstallInitializations", "init-install-review": "copyInstallInitializations",
                     "advance-v2-witness": "copyV2Advances", "advance-v2-witness-review": "copyV2Advances",
                     "commit-v2": "copyV2Commits", "commit-v2-review": "copyV2Commits",
+                    "bind-v2": "copyV2Bindings",
                     "status-v2": "copyV2Statuses",
                     "preview-v2": "copyV2Previews", "preview-v2-review": "copyV2Previews",
                     "status": "copyPlans", "prepare": "copyPlanPreparations", "review": "copyPlanPreparations",
@@ -526,7 +531,7 @@ class Workspace:
         paths = {"manager": self.root / entry["registryDirectory"], "witness": self.root / entry["witnessDirectory"],
                  "export": self.root / entry["exportDirectory"], "plan": plan}
         schema = 6 if publishing else COPY_CHECK_SCHEMAS.get(action, 1)
-        if section in ("copyV2Previews", "copyV2Statuses", "copyV2Commits", "copyV2Advances"):
+        if section in ("copyV2Previews", "copyV2Statuses", "copyV2Commits", "copyV2Advances", "copyV2Bindings"):
             schema = 7
         if (not isinstance(manifest, dict) or manifest.get("schema") != schema
                 or any(manifest.get(field) != entry[field] for field in ("deployment", "organization"))
@@ -615,6 +620,10 @@ class Workspace:
                 details.update(source=Path(source).name, sourceDigest=manifest.get("sourceDigest"),
                                sourceMap=manifest.get("map"))
                 args[-1] = "--status-v2"
+                if action == "bind-v2":
+                    current = private_hex_pin(self.root / entry["currentWitnessTokenFile"], 80)
+                    args[-1] = "--bind-v2"
+                    args.extend(("--current-witness-token", current))
                 return args, plan, details
             password = private_file(self.root / entry["passwordFile"], 256)
             source_digest = manifest.get("sourceDigest")
@@ -1134,6 +1143,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     releases["columnReleasePreparations"] = sorted(catalog["columnReleasePreparations"])
                 if "copyInstallInitializations" in catalog:
                     releases["copyInstallInitializations"] = sorted(catalog["copyInstallInitializations"])
+                if "copyV2Bindings" in catalog:
+                    releases["copyV2Bindings"] = sorted(catalog["copyV2Bindings"])
                 if "copyV2Advances" in catalog:
                     releases["copyV2Advances"] = sorted(catalog["copyV2Advances"])
                 if "copyV2Commits" in catalog:
@@ -1485,7 +1496,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             elif saved != result["planDigest"] or result["witnessState"] != "current":
                 self.reply(502, error="The saved plan or witness state did not match the expected receipt.")
                 return
-        if action in ("preview-v2", "status-v2"):
+        if action in ("preview-v2", "status-v2", "bind-v2"):
             if action == "preview-v2":
                 check = argv[:argv.index("--preview-v2")] + ["--status-v2", "--plan-digest", saved]
                 result = self.copy_receipt(workspace, check, "status-v2")
@@ -1505,10 +1516,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         })
         if stdout is None:
             return None
-        if action in ("status-v2", "commit-v2", "advance-v2-witness"):
+        if action in ("status-v2", "commit-v2", "advance-v2-witness", "bind-v2"):
             receipt = COPY_V2_STATUS.fullmatch(stdout)
             advancing = action == "advance-v2-witness"
             if (not receipt or receipt[2].decode("ascii") != argv[argv.index("--plan-digest") + 1]
+                    or (receipt[1] == b"bound-v2") != (action == "bind-v2")
                     or (receipt[1] == b"witness-advanced") != advancing or bool(receipt[6]) != advancing
                     or (receipt[1] != b"committed") != (receipt[5] == b"current")):
                 self.reply(502, error="Unexpected V2 status. Inspect the signed preview on the host.")

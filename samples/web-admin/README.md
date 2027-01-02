@@ -602,6 +602,22 @@ If the response is lost, review again with the same evidence. An already
 advanced witness returns the same token on explicit retry. See the
 [allocation runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-copy-allocation-147-phase-52).
 
+## Verify a V2 copy target binding
+
+Follow the [binding runbook](../../HERRADURAKEX_AT_REST_PLAN.md#witnessed-floor-2-copy-target-binding-147-phase-53).
+Copy the `copyV2Statuses` entry into `copyV2Bindings` and add
+`"currentWitnessTokenFile": "current.token"`. Store the independently
+retained token from the witness advance as 80 lowercase hex characters in
+that private file. Keep the original preview token in `witnessTokenFile`.
+Restart the server and stop the engine and all readers and writers.
+
+Select the committed preview, confirm offline access and choose **Verify
+binding**. The worker checks the retained preview digest and calls
+`--bind-v2` with both tokens. The CLI verifies the committed registry,
+catalog and witnessed source map, then releases the in-memory binding.
+The view reports the verified pins and current witness state. Keep both
+tokens for staging.
+
 ## Prepare a column publication
 
 Follow the [publication runbook](../../HERRADURAKEX_AT_REST_PLAN.md#installed-v2-publication-command-147-phase-44).

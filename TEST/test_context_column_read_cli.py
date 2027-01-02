@@ -596,6 +596,37 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
             post(route, confirm, 409)
             post(target, selection, 409)
 
+    def check_web_v2_binding(self, approval, expected, current_token):
+        entry = self.retained_v2_entry(approval, expected)
+        pin = self.private('current.token', current_token.encode())
+        entry['currentWitnessTokenFile'] = pin.name
+        route = '/api/copy-plan/bind-v2'
+        selection = dict(copyPlan='preview', confirmedOffline=True)
+        paths = [Path(approval['plan']), self.authority / 'registry.sqlite', self.witness / 'witness.sqlite']
+        before = [path.read_bytes() for path in paths]
+        with serve_web_admin(self, self.root, ADMIN, {'copyV2Bindings': {'preview': entry}}) as (
+                request, authorization, post):
+            status, body = request('GET', '/api/catalog', **authorization)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['copyV2Bindings'], ['preview'])
+            post(route, selection, 401, Authorization='Bearer invalid')
+            post(route, selection, 403, Origin='http://other-host.example')
+            post(route, selection | {'confirmedOffline': False}, 400)
+            post(route, selection | {'currentWitnessToken': current_token}, 400)
+            post(route, selection | {'copyPlan': '../preview'}, 400)
+            pin.write_text((self.root / entry['witnessTokenFile']).read_text())
+            post(route, selection, 422)
+            pin.write_text(current_token)
+            pin.chmod(0o644)
+            post(route, selection, 400)
+            pin.chmod(0o600)
+            result = post(route, selection)
+            self.assertEqual(result, dict(state=expected['state'], witnessState=expected['witness-state'],
+                                          planDigest=expected['preview-digest'], registry=expected['registry'],
+                                          catalog=expected['catalog']))
+            self.assertEqual(post(route, selection), result)
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
     def check_web_v2_status(self, approval, expected):
         entry = self.retained_v2_entry(approval, expected)
         plan = Path(approval['plan'])
@@ -885,7 +916,9 @@ class ReleasedReadCommandTests(released.ReleasedReadTests):
                              advanced | {'witness-token': new_token})
             self.assertEqual(accepted('--commit-v2'), committed | {'witness-state': 'already-advanced'})
             self.check_web_v2_status(approval, committed | {'witness-state': 'already-advanced'})
-            self.assertEqual(accepted('--bind-v2', current_token=new_token), ready | {'state': 'bound-v2'})
+            binding = accepted('--bind-v2', current_token=new_token)
+            self.assertEqual(binding, ready | {'state': 'bound-v2'})
+            self.check_web_v2_binding(approval, binding, new_token)
             wrong = new_token[:-1] + ('0' if new_token[-1] != '0' else '1')
             for supplied in (witness_token, wrong):
                 denied = command('--bind-v2', current_token=supplied)
